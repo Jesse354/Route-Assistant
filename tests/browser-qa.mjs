@@ -128,6 +128,22 @@ try {
   await page.waitForSelector('.danger-text');
   const badLogin = await page.locator('.danger-text').innerText();
   record('wrong password/PIN is cleanly rejected', /did not match/i.test(badLogin), badLogin);
+  await page.fill('#auth-pass', 'wrong');
+  await page.click('[data-action="auth-signin"]');
+  await page.waitForSelector('.danger-text');
+  await page.fill('#auth-pass', 'wrong');
+  await page.click('[data-action="auth-signin"]');
+  await page.waitForSelector('.danger-text');
+  const lockoutMsg = await page.locator('.danger-text').innerText();
+  record('repeated failed sign-in shows persisted lockout countdown', /Too many attempts/i.test(lockoutMsg), lockoutMsg);
+  await page.evaluate(() => {
+    const raw = localStorage.getItem('ra_auth_lockout_v1');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    parsed.device.until = 0;
+    Object.values(parsed.accounts || {}).forEach((rec) => { rec.until = 0; });
+    localStorage.setItem('ra_auth_lockout_v1', JSON.stringify(parsed));
+  });
 
   await createCulliganAccount(page);
   const header = await page.locator('#topbar-app-name').innerText();
@@ -141,6 +157,27 @@ try {
   await page.waitForSelector('.stop');
   const stopCount = await page.locator('.stop').count();
   record('Load Sample Route adds fictional stops', stopCount >= 7, String(stopCount) + ' stops');
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForSelector('.lock-screen');
+  const hiddenDom = await page.locator('#app-view').innerText();
+  const lockCopyBg = await page.locator('.lock-screen').innerText();
+  record(
+    'backgrounding locks and hides route data',
+    hiddenDom.includes('Oak St Bakery') === false && /passphrase|PIN/i.test(lockCopyBg),
+    lockCopyBg
+  );
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.fill('#unlock-pass', 'culligan-pass');
+  await page.click('[data-action="unlock-passphrase"]');
+  await page.waitForSelector('.stop', { timeout: 15000 });
+  record('passphrase unlock restores route after background lock', (await page.locator('.stop').count()) >= 7);
 
   await page.locator('.next-card [data-action="complete"]').click();
   await page.waitForSelector('.product-row');
@@ -289,6 +326,10 @@ try {
   });
   const blurred = await page.evaluate(() => document.body.classList.contains('privacy-blur'));
   record('privacy blur when backgrounded/locked', blurred);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
 
   for (const key of ['2', '4', '6', '8', 'OK']) {
     await page.click(`.pin-key[data-key="${key}"]`);

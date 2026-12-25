@@ -12,13 +12,19 @@ import {
   encryptJson,
   decryptJson,
   sanitizeText,
-  randomHex
+  randomHex,
+  PBKDF2_ITERATIONS,
+  LEGACY_PBKDF2_ITERATIONS
 } from './crypto.js';
 
 export const REGISTRY_KEY = 'ra_account_registry_v1';
 export const MIN_ACCOUNT_PASSPHRASE_LENGTH = 8;
 const VERIFY_MARKER = 'route-assistant-account-ok';
-const PBKDF2_ITERATIONS = 250000;
+
+export function accountIterations(rec) {
+  const n = Number(rec && rec.iter);
+  return Number.isFinite(n) && n > 0 ? n : LEGACY_PBKDF2_ITERATIONS;
+}
 
 function readRegistry() {
   try {
@@ -111,7 +117,7 @@ export async function authenticateAccount(username, passphrase) {
   const key = await deriveExtractableKeyFromSecret(
     String(passphrase || ''),
     base64ToBytes(rec.salt),
-    rec.iter || PBKDF2_ITERATIONS
+    accountIterations(rec)
   );
   try {
     const plain = await decryptJson(rec.verify, key);
@@ -121,7 +127,28 @@ export async function authenticateAccount(username, passphrase) {
   } catch (_) {
     throw new Error('That username or passphrase did not match.');
   }
-  return { profileId: rec.profileId, key, hash: rec.hash, salt: rec.salt };
+  return { profileId: rec.profileId, key, hash: rec.hash, salt: rec.salt, iter: accountIterations(rec) };
+}
+
+/** Re-wrap a successfully authenticated account at the current 600k PBKDF2 cost. */
+export async function upgradeAccountKdf(username, passphrase) {
+  const rec = await findAccountByUsername(username);
+  if (!rec) throw new Error('That username or passphrase did not match.');
+  if (accountIterations(rec) >= PBKDF2_ITERATIONS) {
+    return { upgraded: false, profileId: rec.profileId, hash: rec.hash, salt: rec.salt, iter: accountIterations(rec) };
+  }
+  const salt = generateSaltB64();
+  const key = await deriveExtractableKeyFromSecret(String(passphrase || ''), base64ToBytes(salt), PBKDF2_ITERATIONS);
+  const verify = await encryptJson({ marker: VERIFY_MARKER, profileId: rec.profileId }, key);
+  const reg = readRegistry();
+  reg.accounts[rec.hash] = {
+    profileId: rec.profileId,
+    salt,
+    iter: PBKDF2_ITERATIONS,
+    verify
+  };
+  writeRegistry(reg);
+  return { upgraded: true, profileId: rec.profileId, key, hash: rec.hash, salt, iter: PBKDF2_ITERATIONS };
 }
 
 export function removeAccountFromRegistry(usernameHash) {

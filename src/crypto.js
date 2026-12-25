@@ -4,7 +4,8 @@
 const KEY_DB_NAME = 'route-assistant-keys';
 const KEY_STORE = 'keys';
 const DEVICE_KEY_ID = 'device_aes_gcm_v1';
-const PBKDF2_ITERATIONS = 250000;
+export const PBKDF2_ITERATIONS = 600000;
+export const LEGACY_PBKDF2_ITERATIONS = 250000;
 
 function getSubtle() {
   if (typeof globalThis !== 'undefined' && globalThis.crypto && globalThis.crypto.subtle) {

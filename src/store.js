@@ -22,14 +22,27 @@ import {
   decryptBytes,
   exportRawKey,
   importAesKey,
-  hashUsername
+  hashUsername,
+  PBKDF2_ITERATIONS,
+  LEGACY_PBKDF2_ITERATIONS
 } from './crypto.js';
 import {
   registerAccount,
   authenticateAccount,
+  upgradeAccountKdf,
   registryHasAccounts,
   findAccountByUsername
 } from './accounts.js';
+import {
+  assertAuthNotLockedOut,
+  assertPinNotLockedOut,
+  recordAuthFailure,
+  recordPinFailure,
+  clearAuthLockout,
+  clearPinLockout,
+  authLockoutRemainingMs as readAuthLockoutRemainingMs,
+  pinLockoutRemainingMs as readPinLockoutRemainingMs
+} from './lockout.js';
 import {
   cloneCulliganProducts,
   defaultPaySettings,
@@ -393,6 +406,7 @@ let state = createDefaultState();
 let activeCryptoKey = null;
 let activeProfileId = null;
 let activeUsernameHash = null;
+let activeUsername = null;
 let signedIn = false;
 let locked = true;
 let persistQueue = Promise.resolve();
@@ -419,13 +433,15 @@ function snapshotForPersist() {
 function persist() {
   if (locked || !signedIn || !activeProfileId) return;
   const { snapshot, geocodeCache } = snapshotForPersist();
-  if (isCryptoAvailable() && activeCryptoKey) {
+  const key = activeCryptoKey;
+  const profileId = activeProfileId;
+  if (isCryptoAvailable() && key) {
     persistQueue = persistQueue
       .then(async () => {
-        const env = await encryptJson(snapshot, activeCryptoKey, { mode: 'client', profileId: activeProfileId });
-        const geoEnv = await encryptJson(geocodeCache, activeCryptoKey, { mode: 'geocache', profileId: activeProfileId });
-        const stateKey = clientStateKey(activeProfileId);
-        const geoKey = clientGeocacheKey(activeProfileId);
+        const env = await encryptJson(snapshot, key, { mode: 'client', profileId });
+        const geoEnv = await encryptJson(geocodeCache, key, { mode: 'geocache', profileId });
+        const stateKey = clientStateKey(profileId);
+        const geoKey = clientGeocacheKey(profileId);
         try {
           if (typeof localStorage !== 'undefined') {
             localStorage.setItem(stateKey, JSON.stringify(env));
@@ -470,7 +486,7 @@ async function decryptLegacyV1(legacyPin) {
   const pinMeta = readJsonKey(PIN_META_KEY);
   if (pinMeta && pinMeta.salt) {
     if (!legacyPin) throw new Error('Enter the previous PIN to migrate existing route data.');
-    const key = await deriveKeyFromSecret(String(legacyPin).trim(), base64ToBytes(pinMeta.salt), pinMeta.iter || 250000);
+    const key = await deriveKeyFromSecret(String(legacyPin).trim(), base64ToBytes(pinMeta.salt), pinMeta.iter || LEGACY_PBKDF2_ITERATIONS);
     let env = readJsonKey(ENC_STORAGE_KEY) || await readIdbMirror(ENC_STORAGE_KEY);
     if (env && env.ct) return normalizeState(await decryptJson(env, key));
     return createDefaultState({ ...CULLIGAN_PRESET, clientName: CULLIGAN_TEST_CLIENT_NAME });
@@ -518,6 +534,15 @@ export const Store = {
   needsLogin() { return !signedIn; },
   hasPin() { return !!readPinMeta(); },
   activeProfileId() { return activeProfileId; },
+  activeUsername() { return activeUsername; },
+  async authLockoutRemainingMs(username) {
+    const lookup = username ? await findAccountByUsername(username) : null;
+    const accountKey = lookup && lookup.hash ? lookup.hash : (activeUsernameHash || String(username || '').trim().toLowerCase());
+    return readAuthLockoutRemainingMs(accountKey);
+  },
+  pinLockoutRemainingMs() {
+    return readPinLockoutRemainingMs(activeProfileId);
+  },
   hasLegacyV1Data,
   hasAccounts() { return registryHasAccounts(); },
 
@@ -526,6 +551,7 @@ export const Store = {
     locked = true;
     activeProfileId = null;
     activeUsernameHash = null;
+    activeUsername = null;
     clearMemorySecrets();
     return {
       locked: true,
@@ -540,9 +566,11 @@ export const Store = {
     const created = await registerAccount({ username, passphrase });
     activeProfileId = created.profileId;
     activeUsernameHash = created.hash;
+    activeUsername = String(username || '').trim().toLowerCase();
     activeCryptoKey = created.key;
     signedIn = true;
     locked = false;
+    clearAuthLockout(created.hash);
     const preset = profile || {};
     state = createDefaultState({ ...preset, profileId: created.profileId });
     persist();
@@ -552,14 +580,37 @@ export const Store = {
   },
 
   async login(username, passphrase) {
-    const auth = await authenticateAccount(username, passphrase);
+    const lookup = await findAccountByUsername(username);
+    const accountKey = lookup && lookup.hash ? lookup.hash : String(username || '').trim().toLowerCase();
+    assertAuthNotLockedOut(accountKey);
+    let auth;
+    try {
+      auth = await authenticateAccount(username, passphrase);
+    } catch (err) {
+      recordAuthFailure(accountKey);
+      const remaining = readAuthLockoutRemainingMs(accountKey);
+      if (remaining > 0) throw new Error('Too many attempts. Try again in ' + Math.ceil(remaining / 1000) + 's.');
+      throw err;
+    }
     const next = await loadClientPartition(auth.profileId, auth.key);
     activeProfileId = auth.profileId;
     activeUsernameHash = auth.hash;
+    activeUsername = String(username || '').trim().toLowerCase();
     activeCryptoKey = auth.key;
     state = next;
     signedIn = true;
     locked = false;
+    if ((auth.iter || LEGACY_PBKDF2_ITERATIONS) < PBKDF2_ITERATIONS) {
+      const upgraded = await upgradeAccountKdf(username, passphrase);
+      if (upgraded && upgraded.upgraded && upgraded.key) {
+        activeCryptoKey = upgraded.key;
+        persist();
+        await persistQueue;
+        // Vault key rotated with the new KDF; an old PIN wrap cannot be rebuilt without the PIN.
+        writePinMeta(null);
+      }
+    }
+    clearAuthLockout(auth.hash);
     notify();
     return true;
   },
@@ -569,6 +620,7 @@ export const Store = {
     const created = await registerAccount({ username, passphrase });
     activeProfileId = created.profileId;
     activeUsernameHash = created.hash;
+    activeUsername = String(username || '').trim().toLowerCase();
     activeCryptoKey = created.key;
     signedIn = true;
     locked = false;
@@ -606,6 +658,7 @@ export const Store = {
     locked = true;
     activeProfileId = null;
     activeUsernameHash = null;
+    activeUsername = null;
     clearMemorySecrets();
     notify();
     return true;
@@ -616,11 +669,11 @@ export const Store = {
     const clean = String(pin || '').trim();
     if (!/^\d{4,}$/.test(clean)) throw new Error('PIN must be at least 4 digits');
     const saltB64 = generateSaltB64();
-    const pinKey = await deriveKeyFromSecret(clean, base64ToBytes(saltB64));
+    const pinKey = await deriveKeyFromSecret(clean, base64ToBytes(saltB64), PBKDF2_ITERATIONS);
     const raw = await exportRawKey(activeCryptoKey);
     try {
       const wrapped = await encryptBytes(raw, pinKey);
-      writePinMeta({ v: 2, salt: saltB64, iter: 250000, wrapped });
+      writePinMeta({ v: 2, salt: saltB64, iter: PBKDF2_ITERATIONS, wrapped });
     } finally {
       raw.fill(0);
     }
@@ -634,36 +687,84 @@ export const Store = {
     if (!activeProfileId && signedIn === false && meta.wrapped) {
       throw new Error('Sign in first');
     }
-    const pinKey = await deriveKeyFromSecret(String(pin || '').trim(), base64ToBytes(meta.salt), meta.iter || 250000);
-    if (meta.wrapped) {
-      const raw = await decryptBytes(meta.wrapped, pinKey);
-      try {
-        const key = await importAesKey(raw, true);
-        const profileId = activeProfileId || (state.profile && state.profile.profileId);
-        if (!profileId) throw new Error('No active profile');
-        state = await loadClientPartition(profileId, key);
-        activeCryptoKey = key;
-        activeProfileId = profileId;
-        signedIn = true;
-        locked = false;
-        notify();
-        return true;
-      } finally {
-        raw.fill(0);
+    assertPinNotLockedOut(activeProfileId);
+    const clean = String(pin || '').trim();
+    try {
+      const pinKey = await deriveKeyFromSecret(clean, base64ToBytes(meta.salt), meta.iter || LEGACY_PBKDF2_ITERATIONS);
+      if (meta.wrapped) {
+        const raw = await decryptBytes(meta.wrapped, pinKey);
+        try {
+          const key = await importAesKey(raw, true);
+          const profileId = activeProfileId || (state.profile && state.profile.profileId);
+          if (!profileId) throw new Error('No active profile');
+          state = await loadClientPartition(profileId, key);
+          activeCryptoKey = key;
+          activeProfileId = profileId;
+          signedIn = true;
+          locked = false;
+          if ((meta.iter || LEGACY_PBKDF2_ITERATIONS) < PBKDF2_ITERATIONS) {
+            const saltB64 = generateSaltB64();
+            const upgradedPinKey = await deriveKeyFromSecret(clean, base64ToBytes(saltB64), PBKDF2_ITERATIONS);
+            const rawUpgrade = await exportRawKey(key);
+            try {
+              writePinMeta({ v: 2, salt: saltB64, iter: PBKDF2_ITERATIONS, wrapped: await encryptBytes(rawUpgrade, upgradedPinKey) });
+            } finally {
+              rawUpgrade.fill(0);
+            }
+          }
+          clearPinLockout(profileId);
+          notify();
+          return true;
+        } finally {
+          raw.fill(0);
+        }
       }
+      throw new Error('That PIN did not match. Try again.');
+    } catch (err) {
+      if (/Too many attempts/.test(err && err.message)) throw err;
+      recordPinFailure(activeProfileId);
+      const remaining = readPinLockoutRemainingMs(activeProfileId);
+      if (remaining > 0) throw new Error('Too many attempts. Try again in ' + Math.ceil(remaining / 1000) + 's.');
+      throw new Error('That PIN did not match. Try again.');
     }
-    throw new Error('That PIN did not match. Try again.');
+  },
+
+  async unlockWithPassphrase(passphrase) {
+    if (!activeUsername) throw new Error('Sign in first');
+    return Store.login(activeUsername, passphrase);
   },
 
   lock() {
-    if (!signedIn || !readPinMeta()) return false;
+    if (!signedIn) return false;
+    if (!readPinMeta()) return Store.lockSession();
+    persist();
     locked = true;
     activeCryptoKey = null;
     const profileId = activeProfileId;
     const usernameHash = activeUsernameHash;
+    const username = activeUsername;
     state = createDefaultState({ profileId });
     activeProfileId = profileId;
     activeUsernameHash = usernameHash;
+    activeUsername = username;
+    optimizeSnapshots.clear();
+    notify();
+    return true;
+  },
+
+  /** Purge the in-memory AES key and lock, even when no PIN is set. */
+  lockSession() {
+    if (!signedIn) return false;
+    persist();
+    locked = true;
+    activeCryptoKey = null;
+    const profileId = activeProfileId;
+    const usernameHash = activeUsernameHash;
+    const username = activeUsername;
+    state = createDefaultState({ profileId });
+    activeProfileId = profileId;
+    activeUsernameHash = usernameHash;
+    activeUsername = username;
     optimizeSnapshots.clear();
     notify();
     return true;
@@ -706,6 +807,7 @@ export const Store = {
     activeCryptoKey = null;
     activeProfileId = null;
     activeUsernameHash = null;
+    activeUsername = null;
     signedIn = false;
     locked = true;
     optimizeSnapshots.clear();

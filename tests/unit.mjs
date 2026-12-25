@@ -40,6 +40,9 @@ const {
   base64ToBytes
 } = await import('../src/crypto.js');
 const { makeProfileId, REGISTRY_KEY, MIN_ACCOUNT_PASSPHRASE_LENGTH } = await import('../src/accounts.js');
+const { PBKDF2_ITERATIONS, LEGACY_PBKDF2_ITERATIONS } = await import('../src/crypto.js');
+const { lockoutBackoffMs, LOCKOUT_KEY } = await import('../src/lockout.js');
+const { csvCell } = await import('../src/xlsxExport.js');
 const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.js');
 const { parseStopList } = await import('../src/importParser.js');
 const { parseProductList, parseProductXlsx } = await import('../src/productImport.js');
@@ -185,7 +188,7 @@ await check('daily CSV and XLSX include bottle returns, attempted status, and to
   assert.match(csv, /Bottle Returns/);
   assert.match(csv, /Attempted — Nothing Delivered/);
   assert.match(csv, /Oak St Bakery/);
-  assert.match(csv, /-2/);
+  assert.match(csv, /'-2/);
   const bytes = buildDailyXlsxBytes(day, state);
   assert.equal(bytes[0], 0x50);
   assert.equal(bytes[1], 0x4b);
@@ -718,6 +721,182 @@ await check('wiping one client never breaks another client HMAC registry lookup 
   await Store.login('fedex-keep', 'fedex-keep-pass');
   assert.equal(Store.activeProfileId(), idKeep);
   assert.equal(Store.get().days[date].stops[0].stopNumber, '380-3026');
+});
+
+await check('new accounts use PBKDF2 600k and legacy 250k records upgrade on sign-in', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  assert.equal(PBKDF2_ITERATIONS, 600000);
+  assert.equal(LEGACY_PBKDF2_ITERATIONS, 250000);
+  await Store.createAccount({
+    username: 'kdf-new',
+    passphrase: 'kdf-new-pass',
+    profile: { clientName: 'FedEx', useProductSpecifics: false }
+  });
+  const created = JSON.parse(localStorage.getItem(REGISTRY_KEY));
+  const createdRec = Object.values(created.accounts)[0];
+  assert.equal(createdRec.iter, 600000);
+  await Store.setPin('2468');
+  const pinMeta = JSON.parse(localStorage.getItem('ra_client_' + Store.activeProfileId() + '_pin'));
+  assert.equal(pinMeta.iter, 600000);
+
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  const username = 'kdf-legacy';
+  const passphrase = 'legacy-pass';
+  const profileId = makeProfileId();
+  const salt = generateSaltB64();
+  const key = await deriveExtractableKeyFromSecret(passphrase, base64ToBytes(salt), 250000);
+  const verify = await encryptJson({ marker: 'route-assistant-account-ok', profileId }, key);
+  const hash = await hashUsername(username);
+  localStorage.setItem(REGISTRY_KEY, JSON.stringify({
+    v: 1,
+    accounts: { [hash]: { profileId, salt, verify } }
+  }));
+  await Store.login(username, passphrase);
+  const upgraded = JSON.parse(localStorage.getItem(REGISTRY_KEY));
+  assert.equal(upgraded.accounts[hash].iter, 600000);
+  assert.notEqual(upgraded.accounts[hash].salt, salt);
+  Store.logout();
+  await Store.login(username, passphrase);
+  assert.equal(Store.activeProfileId(), profileId);
+});
+
+await check('failed login and PIN attempts persist exponential lockout across reload', async () => {
+  assert.equal(lockoutBackoffMs(1), 0);
+  assert.equal(lockoutBackoffMs(2), 0);
+  assert.equal(lockoutBackoffMs(3), 5000);
+  assert.equal(lockoutBackoffMs(4), 15000);
+  assert.equal(lockoutBackoffMs(5), 30000);
+  assert.equal(lockoutBackoffMs(6), 60000);
+  assert.equal(lockoutBackoffMs(7), 120000);
+  assert.equal(lockoutBackoffMs(20), 15 * 60 * 1000);
+
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'lockout-user',
+    passphrase: 'lockout-pass',
+    profile: { clientName: 'FedEx', useProductSpecifics: false }
+  });
+  Store.logout();
+  await assert.rejects(() => Store.login('lockout-user', 'wrong-pass'), /did not match/);
+  await assert.rejects(() => Store.login('lockout-user', 'wrong-pass'), /did not match/);
+  await assert.rejects(() => Store.login('lockout-user', 'wrong-pass'), /Too many attempts/);
+  const persisted = JSON.parse(localStorage.getItem(LOCKOUT_KEY));
+  assert.ok(persisted.device.fails >= 3);
+  assert.ok(persisted.device.until > Date.now());
+  await assert.rejects(() => Store.login('lockout-user', 'lockout-pass'), /Too many attempts/);
+  persisted.device.until = Date.now() - 1;
+  for (const rec of Object.values(persisted.accounts)) rec.until = Date.now() - 1;
+  localStorage.setItem(LOCKOUT_KEY, JSON.stringify(persisted));
+  await Store.login('lockout-user', 'lockout-pass');
+  const cleared = JSON.parse(localStorage.getItem(LOCKOUT_KEY));
+  assert.equal(cleared.device.fails, 0);
+
+  await Store.setPin('2468');
+  Store.lockSession();
+  await assert.rejects(() => Store.unlockWithPin('0000'), /did not match|Too many attempts/);
+  await assert.rejects(() => Store.unlockWithPin('0000'), /did not match|Too many attempts/);
+  await assert.rejects(() => Store.unlockWithPin('0000'), /Too many attempts/);
+  const pinLock = JSON.parse(localStorage.getItem(LOCKOUT_KEY));
+  assert.ok(pinLock.device.until > Date.now());
+});
+
+await check('background lock purges in-memory route data until passphrase unlock', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'lock-user',
+    passphrase: 'lock-user-pass',
+    profile: { clientName: 'FedEx', useProductSpecifics: false }
+  });
+  const date = todayKey();
+  Store.update((st) => {
+    st.days[date] = {
+      date,
+      stops: [{
+        id: 'st_lock', stopNumber: '380-3026', customerName: 'John Smith',
+        address: '120 S Oak St [Boise, ID 83702]', status: 'pending', counts: {}, bottleReturns: 0, logNote: ''
+      }],
+      phase: 'before',
+      phaseTimes: {}
+    };
+  });
+  await Store.flush();
+  Store.lockSession();
+  await Store.flush();
+  assert.equal(Store.isLocked(), true);
+  assert.equal(JSON.stringify(Store.get()).includes('John Smith'), false);
+  assert.equal(JSON.stringify(Store.get()).includes('120 S Oak St'), false);
+  await Store.unlockWithPassphrase('lock-user-pass');
+  assert.equal(Store.get().days[date].stops[0].customerName, 'John Smith');
+});
+
+await check('CSV formula injection is neutralized and xlsx stop numbers stay inline text', () => {
+  assert.equal(csvCell('=CMD()'), '"\'=CMD()"');
+  assert.equal(csvCell('+1+1'), '"\'+1+1"');
+  assert.equal(csvCell('-2'), '"\'-2"');
+  assert.equal(csvCell('@SUM(A1)'), '"\'@SUM(A1)"');
+  assert.equal(csvCell('\tTAB'), '"\'\tTAB"');
+  assert.equal(csvCell('\rRET'), '"\'\rRET"');
+  assert.equal(csvCell('380-3026'), '"380-3026"');
+  const day = {
+    date: '2026-12-25',
+    stops: [{ stopNumber: '380-3026', customerName: '=HYPERLINK("http://evil")', address: '+1 Main', status: 'done', counts: {}, bottleReturns: -2, statusAt: '2026-12-25T15:04:00.000Z' }],
+    phaseTimes: {}
+  };
+  const state = { profile: { clientName: 'FedEx', useProductSpecifics: false }, settings: { itemTypes: [], pay: {} } };
+  const csv = buildDailyCsv(day, state);
+  assert.match(csv, /"'=HYPERLINK/);
+  assert.match(csv, /"'\+1 Main"/);
+  assert.match(csv, /"380-3026"/);
+  const xml = new TextDecoder().decode(buildDailyXlsxBytes(day, state));
+  assert.match(xml, /t="inlineStr"/);
+  assert.match(xml, /380-3026/);
+  assert.match(xml, /042-0105|380-3026|T01/);
+});
+
+await check('zero plaintext leak to storage, SW cache policy, and locked memory', async () => {
+  await signInCulligan('leak-check');
+  const date = todayKey();
+  Store.update((st) => {
+    st.days[date] = {
+      date,
+      stops: [{
+        id: 'st_leak', stopNumber: 'T01', customerName: 'Oak St Bakery',
+        address: '120 Oak St', notes: 'side door', status: 'pending', counts: {}, bottleReturns: 0, logNote: ''
+      }],
+      phase: 'before',
+      phaseTimes: {}
+    };
+    st.geocodeCache['120 oak st'] = { lat: 1, lng: 2, at: Date.now() };
+  });
+  await Store.flush();
+  const profileId = Store.activeProfileId();
+  const blobs = [];
+  for (let i = 0; i < localStorage.length; i++) blobs.push(localStorage.getItem(localStorage.key(i)) || '');
+  const joined = blobs.join('\n');
+  assert.equal(joined.includes('Oak St Bakery'), false);
+  assert.equal(joined.includes('120 Oak St'), false);
+  assert.equal(joined.includes('side door'), false);
+  const geo = localStorage.getItem('ra_client_' + profileId + '_geocache') || '';
+  assert.ok(geo.includes('AES-256-GCM'));
+  assert.equal(geo.includes('120 oak st'), false);
+
+  const fs = await import('node:fs');
+  const sw = fs.readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+  assert.match(sw, /isStaticAppShellRequest/);
+  assert.equal(sw.includes('nominatim'), false);
+  const appSrc = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  const storeSrc = fs.readFileSync(new URL('../src/store.js', import.meta.url), 'utf8');
+  assert.equal(/console\.log\(/.test(appSrc), false);
+  assert.equal(/console\.log\(/.test(storeSrc), false);
+
+  Store.lockSession();
+  assert.equal(JSON.stringify(Store.get()).includes('Oak St Bakery'), false);
+  Store.logout();
+  assert.equal(JSON.stringify(Store.get()).includes('Oak St Bakery'), false);
 });
 
 await check('client bundle has no xAI key material', async () => {

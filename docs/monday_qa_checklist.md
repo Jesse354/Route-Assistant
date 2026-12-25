@@ -26,7 +26,8 @@ Zero personal or employer data anywhere in code, defaults, sample files, or expo
 - [ ] When `XAI_API_KEY` is unset on the server, both Voice Memo and Manifest Scan show a clear, calm notice (e.g., *"AI voice & manifest scan aren't active yet — manual logging and offline route tools work normally."*) instead of a raw error.
 
 ## 5. Hardened Security Baseline
-- [ ] **At-rest encryption:** Inspect `localStorage` and `IndexedDB` in DevTools — zero plaintext customer names, addresses, notes, or delivery logs. All customer PII encrypted with AES-256-GCM (Web Crypto API).
+- [ ] **At-rest encryption:** Inspect `localStorage` and `IndexedDB` in DevTools — zero plaintext customer names, addresses, notes, or delivery logs. All customer PII encrypted with AES-256-GCM (Web Crypto API). Geocache entries are encrypted with the signed-in client's key. The service worker caches only static app-shell assets.
+- [ ] **KDF & lockout:** New accounts and PINs use PBKDF2-SHA256 at 600,000 iterations. Legacy 250,000-iteration accounts upgrade on successful sign-in. Repeated failed passphrase/PIN attempts persist exponential lockout across reloads.
 - [ ] **Passphrases & PIN:** New account passphrases require at least 8 characters. Optional quick-unlock PINs require 4+ digits. Existing shorter legacy passphrases can still sign in.
 - [ ] **Lock & privacy:** PIN unlock gates customer data; configurable auto-lock timeout locks cleanly; privacy blur obscures content when backgrounded/switched.
 - [ ] **Wipe Current Account Data:** One-tap confirmation wipes only the signed-in client's namespaced keys, geocache, and in-memory state. Other client profiles stay intact.

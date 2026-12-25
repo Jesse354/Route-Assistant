@@ -10,7 +10,7 @@ import {
 } from './store.js';
 import { parseStopList } from './importParser.js';
 import { optimizeRoadRoute, hasCoords } from './optimize.js';
-import { buildDailyCsv, buildDailyXlsxBlob } from './xlsxExport.js';
+import { buildDailyCsv, buildDailyXlsxBlob, csvCell } from './xlsxExport.js';
 import { icon } from './icons.js';
 import { sanitizeText } from './crypto.js';
 import {
@@ -59,6 +59,8 @@ let authMode = 'signin'; // signin | create | migrate
 let authError = '';
 let setupStep = 1;
 let setupDraft = null;
+let intentionalPicker = false;
+let lockoutTimer = null;
 let productImportPreview = [];
 let productImportWarnings = [];
 
@@ -228,24 +230,59 @@ function renderLockScreen() {
     root.innerHTML = '';
     document.body.classList.remove('app-locked');
     const lockBtn = $('#lock-now-btn');
-    if (lockBtn) lockBtn.hidden = Store.needsLogin() || !Store.hasPin();
+    if (lockBtn) lockBtn.hidden = Store.needsLogin();
     return;
   }
   document.body.classList.add('app-locked');
   applyPrivacyBlur(true);
-  const dots = Array.from({ length: Math.max(4, pinBuffer.length) }, (_, i) =>
-    '<span class="pin-dot' + (i < pinBuffer.length ? ' filled' : '') + '"></span>'
-  ).join('');
-  const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '⌫', '0', 'OK'];
-  root.innerHTML = '<div class="lock-screen" role="dialog" aria-modal="true" aria-labelledby="lock-title">' +
-    '<div>' + icon('lock', 36) + '</div>' +
-    '<h2 id="lock-title">Route Assistant</h2>' +
-    '<p class="muted">Enter your PIN to unlock route data.</p>' +
-    '<div class="pin-dots" aria-hidden="true">' + dots + '</div>' +
-    (pinError ? '<p class="danger-text">' + esc(pinError) + '</p>' : '') +
-    '<div class="pin-pad">' + keys.map((k) =>
-      '<button type="button" class="pin-key" data-action="pin-key" data-key="' + k + '">' + k + '</button>'
-    ).join('') + '</div></div>';
+  const remaining = Store.pinLockoutRemainingMs();
+  if (remaining > 0 && !pinError) pinError = 'Too many attempts. Try again in ' + Math.ceil(remaining / 1000) + 's.';
+  if (Store.hasPin()) {
+    const dots = Array.from({ length: Math.max(4, pinBuffer.length) }, (_, i) =>
+      '<span class="pin-dot' + (i < pinBuffer.length ? ' filled' : '') + '"></span>'
+    ).join('');
+    const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '⌫', '0', 'OK'];
+    root.innerHTML = '<div class="lock-screen" role="dialog" aria-modal="true" aria-labelledby="lock-title">' +
+      '<div>' + icon('lock', 36) + '</div>' +
+      '<h2 id="lock-title">Route Assistant</h2>' +
+      '<p class="muted">Enter your PIN to unlock route data.</p>' +
+      '<div class="pin-dots" aria-hidden="true">' + dots + '</div>' +
+      (pinError ? '<p class="danger-text">' + esc(pinError) + '</p>' : '') +
+      '<div class="pin-pad">' + keys.map((k) =>
+        '<button type="button" class="pin-key" data-action="pin-key" data-key="' + k + '">' + k + '</button>'
+      ).join('') + '</div></div>';
+  } else {
+    root.innerHTML = '<div class="lock-screen" role="dialog" aria-modal="true" aria-labelledby="lock-title">' +
+      '<div>' + icon('lock', 36) + '</div>' +
+      '<h2 id="lock-title">Route Assistant</h2>' +
+      '<p class="muted">Enter your passphrase to unlock route data.</p>' +
+      '<label for="unlock-pass">Passphrase</label><input id="unlock-pass" type="password" autocomplete="current-password" />' +
+      (pinError ? '<p class="danger-text">' + esc(pinError) + '</p>' : '') +
+      '<button type="button" class="btn block mt-10" data-action="unlock-passphrase">Unlock</button></div>';
+  }
+  scheduleLockoutCountdown();
+}
+
+function armIntentionalPicker() {
+  intentionalPicker = true;
+}
+
+function scheduleLockoutCountdown() {
+  clearInterval(lockoutTimer);
+  const remaining = Store.isLocked() ? Store.pinLockoutRemainingMs() : 0;
+  if (remaining <= 0) return;
+  lockoutTimer = setInterval(() => {
+    const left = Store.isLocked() ? Store.pinLockoutRemainingMs() : 0;
+    if (left <= 0) {
+      pinError = '';
+      clearInterval(lockoutTimer);
+      renderLockScreen();
+      return;
+    }
+    pinError = 'Too many attempts. Try again in ' + Math.ceil(left / 1000) + 's.';
+    const err = document.querySelector('#lock-root .danger-text');
+    if (err) err.textContent = pinError;
+  }, 250);
 }
 
 function setChromeVisible(on) {
@@ -997,6 +1034,7 @@ function cameraSheet() {
 
 async function openManifestCamera() {
   stopCameraTracks();
+  armIntentionalPicker();
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
     $('#manifest-camera-fallback').click();
     return;
@@ -1067,8 +1105,6 @@ function exportDate() {
 function dailyDay() {
   return Store.getDay(exportDate(), false) || { date: exportDate(), stops: [], phaseTimes: {} };
 }
-
-const csvCell = (v) => { const s = String(v == null ? '' : v); return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
 
 function historyCsv() {
   const types = itemTypes();
@@ -1302,6 +1338,7 @@ async function startVoiceMemo() {
   }
 
   try {
+    armIntentionalPicker();
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     session.stream = stream;
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -1447,9 +1484,9 @@ async function handlePinKey(key) {
       pinError = '';
       applyPrivacyBlur(false);
       render();
-    } catch (_) {
+    } catch (err) {
       pinBuffer = '';
-      pinError = 'That PIN did not match. Try again.';
+      pinError = (err && err.message) || 'That PIN did not match. Try again.';
       renderLockScreen();
     }
     return;
@@ -1514,7 +1551,14 @@ async function handleAuthAction(a, el) {
   if (a === 'auth-migrate') { authMode = 'migrate'; render(); return true; }
   if (a === 'auth-signin') {
     try {
-      await Store.login($('#auth-username').value, $('#auth-pass').value);
+      const username = $('#auth-username').value;
+      const remaining = await Store.authLockoutRemainingMs(username);
+      if (remaining > 0) {
+        authError = 'Too many attempts. Try again in ' + Math.ceil(remaining / 1000) + 's.';
+        render();
+        return true;
+      }
+      await Store.login(username, $('#auth-pass').value);
       render();
     } catch (err) {
       authError = err.message || 'That username or passphrase did not match.';
@@ -1642,6 +1686,18 @@ document.addEventListener('click', async (e) => {
   if (Store.isLocked()) {
     const pinBtn = e.target.closest('[data-action="pin-key"]');
     if (pinBtn) await handlePinKey(pinBtn.dataset.key);
+    const unlockBtn = e.target.closest('[data-action="unlock-passphrase"]');
+    if (unlockBtn) {
+      try {
+        await Store.unlockWithPassphrase($('#unlock-pass') ? $('#unlock-pass').value : '');
+        pinError = '';
+        applyPrivacyBlur(false);
+        render();
+      } catch (err) {
+        pinError = (err && err.message) || 'That username or passphrase did not match.';
+        renderLockScreen();
+      }
+    }
     return;
   }
 
@@ -1656,7 +1712,7 @@ document.addEventListener('click', async (e) => {
 
   if (a === 'sheet-backdrop') { if (e.target === el) closeSheet(); return; }
   if (a === 'close-sheet') { closeSheet(); return; }
-  if (a === 'lock-now') { clearSessionBuffers(); Store.lock(); pinBuffer = ''; render(); return; }
+  if (a === 'lock-now') { clearSessionBuffers(); Store.lockSession(); pinBuffer = ''; render(); return; }
   if (a === 'logout') { logoutNow(); return; }
   if (a === 'voice-memo') { startVoiceMemo(); return; }
 
@@ -1724,7 +1780,7 @@ document.addEventListener('click', async (e) => {
   }
   if (a === 'scan-manifest') { scanSheet(); return; }
   if (a === 'take-manifest-photo') { openManifestCamera(); return; }
-  if (a === 'upload-manifest-photo') { $('#manifest-upload-input').click(); return; }
+  if (a === 'upload-manifest-photo') { armIntentionalPicker(); $('#manifest-upload-input').click(); return; }
   if (a === 'cancel-camera') { stopCameraTracks(); scanSheet(); return; }
   if (a === 'snap-manifest-photo') { snapManifestPhoto(); return; }
   if (a === 'retry-scan') {
@@ -2020,7 +2076,7 @@ document.addEventListener('click', async (e) => {
     } catch (err) { toast(err.message || 'Could not export backup'); }
     return;
   }
-  if (a === 'restore') { $('#restore-file').click(); return; }
+  if (a === 'restore') { armIntentionalPicker(); $('#restore-file').click(); return; }
   if (a === 'export-json') { download('route-assistant-history-' + todayKey() + '.json', JSON.stringify({ app: 'Route Assistant', exportedAt: new Date().toISOString(), history: state().history, itemTypes: itemTypes() }, null, 2), 'application/json'); return; }
   if (a === 'export-csv') { download('route-assistant-history-' + todayKey() + '.csv', historyCsv(), 'text/csv'); return; }
   if (a === 'export-daily-csv') { download('route-assistant-daily-' + exportDate() + '.csv', buildDailyCsv(dailyDay(), state()), 'text/csv'); return; }
@@ -2251,12 +2307,49 @@ document.addEventListener('pointercancel', endDrag);
 
 window.addEventListener('online', updateNetStatus);
 window.addEventListener('offline', updateNetStatus);
+document.addEventListener('click', (e) => {
+  const t = e.target;
+  if (!t) return;
+  if (t.matches && t.matches('input[type="file"]')) armIntentionalPicker();
+  const label = t.closest ? t.closest('label') : null;
+  if (label && label.querySelector && label.querySelector('input[type="file"]')) armIntentionalPicker();
+}, true);
+
+function lockForBackground() {
+  applyPrivacyBlur(true);
+  if (intentionalPicker) return;
+  if (Store.needsLogin() || Store.isLocked()) {
+    renderLockScreen();
+    return;
+  }
+  clearSessionBuffers();
+  Store.lockSession();
+  pinBuffer = '';
+  pinError = '';
+  render();
+}
+
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) applyPrivacyBlur(true);
-  else if (!Store.isLocked()) applyPrivacyBlur(false);
+  if (document.hidden) lockForBackground();
+  else if (intentionalPicker) {
+    intentionalPicker = false;
+    if (!Store.isLocked()) applyPrivacyBlur(false);
+  } else if (Store.isLocked()) {
+    render();
+  } else {
+    applyPrivacyBlur(false);
+  }
 });
-window.addEventListener('pagehide', () => applyPrivacyBlur(true));
-window.addEventListener('pageshow', () => { if (!Store.isLocked()) applyPrivacyBlur(false); });
+window.addEventListener('pagehide', () => lockForBackground());
+window.addEventListener('pageshow', () => {
+  if (intentionalPicker) {
+    intentionalPicker = false;
+    if (!Store.isLocked()) applyPrivacyBlur(false);
+    return;
+  }
+  if (Store.isLocked()) render();
+  else applyPrivacyBlur(false);
+});
 
 (async function init() {
   await Store.initEncrypted();
