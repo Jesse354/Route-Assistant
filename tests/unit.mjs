@@ -25,7 +25,21 @@ const {
   STOP_STATUS_LABELS,
   todayKey
 } = await import('../src/store.js');
-const { encryptJson, decryptJson, getOrCreateDeviceKey, cryptographicWipeAll, sanitizeText } = await import('../src/crypto.js');
+const {
+  encryptJson,
+  decryptJson,
+  getOrCreateDeviceKey,
+  cryptographicWipeAll,
+  sanitizeText,
+  hashUsername,
+  legacyHashUsername,
+  sha256Hex,
+  DEVICE_USERNAME_HMAC_STORAGE_KEY,
+  deriveExtractableKeyFromSecret,
+  generateSaltB64,
+  base64ToBytes
+} = await import('../src/crypto.js');
+const { makeProfileId, REGISTRY_KEY, MIN_ACCOUNT_PASSPHRASE_LENGTH } = await import('../src/accounts.js');
 const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.js');
 const { parseStopList } = await import('../src/importParser.js');
 const { parseProductList, parseProductXlsx } = await import('../src/productImport.js');
@@ -42,7 +56,7 @@ async function signInCulligan(username = 'culligan-test') {
   await Store.initEncrypted();
   await Store.createAccount({
     username,
-    passphrase: '2468',
+    passphrase: 'culligan-pass',
     profile: {
       clientName: 'Culligan (Test Profile)',
       useProductSpecifics: true,
@@ -408,7 +422,7 @@ await check('strict per-client isolation, geocache namespace, scoped wipe, and w
   await Store.initEncrypted();
   await Store.createAccount({
     username: 'fedex-a',
-    passphrase: 'aaaa',
+    passphrase: 'fedex-pass-a',
     profile: {
       clientName: 'FedEx',
       useProductSpecifics: false,
@@ -440,7 +454,7 @@ await check('strict per-client isolation, geocache namespace, scoped wipe, and w
 
   await Store.createAccount({
     username: 'culligan-b',
-    passphrase: 'bbbb',
+    passphrase: 'culligan-b-pass',
     profile: {
       clientName: CULLIGAN_TEST_CLIENT_NAME,
       useProductSpecifics: true,
@@ -469,7 +483,7 @@ await check('strict per-client isolation, geocache namespace, scoped wipe, and w
   assert.equal(Store.get().history.length, 0);
   assert.equal(localStorage.getItem(clientStateKey(idA)) != null, true);
   Store.logout();
-  await Store.login('fedex-a', 'aaaa');
+  await Store.login('fedex-a', 'fedex-pass-a');
   assert.equal(Store.get().days[date].stops[0].stopNumber, '380-3026');
   assert.equal(Store.get().geocodeCache['120 s oak'].lat, 43.6);
 });
@@ -531,6 +545,179 @@ await check('settings edits preserve historical stops', async () => {
   assert.equal(Store.get().days[date].stops[0].stopNumber, 'T14');
   assert.equal(Store.get().history[0].name, 'Oak St Bakery');
   assert.equal(Store.get().profile.clientName, 'Renamed Client');
+});
+
+await check('account creation rejects passphrases under 8 characters and accepts 8+', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  assert.equal(MIN_ACCOUNT_PASSPHRASE_LENGTH, 8);
+  await assert.rejects(
+    () => Store.createAccount({ username: 'short-pass', passphrase: '1234567', profile: { clientName: 'FedEx' } }),
+    /at least 8 characters/
+  );
+  await Store.createAccount({
+    username: 'long-pass',
+    passphrase: '12345678',
+    profile: { clientName: 'FedEx', useProductSpecifics: false }
+  });
+  assert.equal(Store.isSignedIn(), true);
+  await Store.setPin('2468');
+  assert.equal(Store.hasPin(), true);
+  await assert.rejects(() => Store.setPin('123'), /at least 4 digits/);
+  await assert.rejects(() => Store.setPin('abcd'), /at least 4 digits/);
+});
+
+await check('legacy short passphrases can still sign in', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  const username = 'legacy-user';
+  const passphrase = '2468';
+  const profileId = makeProfileId();
+  const salt = generateSaltB64();
+  const key = await deriveExtractableKeyFromSecret(passphrase, base64ToBytes(salt), 250000);
+  const verify = await encryptJson({ marker: 'route-assistant-account-ok', profileId }, key);
+  const hash = await hashUsername(username);
+  localStorage.setItem(REGISTRY_KEY, JSON.stringify({
+    v: 1,
+    accounts: { [hash]: { profileId, salt, iter: 250000, verify } }
+  }));
+  await Store.login(username, passphrase);
+  assert.equal(Store.activeProfileId(), profileId);
+});
+
+await check('username registry keys use per-device HMAC-SHA-256, not unsalted SHA-256', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'culligan',
+    passphrase: 'culligan-pass',
+    profile: { clientName: 'Culligan (Test Profile)', useProductSpecifics: true, isTestProfile: true }
+  });
+  const hmac = await hashUsername('culligan');
+  const unsalted = await sha256Hex('culligan');
+  const legacy = await legacyHashUsername('culligan');
+  assert.equal(legacy, unsalted);
+  assert.notEqual(hmac, unsalted);
+  const raw = localStorage.getItem(REGISTRY_KEY) || '';
+  const reg = JSON.parse(raw);
+  assert.ok(reg.accounts[hmac]);
+  assert.equal(reg.accounts[unsalted], undefined);
+  assert.equal(raw.includes(unsalted), false);
+  assert.ok(localStorage.getItem(DEVICE_USERNAME_HMAC_STORAGE_KEY));
+  const secret = Buffer.from(localStorage.getItem(DEVICE_USERNAME_HMAC_STORAGE_KEY), 'base64');
+  assert.equal(secret.length, 32);
+});
+
+await check('legacy unsalted registry entries migrate cleanly on sign-in', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'culligan',
+    passphrase: 'culligan-pass',
+    profile: { clientName: 'Culligan (Test Profile)', useProductSpecifics: true, isTestProfile: true }
+  });
+  const profileId = Store.activeProfileId();
+  const hmac = await hashUsername('culligan');
+  const unsalted = await legacyHashUsername('culligan');
+  const reg = JSON.parse(localStorage.getItem(REGISTRY_KEY));
+  const rec = reg.accounts[hmac];
+  delete reg.accounts[hmac];
+  reg.accounts[unsalted] = rec;
+  localStorage.setItem(REGISTRY_KEY, JSON.stringify(reg));
+  Store.logout();
+  await Store.login('culligan', 'culligan-pass');
+  assert.equal(Store.activeProfileId(), profileId);
+  const migrated = JSON.parse(localStorage.getItem(REGISTRY_KEY));
+  assert.ok(migrated.accounts[hmac]);
+  assert.equal(migrated.accounts[unsalted], undefined);
+});
+
+await check('setPin zeroes the raw exported key buffer and makeProfileId uses CSPRNG', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'pin-hygiene',
+    passphrase: 'hygiene-pass',
+    profile: { clientName: 'FedEx', useProductSpecifics: false }
+  });
+  const fills = [];
+  const origFill = Uint8Array.prototype.fill;
+  Uint8Array.prototype.fill = function patchedFill(...args) {
+    fills.push({ length: this.length, value: args[0] });
+    return origFill.apply(this, args);
+  };
+  try {
+    await Store.setPin('2468');
+  } finally {
+    Uint8Array.prototype.fill = origFill;
+  }
+  assert.ok(fills.some((f) => f.length === 32 && f.value === 0));
+
+  const origRandom = Math.random;
+  let randomCalls = 0;
+  Math.random = () => {
+    randomCalls += 1;
+    return origRandom();
+  };
+  let id;
+  try {
+    id = makeProfileId();
+  } finally {
+    Math.random = origRandom;
+  }
+  assert.equal(randomCalls, 0);
+  assert.match(id, /^p_[0-9a-f]{32}$/);
+
+  const fs = await import('node:fs');
+  for (const file of ['src/accounts.js', 'src/crypto.js']) {
+    const text = fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+    assert.equal(text.includes('Math.random'), false, file);
+  }
+  const storeSrc = fs.readFileSync(new URL('../src/store.js', import.meta.url), 'utf8');
+  assert.match(storeSrc, /finally\s*\{\s*raw\.fill\(0\);/);
+});
+
+await check('wiping one client never breaks another client HMAC registry lookup or vault', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'fedex-keep',
+    passphrase: 'fedex-keep-pass',
+    profile: { clientName: 'FedEx', useProductSpecifics: false }
+  });
+  const idKeep = Store.activeProfileId();
+  const date = todayKey();
+  Store.update((st) => {
+    st.days[date] = {
+      date,
+      stops: [{
+        id: 'st_keep', stopNumber: '380-3026', customerName: 'John Smith',
+        address: '120 S Oak St [Boise, ID 83702]', status: 'pending', counts: {}, bottleReturns: 0, logNote: ''
+      }],
+      phase: 'before',
+      phaseTimes: {}
+    };
+  });
+  await Store.flush();
+  Store.logout();
+
+  await Store.createAccount({
+    username: 'culligan-wipe',
+    passphrase: 'culligan-wipe-pass',
+    profile: { clientName: 'Culligan (Test Profile)', useProductSpecifics: true, isTestProfile: true }
+  });
+  const hmacKeep = await hashUsername('fedex-keep');
+  const hmacWipe = await hashUsername('culligan-wipe');
+  const secretBefore = localStorage.getItem(DEVICE_USERNAME_HMAC_STORAGE_KEY);
+  await Store.wipeCurrentAccount();
+  assert.equal(localStorage.getItem(DEVICE_USERNAME_HMAC_STORAGE_KEY), secretBefore);
+  const afterWipe = JSON.parse(localStorage.getItem(REGISTRY_KEY));
+  assert.ok(afterWipe.accounts[hmacKeep]);
+  assert.ok(afterWipe.accounts[hmacWipe]);
+  Store.logout();
+  await Store.login('fedex-keep', 'fedex-keep-pass');
+  assert.equal(Store.activeProfileId(), idKeep);
+  assert.equal(Store.get().days[date].stops[0].stopNumber, '380-3026');
 });
 
 await check('client bundle has no xAI key material', async () => {

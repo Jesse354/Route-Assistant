@@ -73,8 +73,8 @@ async function createCulliganAccount(p, username = 'culliganqa') {
   await p.waitForSelector('[data-action="auth-mode"]');
   await p.click('[data-action="auth-mode"][data-mode="create"]');
   await p.fill('#auth-username', username);
-  await p.fill('#auth-pass', '2468');
-  await p.fill('#auth-confirm', '2468');
+  await p.fill('#auth-pass', 'culligan-pass');
+  await p.fill('#auth-confirm', 'culligan-pass');
   await p.fill('#auth-client', 'Culligan (Test Profile)');
   await p.click('[data-action="load-culligan-preset"]');
   await p.click('[data-action="setup-next"]');
@@ -92,10 +92,21 @@ try {
   record('launch shows Sign In / Create Account', signInVisible > 0);
 
   await page.click('[data-action="auth-mode"][data-mode="create"]');
+  const createCopy = await page.locator('#auth-root').innerText();
+  record(
+    'create account copy requires 8+ passphrase and 4+ digit PIN',
+    createCopy.includes('Passphrases require at least 8 characters') && createCopy.includes('4+ digits')
+  );
   await page.fill('#auth-username', 'fedexqa');
   await page.fill('#auth-pass', '1111');
   await page.fill('#auth-confirm', '1111');
   await page.fill('#auth-client', 'FedEx');
+  await page.click('[data-action="setup-next"]');
+  await page.waitForSelector('.danger-text');
+  const shortPass = await page.locator('.danger-text').innerText();
+  record('account creation rejects passphrases under 8 characters', /at least 8 characters/i.test(shortPass), shortPass);
+  await page.fill('#auth-pass', 'fedex-qa-pass');
+  await page.fill('#auth-confirm', 'fedex-qa-pass');
   await page.click('[data-action="setup-next"]');
   await page.click('[data-action="setup-products"][data-yes="0"]');
   await page.click('[data-action="setup-next"]');
@@ -343,7 +354,7 @@ try {
   await page.click('[data-action="logout"]');
   await page.waitForSelector('[data-action="auth-signin"]');
   await page.fill('#auth-username', 'fedexqa');
-  await page.fill('#auth-pass', '1111');
+  await page.fill('#auth-pass', 'fedex-qa-pass');
   await page.click('[data-action="auth-signin"]');
   await page.waitForSelector('.stop', { timeout: 15000 });
   const stillFedex = await page.locator('.stop-name').first().innerText();
@@ -372,6 +383,12 @@ try {
   const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const desk = await desktop.newPage();
   await desk.goto(base, { waitUntil: 'networkidle' });
+  await desk.click('[data-action="auth-mode"][data-mode="create"]');
+  const deskCopy = await desk.locator('#auth-root').innerText();
+  record(
+    'desktop create account copy requires 8+ passphrase',
+    deskCopy.includes('Passphrases require at least 8 characters') && deskCopy.includes('4+ digits')
+  );
   await createCulliganAccount(desk, 'culligandesk');
   await desk.click('[data-action="load-sample"]');
   await desk.click('.next-card [data-action="complete"]');

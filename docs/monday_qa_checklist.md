@@ -27,9 +27,10 @@ Zero personal or employer data anywhere in code, defaults, sample files, or expo
 
 ## 5. Hardened Security Baseline
 - [ ] **At-rest encryption:** Inspect `localStorage` and `IndexedDB` in DevTools — zero plaintext customer names, addresses, notes, or delivery logs. All customer PII encrypted with AES-256-GCM (Web Crypto API).
+- [ ] **Passphrases & PIN:** New account passphrases require at least 8 characters. Optional quick-unlock PINs require 4+ digits. Existing shorter legacy passphrases can still sign in.
 - [ ] **Lock & privacy:** PIN unlock gates customer data; configurable auto-lock timeout locks cleanly; privacy blur obscures content when backgrounded/switched.
 - [ ] **Wipe Current Account Data:** One-tap confirmation wipes only the signed-in client's namespaced keys, geocache, and in-memory state. Other client profiles stay intact.
-- [ ] **Multi-client isolation:** Each account has its own PBKDF2 salt, AES-256-GCM key, and `ra_client_<profileId>_*` storage, including `ra_client_<profileId>_geocache`.
+- [ ] **Multi-client isolation:** Each account has its own PBKDF2 salt, AES-256-GCM key, and `ra_client_<profileId>_*` storage, including `ra_client_<profileId>_geocache`. Username registry keys use per-device HMAC-SHA-256, with a one-time migration from legacy unsalted SHA-256 keys.
 - [ ] **Culligan (Test Profile):** Built-in preset and v1 migration are labeled as a testing profile, not an official corporate account.
 - [ ] **Proxy & client hardening:** `XAI_API_KEY` exists strictly server-side (grep client bundle for key/x.ai tokens = 0 hits); strict CSP header/meta; XSS payloads in imported CSV/manifest fields (`<img src=x onerror=alert(1)>`) render strictly as plain text.
 

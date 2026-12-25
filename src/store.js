@@ -614,12 +614,16 @@ export const Store = {
   async setPin(pin) {
     if (!signedIn || locked) throw new Error('Sign in before setting a PIN');
     const clean = String(pin || '').trim();
-    if (clean.length < 4) throw new Error('PIN must be at least 4 characters');
+    if (!/^\d{4,}$/.test(clean)) throw new Error('PIN must be at least 4 digits');
     const saltB64 = generateSaltB64();
     const pinKey = await deriveKeyFromSecret(clean, base64ToBytes(saltB64));
     const raw = await exportRawKey(activeCryptoKey);
-    const wrapped = await encryptBytes(raw, pinKey);
-    writePinMeta({ v: 2, salt: saltB64, iter: 250000, wrapped });
+    try {
+      const wrapped = await encryptBytes(raw, pinKey);
+      writePinMeta({ v: 2, salt: saltB64, iter: 250000, wrapped });
+    } finally {
+      raw.fill(0);
+    }
     notify();
     return true;
   },
@@ -633,16 +637,20 @@ export const Store = {
     const pinKey = await deriveKeyFromSecret(String(pin || '').trim(), base64ToBytes(meta.salt), meta.iter || 250000);
     if (meta.wrapped) {
       const raw = await decryptBytes(meta.wrapped, pinKey);
-      const key = await importAesKey(raw, true);
-      const profileId = activeProfileId || (state.profile && state.profile.profileId);
-      if (!profileId) throw new Error('No active profile');
-      state = await loadClientPartition(profileId, key);
-      activeCryptoKey = key;
-      activeProfileId = profileId;
-      signedIn = true;
-      locked = false;
-      notify();
-      return true;
+      try {
+        const key = await importAesKey(raw, true);
+        const profileId = activeProfileId || (state.profile && state.profile.profileId);
+        if (!profileId) throw new Error('No active profile');
+        state = await loadClientPartition(profileId, key);
+        activeCryptoKey = key;
+        activeProfileId = profileId;
+        signedIn = true;
+        locked = false;
+        notify();
+        return true;
+      } finally {
+        raw.fill(0);
+      }
     }
     throw new Error('That PIN did not match. Try again.');
   },

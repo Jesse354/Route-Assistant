@@ -280,13 +280,15 @@ function renderAuthScreen() {
 
   if (authMode === 'signin') {
     html += '<label for="auth-username">Username</label><input id="auth-username" autocomplete="username" />' +
-      '<label for="auth-pass">Passphrase / PIN</label><input id="auth-pass" type="password" autocomplete="current-password" />' +
+      '<label for="auth-pass">Passphrase</label><input id="auth-pass" type="password" autocomplete="current-password" />' +
+      '<p class="muted small">Existing accounts can sign in with their current passphrase. New passphrases require at least 8 characters. Optional quick-unlock PINs require 4+ digits.</p>' +
       '<button class="btn block mt-10" data-action="auth-signin">Sign In</button>';
   } else if (authMode === 'migrate') {
     html += '<p class="muted small mt-8">Create a ' + esc(CULLIGAN_TEST_CLIENT_NAME) + ' login. Your existing stops, history, and settings will move into that isolated account.</p>' +
       '<label for="auth-username">Username</label><input id="auth-username" autocomplete="username" />' +
-      '<label for="auth-pass">Passphrase / PIN</label><input id="auth-pass" type="password" autocomplete="new-password" />' +
-      '<label for="auth-confirm">Confirm passphrase / PIN</label><input id="auth-confirm" type="password" autocomplete="new-password" />' +
+      '<label for="auth-pass">Passphrase</label><input id="auth-pass" type="password" minlength="8" autocomplete="new-password" />' +
+      '<label for="auth-confirm">Confirm passphrase</label><input id="auth-confirm" type="password" minlength="8" autocomplete="new-password" />' +
+      '<p class="muted small">Passphrases require at least 8 characters. Optional quick-unlock PINs require 4+ digits.</p>' +
       (legacyNeedsPin() ? '<label for="auth-legacy-pin">Previous PIN</label><input id="auth-legacy-pin" type="password" inputmode="numeric" />' : '') +
       '<button class="btn block mt-10" data-action="auth-migrate-save">Migrate into ' + esc(CULLIGAN_TEST_CLIENT_NAME) + '</button>';
   } else {
@@ -305,8 +307,9 @@ function renderSetupSteps() {
   let html = '<p class="muted small mt-8">Step ' + setupStep + ' of 3</p>';
   if (setupStep === 1) {
     html += '<label for="auth-username">Username</label><input id="auth-username" value="' + esc(d.username) + '" autocomplete="username" />' +
-      '<label for="auth-pass">Passphrase / PIN</label><input id="auth-pass" type="password" value="' + esc(d.passphrase) + '" autocomplete="new-password" />' +
-      '<label for="auth-confirm">Confirm passphrase / PIN</label><input id="auth-confirm" type="password" value="' + esc(d.confirm) + '" autocomplete="new-password" />' +
+      '<label for="auth-pass">Passphrase</label><input id="auth-pass" type="password" minlength="8" value="' + esc(d.passphrase) + '" autocomplete="new-password" />' +
+      '<label for="auth-confirm">Confirm passphrase</label><input id="auth-confirm" type="password" minlength="8" value="' + esc(d.confirm) + '" autocomplete="new-password" />' +
+      '<p class="muted small">Passphrases require at least 8 characters. Optional quick-unlock PINs require 4+ digits.</p>' +
       '<label for="auth-client">Client name</label><input id="auth-client" value="' + esc(d.clientName) + '" placeholder="e.g. FedEx" />' +
       '<button class="btn outline block mt-8" data-action="load-culligan-preset">' + esc(CULLIGAN_TEST_PRESET_LABEL) + '</button>' +
       '<p class="muted small">The Culligan preset is a testing profile with sample products and pay settings. It contains zero customer data.</p>' +
@@ -680,7 +683,7 @@ function renderSettings() {
     '<button class="btn ghost sm mt-8" data-action="save-pay">Save pay settings</button></div>';
 
   html += '<div class="card"><h2>Security</h2>' +
-    '<p class="muted small">This client\'s route data is encrypted with its own key. Set a PIN to lock the app after inactivity.</p>' +
+    '<p class="muted small">This client\'s route data is encrypted with its own key. Account passphrases require at least 8 characters. Set an optional quick-unlock PIN (4+ digits) to lock the app after inactivity.</p>' +
     '<p class="muted small">' + (Store.hasPin() ? 'PIN lock is on.' : 'PIN lock is off.') + '</p>' +
     '<label for="auto-lock">Auto-lock after minutes (0 = off)</label>' +
     '<input id="auto-lock" inputmode="numeric" value="' + esc(s.security.autoLockMinutes) + '" />' +
@@ -1514,14 +1517,15 @@ async function handleAuthAction(a, el) {
       await Store.login($('#auth-username').value, $('#auth-pass').value);
       render();
     } catch (err) {
-      authError = err.message || 'That username or passphrase / PIN did not match.';
+      authError = err.message || 'That username or passphrase did not match.';
       render();
     }
     return true;
   }
   if (a === 'auth-migrate-save') {
     const pass = $('#auth-pass').value;
-    if (pass !== $('#auth-confirm').value) { authError = 'Passphrase / PIN confirmation does not match.'; render(); return true; }
+    if (pass.length < 8) { authError = 'Passphrase must be at least 8 characters.'; render(); return true; }
+    if (pass !== $('#auth-confirm').value) { authError = 'Passphrase confirmation does not match.'; render(); return true; }
     try {
       await Store.migrateLegacyToCulligan({
         username: $('#auth-username').value,
@@ -1587,8 +1591,8 @@ async function handleAuthAction(a, el) {
     readSetupDraftFromDom();
     if (setupStep === 1) {
       if (!setupDraft.username.trim() || setupDraft.username.trim().length < 2) { authError = 'Username must be at least 2 characters.'; render(); return true; }
-      if (setupDraft.passphrase.length < 4) { authError = 'Passphrase / PIN must be at least 4 characters.'; render(); return true; }
-      if (setupDraft.passphrase !== setupDraft.confirm) { authError = 'Passphrase / PIN confirmation does not match.'; render(); return true; }
+      if (setupDraft.passphrase.length < 8) { authError = 'Passphrase must be at least 8 characters.'; render(); return true; }
+      if (setupDraft.passphrase !== setupDraft.confirm) { authError = 'Passphrase confirmation does not match.'; render(); return true; }
       if (!setupDraft.clientName.trim()) { authError = 'Enter a client name.'; render(); return true; }
     }
     if (setupStep === 2 && setupDraft.useProductSpecifics == null) { authError = 'Choose Yes or No for product specifics.'; render(); return true; }
