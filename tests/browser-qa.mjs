@@ -523,6 +523,70 @@ try {
   const culliganLeak = await page.locator('text=Oak St Bakery').count();
   record('logging back into FedEx shows only FedEx stops', stillFedex.includes('380-3026') && culliganLeak === 0, stillFedex);
 
+  await page.click('[data-tab="settings"]');
+  await page.waitForSelector('text=Team / Admins');
+  const teamCopy = await page.locator('text=Team / Admins').count();
+  record('admin settings show Team / Admins for the first client user', teamCopy > 0);
+  page.once('dialog', async (dialog) => { await dialog.accept('fedex-qa-pass'); });
+  await page.click('[data-action="team-toggle-role"][data-username="fedexqa"]');
+  await page.waitForTimeout(400);
+  const lastAdminBlocked = await page.locator('#toast').innerText().catch(() => '');
+  record('demoting the last admin is blocked in the UI', /at least one admin/i.test(lastAdminBlocked), lastAdminBlocked);
+
+  await page.waitForSelector('#team-username');
+  await page.fill('#team-username', 'fedex-driver');
+  await page.fill('#team-pass', 'fedex-driver-pass');
+  await page.selectOption('#team-role', 'driver');
+  await page.click('[data-action="team-add"]');
+  await page.waitForSelector('text=fedex-driver', { timeout: 15000 });
+  await page.click('[data-action="logout"]');
+  await page.waitForSelector('[data-action="auth-signin"]');
+  for (let i = 0; i < 3; i++) {
+    await page.fill('#auth-username', 'fedex-driver');
+    await page.fill('#auth-pass', 'wrong-driver');
+    await page.click('[data-action="auth-signin"]');
+    await page.waitForSelector('.danger-text');
+  }
+  await page.click('[data-action="admin-unlock-open"]');
+  await page.waitForSelector('#admin-unlock-form');
+  await page.fill('#admin-target', 'fedex-driver');
+  await page.fill('#admin-username', 'fedexqa');
+  await page.fill('#admin-pass', 'fedex-qa-pass');
+  await page.click('[data-action="admin-clear-lockout"]');
+  try {
+    await page.waitForFunction(() => /Lockout cleared/i.test((document.querySelector('#auth-root') || {}).innerText || ''), { timeout: 20000 });
+  } catch (err) {
+    throw new Error('admin clear UI: ' + (await page.locator('#auth-root').innerText()) + ' fields=' + JSON.stringify(await page.evaluate(() => ({
+      target: document.querySelector('#admin-target') && document.querySelector('#admin-target').value,
+      admin: document.querySelector('#admin-username') && document.querySelector('#admin-username').value,
+      passLen: document.querySelector('#admin-pass') && document.querySelector('#admin-pass').value.length
+    }))));
+  }
+  await page.fill('#auth-username', 'fedex-driver');
+  await page.fill('#auth-pass', 'fedex-driver-pass');
+  await page.click('[data-action="auth-signin"]');
+  await page.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
+  record('client admin can clear a driver lockout from the sign-in screen', (await page.locator('[data-action="load-sample"]').count()) > 0);
+
+  await page.click('[data-action="logout"]');
+  await page.click('[data-action="admin-unlock-open"]');
+  await page.fill('#admin-target', 'fedex-driver');
+  await page.fill('#admin-username', 'fedexqa');
+  await page.fill('#admin-pass', 'fedex-qa-pass');
+  await page.fill('#admin-temp-pass', 'temp-driver-pass');
+  await page.click('[data-action="admin-reset-pass"]');
+  await page.waitForTimeout(400);
+  await page.fill('#auth-username', 'fedex-driver');
+  await page.fill('#auth-pass', 'temp-driver-pass');
+  await page.click('[data-action="auth-signin"]');
+  await page.waitForSelector('[data-action="force-passphrase"]', { timeout: 15000 });
+  record('admin passphrase reset forces a new passphrase and keeps the driver session usable', true);
+  await page.fill('#new-pass', 'driver-final-pass');
+  await page.fill('#new-pass-confirm', 'driver-final-pass');
+  page.once('dialog', async (dialog) => { await dialog.accept('temp-driver-pass'); });
+  await page.click('[data-action="force-passphrase"]');
+  await page.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
+
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
   record('zero horizontal overflow on 390x844 mobile', overflow);
 
@@ -552,6 +616,10 @@ try {
     deskCopy.includes('Passphrases require at least 8 characters') && deskCopy.includes('4+ digits')
   );
   await createCulliganAccount(desk, 'culligandesk');
+  await desk.click('[data-tab="settings"]');
+  await desk.waitForSelector('text=Team / Admins');
+  record('desktop admin settings show Team / Admins', (await desk.locator('text=Team / Admins').count()) > 0);
+  await desk.click('[data-tab="route"]');
   await desk.click('[data-action="load-sample"]');
   await desk.click('.next-card [data-action="complete"]');
   await desk.waitForSelector('[data-row-qty="0"]');

@@ -18,7 +18,7 @@ export function lockoutBackoffMs(failCount) {
 }
 
 function emptyState() {
-  return { v: 1, device: { fails: 0, until: 0 }, accounts: {}, pins: {} };
+  return { v: 1, device: { fails: 0, until: 0 }, accounts: {}, pins: {}, admins: {} };
 }
 
 function readLockout() {
@@ -30,6 +30,7 @@ function readLockout() {
     if (!parsed.device || typeof parsed.device !== 'object') parsed.device = { fails: 0, until: 0 };
     if (!parsed.accounts || typeof parsed.accounts !== 'object') parsed.accounts = {};
     if (!parsed.pins || typeof parsed.pins !== 'object') parsed.pins = {};
+    if (!parsed.admins || typeof parsed.admins !== 'object') parsed.admins = {};
     return parsed;
   } catch (_) {
     return emptyState();
@@ -110,6 +111,38 @@ export function clearAuthLockout(accountKey) {
 export function clearPinLockout(profileId) {
   const state = readLockout();
   state.device = { fails: 0, until: 0 };
+  if (profileId && state.pins[profileId]) delete state.pins[profileId];
+  writeLockout(state);
+}
+
+export function adminLockoutRemainingMs(adminKey, now = Date.now()) {
+  const state = readLockout();
+  const admin = adminKey ? state.admins[adminKey] : null;
+  return remainingMs(admin, now);
+}
+
+export function assertAdminNotLockedOut(adminKey) {
+  const remaining = adminLockoutRemainingMs(adminKey);
+  if (remaining > 0) throw new Error(lockoutMessage(remaining));
+}
+
+export function recordAdminFailure(adminKey) {
+  const state = readLockout();
+  if (adminKey) state.admins[adminKey] = bump(state.admins[adminKey]);
+  writeLockout(state);
+  return adminLockoutRemainingMs(adminKey);
+}
+
+export function clearAdminLockout(adminKey) {
+  const state = readLockout();
+  if (adminKey && state.admins[adminKey]) delete state.admins[adminKey];
+  writeLockout(state);
+}
+
+export function clearAccountLockout(accountKey, profileId) {
+  const state = readLockout();
+  state.device = { fails: 0, until: 0 };
+  if (accountKey && state.accounts[accountKey]) delete state.accounts[accountKey];
   if (profileId && state.pins[profileId]) delete state.pins[profileId];
   writeLockout(state);
 }

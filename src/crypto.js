@@ -318,6 +318,33 @@ export async function importAesKey(rawBytes, extractable = false) {
   return subtle.importKey('raw', rawBytes, { name: 'AES-GCM', length: 256 }, extractable, ['encrypt', 'decrypt']);
 }
 
+/** Generate a random extractable AES-256-GCM key for DEK / Client Admin Key use. */
+export async function generateAesKey(extractable = true) {
+  const subtle = getSubtle();
+  if (!subtle) throw new Error('Web Crypto API unavailable');
+  return subtle.generateKey({ name: 'AES-GCM', length: 256 }, extractable, ['encrypt', 'decrypt']);
+}
+
+/** Wrap an AES key under another AES key. Temporary raw bytes are always zeroed. */
+export async function wrapAesKey(targetKey, wrappingKey) {
+  const raw = await exportRawKey(targetKey);
+  try {
+    return await encryptBytes(raw, wrappingKey);
+  } finally {
+    raw.fill(0);
+  }
+}
+
+/** Unwrap an AES key. Temporary raw bytes are always zeroed. */
+export async function unwrapAesKey(envelope, wrappingKey, extractable = true) {
+  const raw = await decryptBytes(envelope, wrappingKey);
+  try {
+    return await importAesKey(raw, extractable);
+  } finally {
+    raw.fill(0);
+  }
+}
+
 /** Derive an extractable AES-256-GCM key so it can be wrapped under an optional PIN. */
 export async function deriveExtractableKeyFromSecret(secret, saltBytes, iterations = PBKDF2_ITERATIONS) {
   const subtle = getSubtle();

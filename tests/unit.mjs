@@ -955,6 +955,190 @@ await check('intentional picker failsafe and settle cleanup are wired in app.js'
   assert.match(app, /lockScreenLockoutRemainingMs/);
 });
 
+await check('new client starts with one admin and last-admin demote/remove is blocked', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  const created = await Store.createAccount({
+    username: 'client-a-admin',
+    passphrase: 'client-a-admin-pass',
+    profile: { clientName: 'Client A', useProductSpecifics: false }
+  });
+  assert.equal(Store.activeRole(), 'admin');
+  assert.ok(created.clientId);
+  const team = await Store.listTeam();
+  assert.equal(team.length, 1);
+  assert.equal(team[0].role, 'admin');
+  await assert.rejects(
+    () => Store.changeTeamRoleWithPassphrases({
+      adminPassphrase: 'client-a-admin-pass',
+      username: 'client-a-admin',
+      role: 'driver'
+    }),
+    /at least one admin/
+  );
+  await assert.rejects(
+    () => Store.removeTeamUser({ adminPassphrase: 'client-a-admin-pass', username: 'client-a-admin' }),
+    /at least one admin/
+  );
+  await Store.addTeamUser({ username: 'client-a-admin-2', passphrase: 'client-a-admin-2-pass', role: 'admin' });
+  await Store.changeTeamRoleWithPassphrases({
+    adminPassphrase: 'client-a-admin-pass',
+    username: 'client-a-admin',
+    role: 'driver'
+  });
+  const after = await Store.listTeam();
+  assert.equal(after.find((u) => u.username === 'client-a-admin').role, 'driver');
+  assert.equal(after.filter((u) => u.role === 'admin').length, 1);
+});
+
+await check('admin can clear lockout and reset a driver passphrase without losing stops', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'org-admin',
+    passphrase: 'org-admin-pass',
+    profile: { clientName: 'Org A', useProductSpecifics: false }
+  });
+  await Store.addTeamUser({ username: 'org-driver', passphrase: 'org-driver-pass', role: 'driver' });
+  Store.logout();
+  await Store.login('org-driver', 'org-driver-pass');
+  const date = todayKey();
+  Store.update((st) => {
+    st.days[date] = {
+      date,
+      stops: [{
+        id: 'st_keep', stopNumber: '380-3026', customerName: 'John Smith',
+        address: '120 S Oak St [Boise, ID 83702]', status: 'pending', counts: {}, bottleReturns: 0, logNote: ''
+      }],
+      phase: 'before',
+      phaseTimes: {}
+    };
+  });
+  await Store.flush();
+  Store.logout();
+  await assert.rejects(() => Store.login('org-driver', 'wrong-pass'), /did not match/);
+  await assert.rejects(() => Store.login('org-driver', 'wrong-pass'), /did not match/);
+  await assert.rejects(() => Store.login('org-driver', 'wrong-pass'), /Too many attempts/);
+  await Store.adminClearLockout({
+    targetUsername: 'org-driver',
+    adminUsername: 'org-admin',
+    adminPassphrase: 'org-admin-pass'
+  });
+  await Store.adminResetPassphrase({
+    targetUsername: 'org-driver',
+    adminUsername: 'org-admin',
+    adminPassphrase: 'org-admin-pass',
+    temporaryPassphrase: 'temp-driver-pass'
+  });
+  await Store.login('org-driver', 'temp-driver-pass');
+  assert.equal(Store.mustChangePassphrase(), true);
+  assert.equal(Store.get().days[date].stops[0].stopNumber, '380-3026');
+  await Store.changePassphrase({ currentPassphrase: 'temp-driver-pass', nextPassphrase: 'driver-new-pass' });
+  assert.equal(Store.mustChangePassphrase(), false);
+  Store.logout();
+  await Store.login('org-driver', 'driver-new-pass');
+  assert.equal(Store.get().days[date].stops[0].customerName, 'John Smith');
+});
+
+await check('cross-client admin unlock is rejected without leaking the other client', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'alpha-admin',
+    passphrase: 'alpha-admin-pass',
+    profile: { clientName: 'Alpha', useProductSpecifics: false }
+  });
+  await Store.addTeamUser({ username: 'alpha-driver', passphrase: 'alpha-driver-pass', role: 'driver' });
+  Store.logout();
+  await Store.createAccount({
+    username: 'beta-admin',
+    passphrase: 'beta-admin-pass',
+    profile: { clientName: 'Beta', useProductSpecifics: false }
+  });
+  Store.logout();
+  await assert.rejects(() => Store.login('alpha-driver', 'nope-pass-1'), /did not match/);
+  await assert.rejects(() => Store.login('alpha-driver', 'nope-pass-1'), /did not match/);
+  await assert.rejects(() => Store.login('alpha-driver', 'nope-pass-1'), /Too many attempts/);
+  await assert.rejects(
+    () => Store.adminClearLockout({
+      targetUsername: 'alpha-driver',
+      adminUsername: 'beta-admin',
+      adminPassphrase: 'beta-admin-pass'
+    }),
+    /did not match/
+  );
+  await assert.rejects(
+    () => Store.adminResetPassphrase({
+      targetUsername: 'alpha-driver',
+      adminUsername: 'beta-admin',
+      adminPassphrase: 'beta-admin-pass',
+      temporaryPassphrase: 'should-not-work'
+    }),
+    /did not match/
+  );
+  await assert.rejects(() => Store.login('alpha-driver', 'alpha-driver-pass'), /Too many attempts/);
+});
+
+await check('admin unlock prompt has independent HMAC lockout and encrypted audit events', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'audit-admin',
+    passphrase: 'audit-admin-pass',
+    profile: { clientName: 'Audit Co', useProductSpecifics: false }
+  });
+  await Store.addTeamUser({ username: 'audit-driver', passphrase: 'audit-driver-pass', role: 'driver' });
+  Store.logout();
+  await assert.rejects(
+    () => Store.adminClearLockout({
+      targetUsername: 'audit-driver',
+      adminUsername: 'audit-admin',
+      adminPassphrase: 'wrong-admin-pass'
+    }),
+    /did not match/
+  );
+  await assert.rejects(
+    () => Store.adminClearLockout({
+      targetUsername: 'audit-driver',
+      adminUsername: 'audit-admin',
+      adminPassphrase: 'wrong-admin-pass'
+    }),
+    /did not match/
+  );
+  await assert.rejects(
+    () => Store.adminClearLockout({
+      targetUsername: 'audit-driver',
+      adminUsername: 'audit-admin',
+      adminPassphrase: 'wrong-admin-pass'
+    }),
+    /Too many attempts/
+  );
+  const rawLock = localStorage.getItem(LOCKOUT_KEY) || '';
+  assert.equal(rawLock.includes('audit-admin'), false);
+  assert.equal(rawLock.includes('audit-driver'), false);
+  const adminHash = await hashUsername('admin-unlock:audit-admin');
+  assert.ok(JSON.parse(rawLock).admins[adminHash]);
+
+  const lockState = JSON.parse(rawLock);
+  lockState.admins[adminHash].until = 0;
+  localStorage.setItem(LOCKOUT_KEY, JSON.stringify(lockState));
+  await Store.adminClearLockout({
+    targetUsername: 'audit-driver',
+    adminUsername: 'audit-admin',
+    adminPassphrase: 'audit-admin-pass'
+  });
+  await Store.login('audit-admin', 'audit-admin-pass');
+  const audit = await Store.readAuditLog();
+  assert.ok(audit.some((e) => e.type === 'add_user'));
+  assert.ok(audit.some((e) => e.type === 'clear_lockout'));
+  const blobs = [];
+  for (let i = 0; i < localStorage.length; i++) blobs.push(localStorage.getItem(localStorage.key(i)) || '');
+  const joined = blobs.join('\n');
+  assert.equal(joined.includes('clear_lockout'), false);
+  assert.equal(joined.includes('audit-driver'), false);
+  assert.equal(joined.includes('John Smith'), false);
+});
+
 await check('client bundle has no xAI key material', async () => {
   const fs = await import('node:fs');
   const files = ['src/app.js', 'src/aiClient.js', 'src/store.js', 'index.html'];

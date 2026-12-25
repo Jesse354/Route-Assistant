@@ -60,6 +60,11 @@ let authError = '';
 let setupStep = 1;
 let setupDraft = null;
 let intentionalPicker = false;
+let adminUnlockOpen = false;
+let adminUnlockMode = 'clear';
+let adminUnlockError = '';
+let teamCache = [];
+let auditCache = [];
 let intentionalPickerTimer = null;
 let lockoutTimer = null;
 const INTENTIONAL_PICKER_FAILSAFE_MS = 10000;
@@ -237,7 +242,9 @@ function renderLockScreen() {
   }
   document.body.classList.add('app-locked');
   applyPrivacyBlur(true);
-  const signOutBtn = '<button type="button" class="btn ghost block mt-10" data-action="lock-sign-out">Sign out / Switch account</button>';
+  const signOutBtn = '<button type="button" class="btn ghost block mt-10" data-action="lock-sign-out">Sign out / Switch account</button>' +
+    '<button type="button" class="btn outline block mt-8" data-action="admin-unlock-open">Admin Unlock</button>' +
+    (adminUnlockOpen ? adminUnlockFormHtml() : '');
   if (Store.hasPin()) {
     const dots = Array.from({ length: Math.max(4, pinBuffer.length) }, (_, i) =>
       '<span class="pin-dot' + (i < pinBuffer.length ? ' filled' : '') + '"></span>'
@@ -326,6 +333,19 @@ function setChromeVisible(on) {
   if (logoutBtn) logoutBtn.hidden = !on;
 }
 
+function adminUnlockFormHtml() {
+  return '<div class="notice mt-8" id="admin-unlock-form">' +
+    '<p class="muted small">A client admin can clear a lockout or set a temporary passphrase. This cannot open another client\'s data.</p>' +
+    '<label for="admin-target">Locked-out username</label><input id="admin-target" autocomplete="off" />' +
+    '<label for="admin-username">Admin username</label><input id="admin-username" autocomplete="username" />' +
+    '<label for="admin-pass">Admin passphrase</label><input id="admin-pass" type="password" autocomplete="current-password" />' +
+    '<label for="admin-temp-pass">Temporary passphrase (reset only, 8+ characters)</label><input id="admin-temp-pass" type="password" minlength="8" />' +
+    (adminUnlockError ? '<p class="danger-text">' + esc(adminUnlockError) + '</p>' : '') +
+    '<div class="grid-2 mt-8"><button class="btn" data-action="admin-clear-lockout">Clear lockout</button>' +
+    '<button class="btn ghost" data-action="admin-reset-pass">Reset passphrase</button></div>' +
+    '<button class="btn ghost block mt-8" data-action="admin-unlock-close">Cancel</button></div>';
+}
+
 function renderAuthScreen() {
   const root = $('#auth-root');
   document.body.classList.add('auth-open');
@@ -351,7 +371,9 @@ function renderAuthScreen() {
     html += '<label for="auth-username">Username</label><input id="auth-username" autocomplete="username" />' +
       '<label for="auth-pass">Passphrase</label><input id="auth-pass" type="password" autocomplete="current-password" />' +
       '<p class="muted small">Existing accounts can sign in with their current passphrase. New passphrases require at least 8 characters. Optional quick-unlock PINs require 4+ digits.</p>' +
-      '<button class="btn block mt-10" data-action="auth-signin">Sign In</button>';
+      '<button class="btn block mt-10" data-action="auth-signin">Sign In</button>' +
+      '<button class="btn outline block mt-8" data-action="admin-unlock-open">Admin Unlock</button>' +
+      (adminUnlockOpen ? adminUnlockFormHtml() : '');
   } else if (authMode === 'migrate') {
     html += '<p class="muted small mt-8">Create a ' + esc(CULLIGAN_TEST_CLIENT_NAME) + ' login. Your existing stops, history, and settings will move into that isolated account.</p>' +
       '<label for="auth-username">Username</label><input id="auth-username" autocomplete="username" />' +
@@ -434,6 +456,15 @@ function render() {
     setChromeVisible(false);
     return;
   }
+  if (Store.mustChangePassphrase()) {
+    view().innerHTML = '<div class="card"><h2>Set a new passphrase</h2>' +
+      '<p class="muted small">An admin reset this account. Choose a new passphrase of at least 8 characters. Your encrypted stops stay intact.</p>' +
+      '<label for="new-pass">New passphrase</label><input id="new-pass" type="password" minlength="8" />' +
+      '<label for="new-pass-confirm">Confirm passphrase</label><input id="new-pass-confirm" type="password" minlength="8" />' +
+      '<button class="btn block mt-10" data-action="force-passphrase">Save passphrase</button></div>';
+    setChromeVisible(false);
+    return;
+  }
   setChromeVisible(true);
   if (!document.hidden) applyPrivacyBlur(false);
   document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === currentTab));
@@ -447,7 +478,17 @@ function render() {
   if (currentTab === 'route') v.innerHTML = renderRoute();
   else if (currentTab === 'history') v.innerHTML = renderHistory();
   else if (currentTab === 'reminders') v.innerHTML = renderReminders();
-  else v.innerHTML = renderSettings();
+  else {
+    v.innerHTML = renderSettings();
+    if (Store.isAdmin()) {
+      Promise.all([Store.listTeam(), Store.readAuditLog()]).then(([team, audit]) => {
+        teamCache = team;
+        auditCache = audit;
+        const busy = $('#team-username') && $('#team-username').value;
+        if (!busy && currentTab === 'settings' && Store.isSignedIn()) view().innerHTML = renderSettings();
+      }).catch(() => {});
+    }
+  }
   document.querySelectorAll('[data-progress]').forEach((el) => {
     el.style.width = (el.getAttribute('data-progress') || '0') + '%';
   });
@@ -764,6 +805,29 @@ function renderSettings() {
     (Store.hasPin() ? '<button class="btn ghost block mt-8" data-action="save-security">Save security</button>' : '') +
     '<button class="btn ghost block mt-8" data-action="logout">Logout / Switch Account</button>' +
   '</div>';
+  if (Store.isAdmin()) {
+    html += '<div class="card"><h2>Team / Admins</h2>' +
+      '<p class="muted small">Admins can add drivers or additional admins for this client only. Each client must keep at least one admin.</p>';
+    (teamCache || []).forEach((u) => {
+      html += '<div class="rem"><div class="rem-text"><b>' + esc(u.username || 'user') + '</b> · ' + esc(u.role) +
+        (u.mustChangePassphrase ? ' · must change passphrase' : '') + '</div>' +
+        '<button class="btn ghost sm" data-action="team-toggle-role" data-username="' + esc(u.username) + '" data-role="' + esc(u.role) + '">' +
+        (u.role === 'admin' ? 'Demote' : 'Make admin') + '</button>' +
+        '<button class="btn ghost sm" data-action="team-remove" data-username="' + esc(u.username) + '">Remove</button></div>';
+    });
+    html += '<label for="team-username">New username</label><input id="team-username" autocomplete="off" />' +
+      '<label for="team-pass">Temporary passphrase</label><input id="team-pass" type="password" minlength="8" />' +
+      '<label for="team-role">Role</label><select id="team-role"><option value="driver">driver</option><option value="admin">admin</option></select>' +
+      '<button class="btn block mt-8" data-action="team-add">Add user</button></div>';
+    html += '<div class="card"><h2>Admin audit log</h2>' +
+      '<p class="muted small">Encrypted per-client security events. Visible to this client\'s admins only.</p>';
+    if (!(auditCache || []).length) html += '<p class="muted small">No admin events yet.</p>';
+    (auditCache || []).forEach((ev) => {
+      html += '<div class="rem"><div class="rem-text"><b>' + esc(ev.type) + '</b> · ' + esc(ev.actor || '') +
+        (ev.target ? ' → ' + esc(ev.target) : '') + '<br><span class="muted small">' + esc(ev.at || '') + '</span></div></div>';
+    });
+    html += '</div>';
+  }
 
   const dayCount = Object.keys(state().days).length;
   html += '<div class="card"><h2>Backup &amp; data</h2>' +
@@ -1592,6 +1656,38 @@ async function handleAuthAction(a, el) {
     return true;
   }
   if (a === 'auth-migrate') { authMode = 'migrate'; render(); return true; }
+  if (a === 'admin-unlock-open') { adminUnlockOpen = true; adminUnlockError = ''; render(); return true; }
+  if (a === 'admin-unlock-close') { adminUnlockOpen = false; adminUnlockError = ''; render(); return true; }
+  if (a === 'admin-clear-lockout' || a === 'admin-reset-pass') {
+    try {
+      const target = ($('#admin-target') && $('#admin-target').value) || ($('#auth-username') && $('#auth-username').value) || Store.activeUsername();
+      if (a === 'admin-clear-lockout') {
+        await Store.adminClearLockout({
+          targetUsername: target,
+          adminUsername: $('#admin-username').value,
+          adminPassphrase: $('#admin-pass').value
+        });
+        adminUnlockError = '';
+        adminUnlockOpen = false;
+        authError = 'Lockout cleared. The user can try again.';
+      } else {
+        await Store.adminResetPassphrase({
+          targetUsername: target,
+          adminUsername: $('#admin-username').value,
+          adminPassphrase: $('#admin-pass').value,
+          temporaryPassphrase: $('#admin-temp-pass').value
+        });
+        adminUnlockError = '';
+        adminUnlockOpen = false;
+        authError = 'Temporary passphrase set. The user must change it on next sign-in.';
+      }
+      render();
+    } catch (err) {
+      adminUnlockError = err.message || 'That admin unlock did not match';
+      render();
+    }
+    return true;
+  }
   if (a === 'auth-signin') {
     try {
       const username = $('#auth-username').value;
@@ -1732,6 +1828,31 @@ document.addEventListener('click', async (e) => {
       logoutNow();
       return;
     }
+    const adminOpen = e.target.closest('[data-action="admin-unlock-open"]');
+    if (adminOpen) { adminUnlockOpen = true; adminUnlockError = ''; renderLockScreen(); return; }
+    const adminClose = e.target.closest('[data-action="admin-unlock-close"]');
+    if (adminClose) { adminUnlockOpen = false; adminUnlockError = ''; renderLockScreen(); return; }
+    const adminClear = e.target.closest('[data-action="admin-clear-lockout"]');
+    const adminReset = e.target.closest('[data-action="admin-reset-pass"]');
+    if (adminClear || adminReset) {
+      try {
+        const payload = {
+          targetUsername: ($('#admin-target') && $('#admin-target').value) || Store.activeUsername(),
+          adminUsername: $('#admin-username').value,
+          adminPassphrase: $('#admin-pass').value
+        };
+        if (adminClear) await Store.adminClearLockout(payload);
+        else await Store.adminResetPassphrase({ ...payload, temporaryPassphrase: $('#admin-temp-pass').value });
+        adminUnlockOpen = false;
+        adminUnlockError = '';
+        pinError = adminClear ? 'Lockout cleared.' : 'Temporary passphrase set.';
+        renderLockScreen();
+      } catch (err) {
+        adminUnlockError = err.message || 'That admin unlock did not match';
+        renderLockScreen();
+      }
+      return;
+    }
     const pinBtn = e.target.closest('[data-action="pin-key"]');
     if (pinBtn) await handlePinKey(pinBtn.dataset.key);
     const unlockBtn = e.target.closest('[data-action="unlock-passphrase"]');
@@ -1762,6 +1883,63 @@ document.addEventListener('click', async (e) => {
   if (a === 'close-sheet') { closeSheet(); return; }
   if (a === 'lock-now') { clearSessionBuffers(); Store.lockSession(); pinBuffer = ''; render(); return; }
   if (a === 'logout') { logoutNow(); return; }
+  if (a === 'force-passphrase') {
+    const next = $('#new-pass') ? $('#new-pass').value : '';
+    const confirm = $('#new-pass-confirm') ? $('#new-pass-confirm').value : '';
+    if (next.length < 8) { toast('Passphrase must be at least 8 characters'); return; }
+    if (next !== confirm) { toast('Passphrase confirmation does not match'); return; }
+    try {
+      await Store.changePassphrase({ currentPassphrase: prompt('Enter the temporary passphrase') || '', nextPassphrase: next });
+      render();
+    } catch (err) { toast(err.message || 'Could not change passphrase'); }
+    return;
+  }
+  if (a === 'team-add') {
+    try {
+      await Store.addTeamUser({
+        username: $('#team-username').value,
+        passphrase: $('#team-pass').value,
+        role: $('#team-role').value
+      });
+      teamCache = await Store.listTeam();
+      auditCache = await Store.readAuditLog();
+      render();
+      toast('User added');
+    } catch (err) { toast(err.message || 'Could not add user'); }
+    return;
+  }
+  if (a === 'team-remove') {
+    const adminPassphrase = prompt('Enter your admin passphrase to remove this user');
+    if (!adminPassphrase) return;
+    try {
+      await Store.removeTeamUser({ adminPassphrase, username: el.dataset.username });
+      teamCache = await Store.listTeam();
+      auditCache = await Store.readAuditLog();
+      render();
+    } catch (err) { toast(err.message || 'Could not remove user'); }
+    return;
+  }
+  if (a === 'team-toggle-role') {
+    const adminPassphrase = prompt('Enter your admin passphrase');
+    if (!adminPassphrase) return;
+    const nextRole = el.dataset.role === 'admin' ? 'driver' : 'admin';
+    let targetPassphrase = '';
+    if (nextRole === 'admin') {
+      targetPassphrase = prompt('Enter that user\'s current passphrase to grant admin unlock rights') || '';
+    }
+    try {
+      await Store.changeTeamRoleWithPassphrases({
+        adminPassphrase,
+        username: el.dataset.username,
+        role: nextRole,
+        targetPassphrase
+      });
+      teamCache = await Store.listTeam();
+      auditCache = await Store.readAuditLog();
+      render();
+    } catch (err) { toast(err.message || 'Could not change role'); }
+    return;
+  }
   if (a === 'voice-memo') { startVoiceMemo(); return; }
 
   if (a === 'add-stop') { stopFormSheet(null); return; }
