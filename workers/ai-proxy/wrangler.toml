@@ -1,3 +1,11 @@
 name = "route-assistant"
 main = "src/index.js"
 compatibility_date = "2025-10-01"
+
+[[durable_objects.bindings]]
+name = "VOICE_QUOTA"
+class_name = "VoiceQuotaDO"
+
+[[migrations]]
+tag = "v1-voice-quota"
+new_sqlite_classes = ["VoiceQuotaDO"]

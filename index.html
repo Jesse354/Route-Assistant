@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https://route-assistant.curtis-jesse22.workers.dev https://nominatim.openstreetmap.org https://router.project-osrm.org; media-src 'self' blob: mediastream:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https://route-assistant.curtis-jesse22.workers.dev https://nominatim.openstreetmap.org https://router.project-osrm.org wss://api.x.ai; media-src 'self' blob: mediastream:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'" />
   <meta name="theme-color" content="#1F4E79" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
@@ -28,6 +28,8 @@
   </header>
 
   <div id="reminder-banner" class="reminder-banner" hidden></div>
+  <div id="live-voice-bar" class="live-voice-bar" hidden></div>
+  <div id="quiet-mode-hint" class="quiet-mode-hint" data-action="quiet-mode-hint" hidden></div>
 
   <main id="app-view" aria-live="polite"></main>
 
@@ -48,6 +50,7 @@
   <div id="lock-root"></div>
   <div id="auth-root"></div>
   <div id="toast" class="toast" role="status" hidden></div>
+  <div id="live-voice-toast" class="live-voice-toast" role="status" hidden></div>
 
   <script type="module" src="./src/app.js"></script>
 </body>

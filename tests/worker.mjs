@@ -1,16 +1,26 @@
 import assert from 'node:assert/strict';
 import worker from '../workers/ai-proxy/src/index.js';
+import { createMemoryVoiceQuotaNamespace } from '../workers/ai-proxy/src/voiceQuota.js';
 
 const ORIGIN = 'https://jesse354.github.io';
 
-function req(path, { method = 'GET', body, origin = ORIGIN } = {}) {
+function req(path, { method = 'GET', body, origin = ORIGIN, headers = {} } = {}) {
   return new Request('https://route-assistant.example' + path, {
     method,
     headers: {
       Origin: origin,
-      ...(body ? { 'Content-Type': 'application/json' } : {})
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+      ...headers
     },
     body: body ? JSON.stringify(body) : undefined
+  });
+}
+
+function voiceReq(path, token, body = {}) {
+  return req(path, {
+    method: 'POST',
+    body,
+    headers: token ? { 'X-Live-Voice-Entitlement': token } : {}
   });
 }
 
@@ -115,6 +125,201 @@ await check('manifest-scan rejects non-image payloads', async () => {
     body: { imageDataUrl: 'not-an-image' }
   }), { XAI_API_KEY: 'test-key-not-real' });
   assert.equal(res.status, 400);
+});
+
+function b64url(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let bin = '';
+  for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function makeEntitlementPair() {
+  const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+  const spki = await crypto.subtle.exportKey('spki', pair.publicKey);
+  const pemBody = btoa(String.fromCharCode(...new Uint8Array(spki)));
+  const pem = '-----BEGIN PUBLIC KEY-----\n' + pemBody + '\n-----END PUBLIC KEY-----';
+  return { pair, pem };
+}
+
+async function signEntitlement(privateKey, payload) {
+  const header = b64url(new TextEncoder().encode(JSON.stringify({ alg: 'EdDSA', typ: 'JWT' })));
+  const body = b64url(new TextEncoder().encode(JSON.stringify(payload)));
+  const data = new TextEncoder().encode(header + '.' + body);
+  const sig = await crypto.subtle.sign({ name: 'Ed25519' }, privateKey, data);
+  return header + '.' + body + '.' + b64url(sig);
+}
+
+function voiceEnv(pem, extra = {}) {
+  return {
+    XAI_API_KEY: 'test-key-not-real',
+    ENTITLEMENT_PUBLIC_KEY: pem,
+    VOICE_QUOTA: extra.VOICE_QUOTA || createMemoryVoiceQuotaNamespace(),
+    ...extra
+  };
+}
+
+await check('voice session rejects missing, invalid, expired, and non-live-tier entitlements', async () => {
+  const { pair, pem } = await makeEntitlementPair();
+  const env = voiceEnv(pem);
+  const missing = await worker.fetch(req('/voice/session', { method: 'POST', body: {} }), env);
+  assert.equal(missing.status, 401);
+
+  const bodyOnly = await worker.fetch(req('/voice/session', { method: 'POST', body: { entitlementToken: 'not-a-token' } }), env);
+  assert.equal(bodyOnly.status, 401);
+
+  const bad = await worker.fetch(voiceReq('/voice/session', 'not-a-token'), env);
+  assert.equal(bad.status, 401);
+
+  const expired = await signEntitlement(pair.privateKey, {
+    clientId: 'cli_1', accountId: 'acct_1', tierId: 'tier3_light', exp: Math.floor(Date.now() / 1000) - 10
+  });
+  const expiredRes = await worker.fetch(voiceReq('/voice/session', expired), env);
+  assert.equal(expiredRes.status, 401);
+  assert.equal((await expiredRes.json()).code, 'ENTITLEMENT_EXPIRED');
+
+  const futureNbf = await signEntitlement(pair.privateKey, {
+    clientId: 'cli_1', accountId: 'acct_1', tierId: 'tier3_light',
+    exp: Math.floor(Date.now() / 1000) + 600,
+    nbf: Math.floor(Date.now() / 1000) + 300
+  });
+  const nbfRes = await worker.fetch(voiceReq('/voice/session', futureNbf), env);
+  assert.equal(nbfRes.status, 401);
+  assert.equal((await nbfRes.json()).code, 'ENTITLEMENT_NBF');
+
+  const malformed = expired.split('.').slice(0, 2).join('.') + '.%%%';
+  const malformedRes = await worker.fetch(voiceReq('/voice/session', malformed), env);
+  assert.equal(malformedRes.status, 401);
+
+  const tier2 = await signEntitlement(pair.privateKey, {
+    clientId: 'cli_1', accountId: 'acct_1', tierId: 'tier2_ptt', exp: Math.floor(Date.now() / 1000) + 600
+  });
+  const tierRes = await worker.fetch(voiceReq('/voice/session', tier2), env);
+  assert.equal(tierRes.status, 403);
+
+  const noKey = await worker.fetch(voiceReq('/voice/session', expired), {
+    XAI_API_KEY: 'test-key-not-real',
+    VOICE_QUOTA: createMemoryVoiceQuotaNamespace()
+  });
+  assert.equal(noKey.status, 503);
+});
+
+await check('voice session mints a short-lived secret after upfront lease deduction', async () => {
+  const { pair, pem } = await makeEntitlementPair();
+  const env = voiceEnv(pem);
+  const token = await signEntitlement(pair.privateKey, {
+    clientId: 'cli_live', accountId: 'acct_live', sub: 'acct_live', tierId: 'tier3_light', exp: Math.floor(Date.now() / 1000) + 600
+  });
+  const original = globalThis.fetch;
+  let sawSecretCall = false;
+  globalThis.fetch = async (url, opts) => {
+    assert.equal(url, 'https://api.x.ai/v1/realtime/client_secrets');
+    sawSecretCall = String(opts.headers.Authorization || '') === 'Bearer test-key-not-real';
+    const payload = JSON.parse(opts.body);
+    assert.equal(payload.expires_after.seconds <= 60, true);
+    return {
+      ok: true,
+      json: async () => ({ value: 'xai-realtime-client-secret-test', expires_at: Math.floor(Date.now() / 1000) + 60 })
+    };
+  };
+  try {
+    const res = await worker.fetch(voiceReq('/voice/session', token), env);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.clientSecret, 'xai-realtime-client-secret-test');
+    assert.equal(typeof data.leaseId, 'string');
+    assert.match(data.leaseId, /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+    assert.equal(data.leaseDurationSec, 600);
+    assert.equal(data.capSec, 7200);
+    assert.equal(data.remainingSec, 6600);
+    assert.equal(String(data.quotaPeriod).length > 0, true);
+    assert.equal(JSON.stringify(data).includes('test-key-not-real'), false);
+    assert.equal(sawSecretCall, true);
+
+    const concurrent = await worker.fetch(voiceReq('/voice/session', token), env);
+    assert.equal(concurrent.status, 409);
+    assert.equal((await concurrent.json()).code, 'CONCURRENT_SESSION');
+
+    const emptyEnd = await worker.fetch(voiceReq('/voice/session/end', token, { leaseId: '' }), env);
+    assert.equal(emptyEnd.status, 200);
+    const stillConcurrent = await worker.fetch(voiceReq('/voice/session', token), env);
+    assert.equal(stillConcurrent.status, 409);
+
+    const ended = await worker.fetch(voiceReq('/voice/session/end', token, { leaseId: data.leaseId }), env);
+    assert.equal(ended.status, 200);
+
+    const again = await worker.fetch(voiceReq('/voice/session', token), env);
+    assert.equal(again.status, 200);
+    const second = await again.json();
+    assert.equal(second.remainingSec, 6000);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('VoiceQuotaDO keys cannot collide when clientId or accountId contain colons', async () => {
+  const { pair, pem } = await makeEntitlementPair();
+  const names = [];
+  const inner = createMemoryVoiceQuotaNamespace();
+  const quota = {
+    idFromName(name) {
+      names.push(String(name));
+      return inner.idFromName(name);
+    },
+    get(id) { return inner.get(id); }
+  };
+  const env = voiceEnv(pem, { VOICE_QUOTA: quota });
+  const tokenA = await signEntitlement(pair.privateKey, {
+    clientId: 'cli:shared', accountId: 'acct', tierId: 'tier3_light', exp: Math.floor(Date.now() / 1000) + 600
+  });
+  const tokenB = await signEntitlement(pair.privateKey, {
+    clientId: 'cli', accountId: 'shared:acct', tierId: 'tier3_light', exp: Math.floor(Date.now() / 1000) + 600
+  });
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({ value: 'xai-realtime-client-secret-test', expires_at: Math.floor(Date.now() / 1000) + 60 })
+  });
+  try {
+    const first = await worker.fetch(voiceReq('/voice/session', tokenA), env);
+    const second = await worker.fetch(voiceReq('/voice/session', tokenB), env);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.equal(names.includes(JSON.stringify(['cli:shared', 'acct'])), true);
+    assert.equal(names.includes(JSON.stringify(['cli', 'shared:acct'])), true);
+    assert.equal(names.includes('cli:shared:acct'), false);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('voice session returns QUOTA_EXHAUSTED when remaining time is gone', async () => {
+  const { pair, pem } = await makeEntitlementPair();
+  const quota = createMemoryVoiceQuotaNamespace();
+  const env = voiceEnv(pem, { VOICE_QUOTA: quota });
+  const token = await signEntitlement(pair.privateKey, {
+    clientId: 'cli_quota', accountId: 'acct_quota', tierId: 'tier3_light', exp: Math.floor(Date.now() / 1000) + 3600
+  });
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({ value: 'xai-realtime-client-secret-test', expires_at: Math.floor(Date.now() / 1000) + 60 })
+  });
+  try {
+    for (let i = 0; i < 12; i++) {
+      const res = await worker.fetch(voiceReq('/voice/session', token), env);
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      await worker.fetch(voiceReq('/voice/session/end', token, { leaseId: data.leaseId }), env);
+    }
+    const exhausted = await worker.fetch(voiceReq('/voice/session', token), env);
+    assert.equal(exhausted.status === 402 || exhausted.status === 429, true);
+    const body = await exhausted.json();
+    assert.equal(body.code, 'QUOTA_EXHAUSTED');
+    assert.equal(body.remainingSec, 0);
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 console.log('\n' + passed + ' worker checks passed');

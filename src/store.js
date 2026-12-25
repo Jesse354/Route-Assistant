@@ -173,7 +173,8 @@ export function createDefaultState(profile = {}) {
       clientName: sanitizeText(profile.clientName || 'My Route', 80) || 'My Route',
       useProductSpecifics,
       productDisplayMode: ['names', 'codes', 'both'].includes(profile.productDisplayMode) ? profile.productDisplayMode : 'names',
-      isTestProfile: profile.isTestProfile === true
+      isTestProfile: profile.isTestProfile === true,
+      quietModeHintSeen: profile.quietModeHintSeen === true
     },
     settings: {
       itemTypes,
@@ -266,6 +267,7 @@ export function normalizeState(st, profileHint = {}) {
     ? st.profile.productDisplayMode
     : 'names';
   st.profile.isTestProfile = st.profile.isTestProfile === true;
+  st.profile.quietModeHintSeen = st.profile.quietModeHintSeen === true;
 
   if (!st.settings || typeof st.settings !== 'object') st.settings = def.settings;
   const s = st.settings;
