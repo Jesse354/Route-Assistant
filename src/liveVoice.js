@@ -45,9 +45,20 @@ export function setLiveVoiceTransport(hooks) {
   transportHooks = hooks && typeof hooks === 'object' ? hooks : null;
 }
 
+export function isLiveVoiceTestHost(hostname) {
+  const host = String(hostname || '');
+  return host === 'localhost' || host === '127.0.0.1';
+}
+
+export function resolveLiveVoiceWsUrl(injectedUrl, hostname) {
+  if (injectedUrl && isLiveVoiceTestHost(hostname)) return String(injectedUrl);
+  return LIVE_VOICE_WS_URL;
+}
+
 export function getLiveVoiceTransport() {
   if (transportHooks) return transportHooks;
-  if (typeof window !== 'undefined' && window.__RA_LIVE_VOICE_TRANSPORT__) {
+  const hostname = typeof location !== 'undefined' ? location.hostname : '';
+  if (typeof window !== 'undefined' && window.__RA_LIVE_VOICE_TRANSPORT__ && isLiveVoiceTestHost(hostname)) {
     return window.__RA_LIVE_VOICE_TRANSPORT__;
   }
   return null;
@@ -508,6 +519,7 @@ function wipeRuntimeBuffers(runtime) {
   runtime.transcriptBuf = '';
   runtime.audioBuf = [];
   if (runtime.toolCtx) runtime.toolCtx.undoStack.length = 0;
+  if (runtime.handledCallIds) runtime.handledCallIds.clear();
 }
 
 function stopTracks(runtime) {
@@ -541,9 +553,9 @@ export async function teardownLiveVoice({ notifyEnd = true, fetchEnd = true } = 
   }
   runtime.active = false;
   runtime.uiState = 'idle';
+  sessionRuntime = null;
   closeSocket(runtime);
   stopTracks(runtime);
-  await closeAudio(runtime);
   releaseWakeLock(runtime);
   setMediaSession(false);
   wipeRuntimeBuffers(runtime);
@@ -551,7 +563,7 @@ export async function teardownLiveVoice({ notifyEnd = true, fetchEnd = true } = 
   const leaseId = runtime.leaseId;
   const entitlementToken = runtime.entitlementToken;
   const proxyBase = runtime.proxyBase;
-  sessionRuntime = null;
+  await closeAudio(runtime);
   if (fetchEnd && leaseId && entitlementToken && proxyBase) {
     try {
       const transport = getLiveVoiceTransport() || defaultTransport();
@@ -562,7 +574,7 @@ export async function teardownLiveVoice({ notifyEnd = true, fetchEnd = true } = 
           'Content-Type': 'application/json',
           'X-Live-Voice-Entitlement': entitlementToken
         },
-        body: JSON.stringify({ leaseId, entitlementToken })
+        body: JSON.stringify({ leaseId })
       });
     } catch (_) {}
   }
@@ -576,6 +588,7 @@ function emitUi(runtime, state) {
 
 async function playPcm(runtime, b64) {
   if (!runtime.active || !b64) return;
+  if (runtime.toolCtx && runtime.toolCtx.quietMode) return;
   const transportPcm = base64ToPcm16(b64);
   if (!transportPcm.length) return;
   if (!runtime.audioCtx) return;
@@ -596,7 +609,17 @@ function sendJson(runtime, payload) {
   runtime.ws.send(JSON.stringify(payload));
 }
 
+export function claimHandledCallId(runtime, callId) {
+  const id = String(callId || '').trim();
+  if (!runtime || !id) return false;
+  if (!runtime.handledCallIds) runtime.handledCallIds = new Set();
+  if (runtime.handledCallIds.has(id)) return false;
+  runtime.handledCallIds.add(id);
+  return true;
+}
+
 async function handleToolCall(runtime, name, args, callId) {
+  if (!claimHandledCallId(runtime, callId)) return;
   emitUi(runtime, runtime.toolCtx.quietMode ? 'quiet' : 'updating');
   const result = dispatchLiveVoiceTool(name, args, runtime.toolCtx);
   if (runtime.onToolResult) runtime.onToolResult(name, result);
@@ -626,7 +649,6 @@ async function startMic(runtime, transport) {
 
   const sendChunk = (float32) => {
     if (!runtime.active || !runtime.ws || runtime.ws.readyState !== 1) return;
-    if (runtime.toolCtx.quietMode) return;
     const pcm = floatToPcm16(float32, audioCtx.sampleRate || LIVE_VOICE_SAMPLE_RATE, LIVE_VOICE_SAMPLE_RATE);
     if (!pcm.length) return;
     sendJson(runtime, { type: 'input_audio_buffer.append', audio: pcm16ToBase64(pcm) });
@@ -708,6 +730,7 @@ export async function startLiveVoiceSession(options = {}) {
     onTeardown: options.onTeardown,
     onHint: options.onHint,
     toolCtx: createLiveVoiceToolContext({ store, date: options.date, undoStack: [] }),
+    handledCallIds: new Set(),
     playQueue: [],
     playHead: 0,
     transcriptBuf: '',
@@ -731,7 +754,7 @@ export async function startLiveVoiceSession(options = {}) {
           'Content-Type': 'application/json',
           'X-Live-Voice-Entitlement': entitlementToken
         },
-        body: JSON.stringify({ entitlementToken })
+        body: JSON.stringify({})
       });
       sessionInfo = await resp.json().catch(() => ({}));
       sessionInfo.status = resp.status;
@@ -766,7 +789,8 @@ export async function startLiveVoiceSession(options = {}) {
     return { ok: false, code: 'MIC', fallback: true };
   }
 
-  const wsUrl = transport.wsUrl || LIVE_VOICE_WS_URL;
+  const hostname = typeof location !== 'undefined' ? location.hostname : '';
+  const wsUrl = resolveLiveVoiceWsUrl(transport.wsUrl, hostname);
   const ws = transport.createWebSocket(wsUrl, ['xai-client-secret.' + sessionInfo.clientSecret]);
   runtime.ws = ws;
 

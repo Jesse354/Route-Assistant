@@ -794,7 +794,7 @@ hr.sep { border: 0; border-top: 1px solid var(--border); margin: 12px 0; }
 }
 .live-voice-bar {
   position: sticky;
-  top: 0;
+  top: calc(58px + var(--safe-top));
   z-index: 25;
   min-height: 60px;
   display: flex;
@@ -869,7 +869,7 @@ hr.sep { border: 0; border-top: 1px solid var(--border); margin: 12px 0; }
 }
 .quiet-mode-hint {
   position: sticky;
-  top: 62px;
+  top: calc(120px + var(--safe-top));
   z-index: 26;
   margin: 8px 12px 0;
   padding: 10px 12px;

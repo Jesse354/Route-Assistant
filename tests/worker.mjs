@@ -4,14 +4,23 @@ import { createMemoryVoiceQuotaNamespace } from '../workers/ai-proxy/src/voiceQu
 
 const ORIGIN = 'https://jesse354.github.io';
 
-function req(path, { method = 'GET', body, origin = ORIGIN } = {}) {
+function req(path, { method = 'GET', body, origin = ORIGIN, headers = {} } = {}) {
   return new Request('https://route-assistant.example' + path, {
     method,
     headers: {
       Origin: origin,
-      ...(body ? { 'Content-Type': 'application/json' } : {})
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+      ...headers
     },
     body: body ? JSON.stringify(body) : undefined
+  });
+}
+
+function voiceReq(path, token, body = {}) {
+  return req(path, {
+    method: 'POST',
+    body,
+    headers: token ? { 'X-Live-Voice-Entitlement': token } : {}
   });
 }
 
@@ -156,23 +165,39 @@ await check('voice session rejects missing, invalid, expired, and non-live-tier 
   const missing = await worker.fetch(req('/voice/session', { method: 'POST', body: {} }), env);
   assert.equal(missing.status, 401);
 
-  const bad = await worker.fetch(req('/voice/session', { method: 'POST', body: { entitlementToken: 'not-a-token' } }), env);
+  const bodyOnly = await worker.fetch(req('/voice/session', { method: 'POST', body: { entitlementToken: 'not-a-token' } }), env);
+  assert.equal(bodyOnly.status, 401);
+
+  const bad = await worker.fetch(voiceReq('/voice/session', 'not-a-token'), env);
   assert.equal(bad.status, 401);
 
   const expired = await signEntitlement(pair.privateKey, {
     clientId: 'cli_1', accountId: 'acct_1', tierId: 'tier3_light', exp: Math.floor(Date.now() / 1000) - 10
   });
-  const expiredRes = await worker.fetch(req('/voice/session', { method: 'POST', body: { entitlementToken: expired } }), env);
+  const expiredRes = await worker.fetch(voiceReq('/voice/session', expired), env);
   assert.equal(expiredRes.status, 401);
   assert.equal((await expiredRes.json()).code, 'ENTITLEMENT_EXPIRED');
+
+  const futureNbf = await signEntitlement(pair.privateKey, {
+    clientId: 'cli_1', accountId: 'acct_1', tierId: 'tier3_light',
+    exp: Math.floor(Date.now() / 1000) + 600,
+    nbf: Math.floor(Date.now() / 1000) + 300
+  });
+  const nbfRes = await worker.fetch(voiceReq('/voice/session', futureNbf), env);
+  assert.equal(nbfRes.status, 401);
+  assert.equal((await nbfRes.json()).code, 'ENTITLEMENT_NBF');
+
+  const malformed = expired.split('.').slice(0, 2).join('.') + '.%%%';
+  const malformedRes = await worker.fetch(voiceReq('/voice/session', malformed), env);
+  assert.equal(malformedRes.status, 401);
 
   const tier2 = await signEntitlement(pair.privateKey, {
     clientId: 'cli_1', accountId: 'acct_1', tierId: 'tier2_ptt', exp: Math.floor(Date.now() / 1000) + 600
   });
-  const tierRes = await worker.fetch(req('/voice/session', { method: 'POST', body: { entitlementToken: tier2 } }), env);
+  const tierRes = await worker.fetch(voiceReq('/voice/session', tier2), env);
   assert.equal(tierRes.status, 403);
 
-  const noKey = await worker.fetch(req('/voice/session', { method: 'POST', body: { entitlementToken: expired } }), {
+  const noKey = await worker.fetch(voiceReq('/voice/session', expired), {
     XAI_API_KEY: 'test-key-not-real',
     VOICE_QUOTA: createMemoryVoiceQuotaNamespace()
   });
@@ -198,11 +223,12 @@ await check('voice session mints a short-lived secret after upfront lease deduct
     };
   };
   try {
-    const res = await worker.fetch(req('/voice/session', { method: 'POST', body: { entitlementToken: token } }), env);
+    const res = await worker.fetch(voiceReq('/voice/session', token), env);
     assert.equal(res.status, 200);
     const data = await res.json();
     assert.equal(data.clientSecret, 'xai-realtime-client-secret-test');
     assert.equal(typeof data.leaseId, 'string');
+    assert.match(data.leaseId, /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
     assert.equal(data.leaseDurationSec, 600);
     assert.equal(data.capSec, 7200);
     assert.equal(data.remainingSec, 6600);
@@ -210,17 +236,19 @@ await check('voice session mints a short-lived secret after upfront lease deduct
     assert.equal(JSON.stringify(data).includes('test-key-not-real'), false);
     assert.equal(sawSecretCall, true);
 
-    const concurrent = await worker.fetch(req('/voice/session', { method: 'POST', body: { entitlementToken: token } }), env);
+    const concurrent = await worker.fetch(voiceReq('/voice/session', token), env);
     assert.equal(concurrent.status, 409);
     assert.equal((await concurrent.json()).code, 'CONCURRENT_SESSION');
 
-    const ended = await worker.fetch(req('/voice/session/end', {
-      method: 'POST',
-      body: { entitlementToken: token, leaseId: data.leaseId }
-    }), env);
+    const emptyEnd = await worker.fetch(voiceReq('/voice/session/end', token, { leaseId: '' }), env);
+    assert.equal(emptyEnd.status, 200);
+    const stillConcurrent = await worker.fetch(voiceReq('/voice/session', token), env);
+    assert.equal(stillConcurrent.status, 409);
+
+    const ended = await worker.fetch(voiceReq('/voice/session/end', token, { leaseId: data.leaseId }), env);
     assert.equal(ended.status, 200);
 
-    const again = await worker.fetch(req('/voice/session', { method: 'POST', body: { entitlementToken: token } }), env);
+    const again = await worker.fetch(voiceReq('/voice/session', token), env);
     assert.equal(again.status, 200);
     const second = await again.json();
     assert.equal(second.remainingSec, 6000);
@@ -243,12 +271,12 @@ await check('voice session returns QUOTA_EXHAUSTED when remaining time is gone',
   });
   try {
     for (let i = 0; i < 12; i++) {
-      const res = await worker.fetch(req('/voice/session', { method: 'POST', body: { entitlementToken: token } }), env);
+      const res = await worker.fetch(voiceReq('/voice/session', token), env);
       assert.equal(res.status, 200);
       const data = await res.json();
-      await worker.fetch(req('/voice/session/end', { method: 'POST', body: { entitlementToken: token, leaseId: data.leaseId } }), env);
+      await worker.fetch(voiceReq('/voice/session/end', token, { leaseId: data.leaseId }), env);
     }
-    const exhausted = await worker.fetch(req('/voice/session', { method: 'POST', body: { entitlementToken: token } }), env);
+    const exhausted = await worker.fetch(voiceReq('/voice/session', token), env);
     assert.equal(exhausted.status === 402 || exhausted.status === 429, true);
     const body = await exhausted.json();
     assert.equal(body.code, 'QUOTA_EXHAUSTED');

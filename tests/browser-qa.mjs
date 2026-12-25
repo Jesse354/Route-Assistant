@@ -269,6 +269,16 @@ try {
     startBox ? String(startBox.height) : 'missing'
   );
 
+  await page.evaluate(() => {
+    window.__qaSpokenHint = false;
+    if (typeof speechSynthesis !== 'undefined') {
+      const orig = speechSynthesis.speak.bind(speechSynthesis);
+      speechSynthesis.speak = (utter) => {
+        if (utter && /quiet mode/i.test(String(utter.text || ''))) window.__qaSpokenHint = true;
+        return orig(utter);
+      };
+    }
+  });
   await installLiveVoiceMock(page);
   await startBtn.click();
   await page.waitForSelector('#live-voice-bar:not([hidden])');
@@ -281,11 +291,13 @@ try {
     listening
   );
   const firstHint = await page.locator('#quiet-mode-hint').innerText();
+  const localHintSpoken = await page.evaluate(() => window.__qaSpokenHint === true);
   record(
     'first Live Voice call shows the Quiet Mode tooltip',
     firstHint.includes("Talking to a customer? Say 'quiet mode' or tap Quiet"),
     firstHint
   );
+  record('first Live Voice call does not double-speak the Quiet hint with local TTS', localHintSpoken === false);
   await page.screenshot({ path: '/opt/cursor/artifacts/mobile_live_voice_listening.png' });
 
   await page.evaluate(() => {
@@ -316,7 +328,43 @@ try {
   await page.click('[data-action="live-voice-undo"]');
   await page.waitForTimeout(100);
   const undonePending = await page.locator('.next-card .stop-name').innerText();
-  record('Undo toast reverts the mocked voice mutation', /Oak St Bakery/.test(undonePending), undonePending);
+  const undoToastHasButton = await page.locator('#toast').innerText();
+  record(
+    'Undo toast reverts the mocked voice mutation',
+    /Oak St Bakery/.test(undonePending) && /Last change undone/.test(undoToastHasButton) && (await page.locator('#toast button, #live-voice-toast [data-action="live-voice-undo"]').count()) === 0,
+    undonePending + ' | ' + undoToastHasButton
+  );
+
+  await page.evaluate((stopId) => {
+    const payload = {
+      type: 'response.function_call_arguments.done',
+      name: 'mark_stop_status',
+      call_id: 'call_dup_1',
+      arguments: JSON.stringify({ stopId, status: 'skipped' })
+    };
+    window.__qaLiveVoice.ws.onmessage({ data: JSON.stringify(payload) });
+    window.__qaLiveVoice.ws.onmessage({
+      data: JSON.stringify({
+        type: 'response.output_item.done',
+        item: { type: 'function_call', name: 'mark_stop_status', call_id: 'call_dup_1', arguments: payload.arguments }
+      })
+    });
+  }, firstStopId);
+  await page.waitForTimeout(80);
+  const skippedCount = await page.locator('.badge.skipped').count();
+  const toolOutputs = await page.evaluate(() => (window.__qaLiveVoice.ws.sent || []).filter((row) => row.includes('function_call_output') && row.includes('call_dup_1')).length);
+  record('duplicate call_id tool events mutate the stop only once', skippedCount === 1 && toolOutputs === 1, 'skipped=' + skippedCount + ' outputs=' + toolOutputs);
+  await page.click('[data-action="live-voice-undo"]');
+  await page.waitForTimeout(80);
+
+  await page.click('[data-tab="settings"]');
+  const barOnSettings = await page.locator('#live-voice-bar:not([hidden])').count();
+  record('active Live Voice bar stays visible on Settings', barOnSettings === 1 && (await page.locator('[data-action="live-voice-end"]').count()) === 1);
+  await page.click('[data-tab="history"]');
+  record('active Live Voice bar stays visible on History', (await page.locator('#live-voice-bar:not([hidden])').count()) === 1);
+  await page.click('[data-tab="reminders"]');
+  record('active Live Voice bar stays visible on Reminders', (await page.locator('#live-voice-bar:not([hidden])').count()) === 1);
+  await page.click('[data-tab="route"]');
 
   await page.click('[data-action="live-voice-quiet"]');
   await page.waitForFunction(() => /Quiet Mode/.test((document.querySelector('#live-voice-bar') || {}).innerText || ''));
@@ -379,6 +427,13 @@ try {
     return /ephemeral-test-secret|Oak St Bakery transcript|input_audio_buffer/.test(blob);
   });
   record('Live Voice stores zero plaintext secrets, audio, or transcripts', leaked === false);
+  const barCss = await page.evaluate(() => {
+    const rule = [...document.styleSheets].flatMap((sheet) => {
+      try { return [...sheet.cssRules]; } catch (_) { return []; }
+    }).find((r) => r.selectorText === '.live-voice-bar');
+    return rule ? rule.cssText : '';
+  });
+  record('Live Voice bar docks below the topbar with safe-area clearance', /safe-top/.test(barCss) && /sticky/.test(barCss), barCss);
 
   await page.evaluate(() => {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
@@ -947,6 +1002,9 @@ try {
   await deskStart.click();
   await desk.waitForSelector('#live-voice-bar:not([hidden])');
   record('desktop Live Voice bar shows Listening and End Call', /Listening/.test(await desk.locator('#live-voice-bar').innerText()) && (await desk.locator('[data-action="live-voice-end"]').count()) === 1);
+  await desk.click('[data-tab="settings"]');
+  record('desktop active Live Voice bar stays visible on Settings', (await desk.locator('#live-voice-bar:not([hidden])').count()) === 1);
+  await desk.click('[data-tab="route"]');
   await desk.screenshot({ path: '/opt/cursor/artifacts/desktop_live_voice_listening.png' });
   await desk.click('[data-action="live-voice-end"]');
   await desk.waitForSelector('#live-voice-bar', { state: 'hidden' });

@@ -129,7 +129,7 @@ export class VoiceQuotaDO {
     const requested = Math.max(1, Math.floor(Number(body.leaseSec) || LEASE_CHUNK_SEC));
     const leaseDurationSec = Math.max(1, Math.min(requested, remainingBefore, XAI_MAX_SESSION_SEC, LEASE_CHUNK_SEC));
     window.usedSec += leaseDurationSec;
-    const leaseId = 'lv_' + nowMs.toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+    const leaseId = crypto.randomUUID();
     data.activeLease = {
       leaseId,
       durationSec: leaseDurationSec,
@@ -150,8 +150,8 @@ export class VoiceQuotaDO {
 
   async release(body, nowMs) {
     const data = await this.load();
-    const leaseId = String(body.leaseId || '');
-    if (data.activeLease && (!leaseId || data.activeLease.leaseId === leaseId)) {
+    const leaseId = String(body.leaseId || '').trim();
+    if (data.activeLease && leaseId && data.activeLease.leaseId === leaseId) {
       data.activeLease.closed = true;
       data.activeLease.expiresAtMs = Math.min(Number(data.activeLease.expiresAtMs) || nowMs, nowMs);
       data.activeLease = null;

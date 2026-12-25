@@ -1462,7 +1462,15 @@ const {
   dispatchLiveVoiceTool,
   createLiveVoiceToolContext,
   liveVoiceToolDefinitions,
-  isAllowlistedLiveVoiceTool
+  isAllowlistedLiveVoiceTool,
+  claimHandledCallId,
+  resolveLiveVoiceWsUrl,
+  LIVE_VOICE_WS_URL,
+  startLiveVoiceSession,
+  teardownLiveVoice,
+  setLiveVoiceTransport,
+  setLiveVoiceQuietMode,
+  getLiveVoiceQuietMode
 } = await import('../src/liveVoice.js');
 
 async function seedLiveVoiceRoute() {
@@ -1557,6 +1565,90 @@ await check('locked Live Voice dispatcher cannot mutate stops', async () => {
   Store.lockSession();
   const locked = dispatchLiveVoiceTool('mark_stop_status', { stopId: 'st_live_1', status: 'delivered' }, ctx);
   assert.equal(locked.code, 'LOCKED');
+});
+
+await check('Live Voice claimHandledCallId ignores duplicate call_id values', () => {
+  const runtime = { handledCallIds: new Set() };
+  assert.equal(claimHandledCallId(runtime, 'call_1'), true);
+  assert.equal(claimHandledCallId(runtime, 'call_1'), false);
+  assert.equal(claimHandledCallId(runtime, 'call_2'), true);
+  runtime.handledCallIds.clear();
+  assert.equal(claimHandledCallId(runtime, 'call_1'), true);
+});
+
+await check('Live Voice source keeps Quiet Mode mic uplink and suppresses playback', async () => {
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../src/liveVoice.js', import.meta.url), 'utf8');
+  assert.equal(src.includes('if (runtime.toolCtx.quietMode) return;'), false);
+  assert.match(src, /if \(runtime\.toolCtx && runtime\.toolCtx\.quietMode\) return;/);
+  assert.match(src, /sessionRuntime = null;/);
+  const teardown = src.slice(src.indexOf('export async function teardownLiveVoice'));
+  assert.equal(teardown.indexOf('sessionRuntime = null') < teardown.indexOf('await closeAudio(runtime)'), true);
+  assert.equal(teardown.indexOf('releaseWakeLock(runtime)') < teardown.indexOf('await closeAudio(runtime)'), true);
+  assert.equal(src.includes('JSON.stringify({ entitlementToken })'), false);
+  assert.equal(src.includes('JSON.stringify({ leaseId, entitlementToken })'), false);
+});
+
+await check('Live Voice WebSocket URL is locked except on localhost test hosts', () => {
+  assert.equal(resolveLiveVoiceWsUrl('wss://evil.example/v1/realtime', 'jesse354.github.io'), LIVE_VOICE_WS_URL);
+  assert.equal(resolveLiveVoiceWsUrl('wss://evil.example/v1/realtime', 'localhost'), 'wss://evil.example/v1/realtime');
+  assert.equal(resolveLiveVoiceWsUrl('wss://evil.example/v1/realtime', '127.0.0.1'), 'wss://evil.example/v1/realtime');
+  assert.equal(resolveLiveVoiceWsUrl('', 'example.com'), LIVE_VOICE_WS_URL);
+});
+
+await check('duplicate Live Voice tool events with the same call_id mutate a stop once', async () => {
+  await seedLiveVoiceRoute();
+  let socket;
+  setLiveVoiceTransport({
+    skipMic: true,
+    mintSession: async () => ({ ok: true, clientSecret: 's', leaseId: 'lease-unit', remainingSec: 100, capSec: 200, leaseDurationSec: 600 }),
+    createWebSocket: () => {
+      socket = {
+        readyState: 1,
+        sent: [],
+        send(data) { this.sent.push(String(data)); },
+        close() { this.readyState = 3; if (this.onclose) this.onclose(); }
+      };
+      queueMicrotask(() => socket.onmessage && socket.onmessage({ data: JSON.stringify({ type: 'session.created' }) }));
+      return socket;
+    }
+  });
+  const started = await startLiveVoiceSession({
+    store: Store,
+    date: todayKey(),
+    billingPlan: { tierId: 'tier3_light' },
+    proxyBase: 'https://example.test'
+  });
+  assert.equal(started.ok, true);
+  const payload = {
+    type: 'response.function_call_arguments.done',
+    name: 'mark_stop_status',
+    call_id: 'dup_call',
+    arguments: JSON.stringify({ stopId: 'st_live_1', status: 'delivered' })
+  };
+  socket.onmessage({ data: JSON.stringify(payload) });
+  socket.onmessage({ data: JSON.stringify({ type: 'response.output_item.done', item: { type: 'function_call', name: 'mark_stop_status', call_id: 'dup_call', arguments: payload.arguments } }) });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(Store.getDay(todayKey()).stops[0].status, 'done');
+  const outputs = socket.sent.filter((row) => row.includes('function_call_output'));
+  assert.equal(outputs.length, 1);
+  setLiveVoiceQuietMode(true);
+  assert.equal(getLiveVoiceQuietMode(), true);
+  setLiveVoiceQuietMode(false);
+  assert.equal(getLiveVoiceQuietMode(), false);
+  await teardownLiveVoice({ fetchEnd: false });
+  setLiveVoiceTransport(null);
+});
+
+await check('app source resets Live Voice quota on session clear and skips local first-call TTS', async () => {
+  const fs = await import('node:fs');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.match(app, /liveVoiceQuota = \{ remainingSec: null, capSec: null \}/);
+  assert.equal(app.includes('speak(QUIET_MODE_HINT)'), false);
+  assert.match(app, /undo_last_voice_action/);
+  assert.match(app, /toast\('Last change undone'\)/);
+  const chrome = app.slice(app.indexOf('function renderLiveVoiceChrome'), app.indexOf('function showQuietModeHint'));
+  assert.equal(chrome.includes("currentTab === 'route'"), false);
 });
 
 console.log('\n' + passed + ' unit checks passed');

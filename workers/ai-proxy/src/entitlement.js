@@ -137,7 +137,12 @@ export async function verifyEntitlementToken(token, publicKeyMaterial, nowMs = D
   const material = parsePublicKeyMaterial(publicKeyMaterial);
   const key = await importVerifyKey(material, alg);
   const data = encoder.encode(parts[0] + '.' + parts[1]);
-  const signature = b64urlToBytes(parts[2]);
+  let signature;
+  try {
+    signature = b64urlToBytes(parts[2]);
+  } catch (_) {
+    throw fail('ENTITLEMENT_INVALID', 'Live Voice entitlement token is missing or invalid.');
+  }
   const ok = alg === 'EdDSA'
     ? await crypto.subtle.verify({ name: 'Ed25519' }, key, signature, data)
     : await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, signature, data);
@@ -149,6 +154,11 @@ export async function verifyEntitlementToken(token, publicKeyMaterial, nowMs = D
   const exp = Number(payload.exp);
   if (!clientId || !accountId || !tierId || !Number.isFinite(exp)) {
     throw fail('ENTITLEMENT_INVALID', 'Live Voice entitlement token is missing or invalid.');
+  }
+  if (payload.nbf != null && payload.nbf !== '') {
+    const nbf = Number(payload.nbf);
+    if (!Number.isFinite(nbf)) throw fail('ENTITLEMENT_INVALID', 'Live Voice entitlement token is missing or invalid.');
+    if (nbf * 1000 > nowMs) throw fail('ENTITLEMENT_NBF', 'Live Voice entitlement token is not valid yet.');
   }
   if (exp * 1000 <= nowMs) throw fail('ENTITLEMENT_EXPIRED', 'Live Voice entitlement token has expired.');
   if (!isLiveVoiceTierId(tierId)) throw fail('ENTITLEMENT_TIER', 'This plan does not include Live Voice.');

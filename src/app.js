@@ -950,7 +950,7 @@ function renderLiveVoiceChrome() {
   const bar = $('#live-voice-bar');
   const hint = $('#quiet-mode-hint');
   if (!bar) return;
-  const show = liveVoiceIsActive() && !Store.isLocked() && !Store.needsLogin() && currentTab === 'route';
+  const show = liveVoiceIsActive() && !Store.isLocked() && !Store.needsLogin();
   if (!show) {
     bar.hidden = true;
     bar.innerHTML = '';
@@ -983,11 +983,12 @@ function hideQuietModeHint() {
   clearTimeout(liveVoiceHintTimer);
 }
 
-function showLiveVoiceActionToast(message) {
+function showLiveVoiceActionToast(message, { undoable = true } = {}) {
   const el = $('#live-voice-toast');
   if (!el) return;
   el.hidden = false;
-  el.innerHTML = '<span>' + esc(message) + '</span><button type="button" class="btn sm" data-action="live-voice-undo">Undo</button>';
+  el.innerHTML = '<span>' + esc(message) + '</span>' +
+    (undoable ? '<button type="button" class="btn sm" data-action="live-voice-undo">Undo</button>' : '');
   clearTimeout(liveVoiceActionTimer);
   liveVoiceActionTimer = setTimeout(() => { el.hidden = true; el.innerHTML = ''; }, 4000);
 }
@@ -1021,11 +1022,15 @@ async function startLiveVoiceFromUi() {
         return;
       }
       if (name === 'get_next_stop' || name === 'get_route_summary') return;
+      if (name === 'undo_last_voice_action') {
+        toast('Last change undone');
+        render();
+        return;
+      }
       const labels = {
         mark_stop_status: 'Stop updated',
         set_stop_items: 'Items updated',
-        append_stop_note: 'Note saved',
-        undo_last_voice_action: 'Last change undone'
+        append_stop_note: 'Note saved'
       };
       showLiveVoiceActionToast(labels[name] || 'Route updated');
       render();
@@ -1048,7 +1053,6 @@ async function startLiveVoiceFromUi() {
     if (firstCall) {
       Store.update((st) => { st.profile.quietModeHintSeen = true; });
       showQuietModeHint();
-      speak(QUIET_MODE_HINT);
     }
     render();
     return;
@@ -1068,6 +1072,7 @@ function clearSessionBuffers() {
   abortAiRequest();
   stopVoiceSession();
   teardownLiveVoice({ notifyEnd: false });
+  liveVoiceQuota = { remainingSec: null, capSec: null };
   stopCameraTracks();
   voiceState = 'idle';
   scanState = { busy: false, error: '', preview: '' };

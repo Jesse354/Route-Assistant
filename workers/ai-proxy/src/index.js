@@ -168,12 +168,11 @@ function unconfiguredResponse() {
   }, 503);
 }
 
-function entitlementTokenFrom(request, body) {
+function entitlementTokenFrom(request) {
   const header = request.headers.get('X-Live-Voice-Entitlement') || '';
   if (header.trim()) return header.trim();
   const auth = request.headers.get('Authorization') || '';
   if (/^Bearer\s+\S+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
-  if (body && typeof body.entitlementToken === 'string') return body.entitlementToken.trim();
   return '';
 }
 
@@ -232,10 +231,9 @@ async function handleVoiceSession(request, env) {
   if (!env.ENTITLEMENT_PUBLIC_KEY) {
     return jsonResponse({ error: 'Live Voice is not configured on this worker yet.', code: 'UNCONFIGURED' }, 503);
   }
-  const body = (await readJsonBody(request)) || {};
   let claims;
   try {
-    claims = await verifyEntitlementToken(entitlementTokenFrom(request, body), env.ENTITLEMENT_PUBLIC_KEY);
+    claims = await verifyEntitlementToken(entitlementTokenFrom(request), env.ENTITLEMENT_PUBLIC_KEY);
   } catch (err) {
     const code = (err && err.code) || 'ENTITLEMENT_INVALID';
     const status = code === 'ENTITLEMENT_TIER' ? 403 : 401;
@@ -307,7 +305,7 @@ async function handleVoiceSessionEnd(request, env) {
   const body = (await readJsonBody(request)) || {};
   let claims;
   try {
-    claims = await verifyEntitlementToken(entitlementTokenFrom(request, body), env.ENTITLEMENT_PUBLIC_KEY);
+    claims = await verifyEntitlementToken(entitlementTokenFrom(request), env.ENTITLEMENT_PUBLIC_KEY);
   } catch (err) {
     const code = (err && err.code) || 'ENTITLEMENT_INVALID';
     const status = code === 'ENTITLEMENT_TIER' ? 403 : 401;
