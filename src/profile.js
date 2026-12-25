@@ -21,16 +21,20 @@ export const BILLING_TIER_IDS = [
   'tier2_ptt',
   'tier3_light',
   'tier3_standard',
-  'tier3_full_b2b',
-  'tier3_full_appstore'
+  'tier4_full_b2b',
+  'tier4_full_appstore'
 ];
+export const LEGACY_BILLING_TIER_IDS = {
+  tier3_full_b2b: 'tier4_full_b2b',
+  tier3_full_appstore: 'tier4_full_appstore'
+};
 export const BILLING_TIERS = [
   { id: 'tier1_text', name: 'Tier 1 — Text-Only', monthly: 4.99, biannual: 28.44, annual: 53.89, liveVoice: false },
   { id: 'tier2_ptt', name: 'Tier 2 — Push-to-Talk Voice AI', monthly: 7.99, biannual: 45.54, annual: 86.29, liveVoice: false },
-  { id: 'tier3_light', name: 'Tier 3 Light — 2 hrs/mo Live Voice + unlimited PTT', monthly: 16.99, biannual: 96.84, annual: 183.49, liveVoice: true },
-  { id: 'tier3_standard', name: 'Tier 3 Standard — 5 hrs/mo Live Voice + unlimited PTT', monthly: 38.99, biannual: 222.24, annual: 421.09, liveVoice: true },
-  { id: 'tier3_full_b2b', name: 'Tier 3 Full-Shift Direct B2B — 10 hrs/wk Live Voice + unlimited PTT', monthly: 279.00, biannual: 1590.30, annual: 3013.20, liveVoice: true },
-  { id: 'tier3_full_appstore', name: 'Tier 3 Full-Shift App Store — 10 hrs/wk Live Voice + unlimited PTT', monthly: 329.99, biannual: 1880.94, annual: 3563.89, liveVoice: true }
+  { id: 'tier3_light', name: 'Tier 3 Light — 2 hrs/mo Live Voice + unlimited PTT', group: 'Tier 3 — Live Voice AI (Capped + unlimited PTT)', monthly: 16.99, biannual: 96.84, annual: 183.49, liveVoice: true },
+  { id: 'tier3_standard', name: 'Tier 3 Standard — 5 hrs/mo Live Voice + unlimited PTT', group: 'Tier 3 — Live Voice AI (Capped + unlimited PTT)', monthly: 38.99, biannual: 222.24, annual: 421.09, liveVoice: true },
+  { id: 'tier4_full_b2b', name: 'Tier 4 Full-Shift Direct B2B — 10 hrs/wk Live Voice + unlimited PTT', group: 'Tier 4 — Full-Shift Live Voice (10 hrs/wk + unlimited PTT)', monthly: 279.00, biannual: 1590.30, annual: 3013.20, liveVoice: true },
+  { id: 'tier4_full_appstore', name: 'Tier 4 Full-Shift App Store — 10 hrs/wk Live Voice + unlimited PTT', group: 'Tier 4 — Full-Shift Live Voice (10 hrs/wk + unlimited PTT)', monthly: 329.99, biannual: 1880.94, annual: 3563.89, liveVoice: true }
 ];
 export const DEFAULT_BILLING_PLAN = { tierId: 'tier2_ptt', cadence: 'monthly' };
 export const BILLING_CANCEL_NOTE = 'Cancel anytime — access continues through the end of your billing cycle. No payment details are collected inside the app.';
@@ -61,18 +65,24 @@ export function cloneCulliganProducts() {
   return CULLIGAN_PRODUCTS.map((p) => ({ ...p }));
 }
 
+export function canonicalBillingTierId(tierId) {
+  const mapped = LEGACY_BILLING_TIER_IDS[tierId] || tierId;
+  return BILLING_TIER_IDS.includes(mapped) ? mapped : '';
+}
+
 function billingSource(input = {}) {
   if (!input || typeof input !== 'object') return {};
   if (input.billingPlan && typeof input.billingPlan === 'object') return input.billingPlan;
-  if (BILLING_TIER_IDS.includes(input.tierId) || BILLING_CADENCE_IDS.includes(input.cadence)) return input;
+  if (canonicalBillingTierId(input.tierId) || BILLING_CADENCE_IDS.includes(input.cadence)) return input;
   return {};
 }
 
 /** Keep only plan ID + cadence. Legacy pay / paySchedule fields migrate to the default plan. */
 export function normalizeBillingPlan(input = {}) {
   const src = billingSource(input);
+  const tierId = canonicalBillingTierId(src.tierId);
   return {
-    tierId: BILLING_TIER_IDS.includes(src.tierId) ? src.tierId : DEFAULT_BILLING_PLAN.tierId,
+    tierId: tierId || DEFAULT_BILLING_PLAN.tierId,
     cadence: BILLING_CADENCE_IDS.includes(src.cadence) ? src.cadence : DEFAULT_BILLING_PLAN.cadence
   };
 }
@@ -82,7 +92,8 @@ export function defaultBillingPlan(overrides = {}) {
 }
 
 export function billingTierById(tierId) {
-  return BILLING_TIERS.find((t) => t.id === tierId) || BILLING_TIERS.find((t) => t.id === DEFAULT_BILLING_PLAN.tierId);
+  const id = canonicalBillingTierId(tierId) || DEFAULT_BILLING_PLAN.tierId;
+  return BILLING_TIERS.find((t) => t.id === id) || BILLING_TIERS.find((t) => t.id === DEFAULT_BILLING_PLAN.tierId);
 }
 
 export function formatBillingAmount(amount) {
@@ -101,8 +112,10 @@ export function billingPriceLabel(tierId, cadence) {
 }
 
 export function isLiveVoiceTier(tierId) {
-  const tier = billingTierById(tierId);
-  return !!(tier && tier.liveVoice);
+  const id = canonicalBillingTierId(tierId);
+  if (!id) return false;
+  const tier = BILLING_TIERS.find((t) => t.id === id);
+  return !!(tier && tier.liveVoice === true);
 }
 
 export function createProfileSettings(input = {}) {

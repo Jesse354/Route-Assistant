@@ -762,7 +762,12 @@ function billingScheduleHtml(plan, { prefix = '', editable = true } = {}) {
     '<p class="muted small">' + esc(BILLING_CANCEL_NOTE) + '</p>' +
     '<p class="choice-label">Plan / tier</p>' +
     '<div class="choice-grid choice-grid-stack" role="group" aria-label="Billing plan">';
+  let lastGroup = '';
   for (const tier of BILLING_TIERS) {
+    if (tier.group && tier.group !== lastGroup) {
+      html += '<p class="choice-label">' + esc(tier.group) + '</p>';
+      lastGroup = tier.group;
+    }
     const selected = current.tierId === tier.id;
     html += '<button type="button" class="choice-btn choice-btn-plan' + (selected ? ' selected' : '') + '" data-action="' + p + 'billing-tier" data-tier="' + tier.id + '"' + disabled + '>' +
       '<b>' + esc(tier.name) + '</b>' +

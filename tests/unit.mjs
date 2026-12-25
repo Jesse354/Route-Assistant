@@ -49,7 +49,7 @@ const { csvCell } = await import('../src/xlsxExport.js');
 const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.js');
 const { parseStopList } = await import('../src/importParser.js');
 const { parseProductList, parseProductXlsx } = await import('../src/productImport.js');
-const { formatStopDisplay, CULLIGAN_TEST_CLIENT_NAME, normalizeBillingPlan, billingPriceLabel } = await import('../src/profile.js');
+const { formatStopDisplay, CULLIGAN_TEST_CLIENT_NAME, normalizeBillingPlan, billingPriceLabel, isLiveVoiceTier } = await import('../src/profile.js');
 const { computeDayDeliverySummary } = await import('../src/pay.js');
 const { clientGeocacheKey, clientStateKey } = await import('../src/crypto.js');
 const { optimizePendingStops } = await import('../src/optimize.js');
@@ -1364,13 +1364,24 @@ await check('client bundle has no xAI key material', async () => {
 await check('billing plan stores only tier and cadence with approved prices', () => {
   assert.deepEqual(normalizeBillingPlan({}), { tierId: 'tier2_ptt', cadence: 'monthly' });
   assert.deepEqual(normalizeBillingPlan({ paySchedule: { frequency: 'biweekly' }, pay: { hourlyRate: 16 } }), { tierId: 'tier2_ptt', cadence: 'monthly' });
-  assert.deepEqual(normalizeBillingPlan({ billingPlan: { tierId: 'tier3_full_b2b', cadence: 'annual' } }), { tierId: 'tier3_full_b2b', cadence: 'annual' });
+  assert.deepEqual(normalizeBillingPlan({ billingPlan: { tierId: 'tier4_full_b2b', cadence: 'annual' } }), { tierId: 'tier4_full_b2b', cadence: 'annual' });
+  assert.deepEqual(normalizeBillingPlan({ billingPlan: { tierId: 'tier3_full_b2b', cadence: 'annual' } }), { tierId: 'tier4_full_b2b', cadence: 'annual' });
+  assert.deepEqual(normalizeBillingPlan({ tierId: 'tier3_full_appstore', cadence: 'biannual' }), { tierId: 'tier4_full_appstore', cadence: 'biannual' });
+  assert.deepEqual(normalizeBillingPlan({ billingPlan: { tierId: 'tier9_unknown', cadence: 'annual' } }), { tierId: 'tier2_ptt', cadence: 'annual' });
   assert.equal(billingPriceLabel('tier1_text', 'monthly'), '$4.99/mo');
   assert.equal(billingPriceLabel('tier2_ptt', 'biannual'), '$45.54 / 6 mo');
   assert.equal(billingPriceLabel('tier3_light', 'annual'), '$183.49 / yr');
   assert.equal(billingPriceLabel('tier3_standard', 'monthly'), '$38.99/mo');
-  assert.equal(billingPriceLabel('tier3_full_b2b', 'biannual'), '$1,590.30 / 6 mo');
-  assert.equal(billingPriceLabel('tier3_full_appstore', 'annual'), '$3,563.89 / yr');
+  assert.equal(billingPriceLabel('tier4_full_b2b', 'biannual'), '$1,590.30 / 6 mo');
+  assert.equal(billingPriceLabel('tier4_full_appstore', 'annual'), '$3,563.89 / yr');
+  assert.equal(isLiveVoiceTier('tier1_text'), false);
+  assert.equal(isLiveVoiceTier('tier2_ptt'), false);
+  assert.equal(isLiveVoiceTier('tier3_light'), true);
+  assert.equal(isLiveVoiceTier('tier3_standard'), true);
+  assert.equal(isLiveVoiceTier('tier4_full_b2b'), true);
+  assert.equal(isLiveVoiceTier('tier4_full_appstore'), true);
+  assert.equal(isLiveVoiceTier('tier3_full_b2b'), true);
+  assert.equal(isLiveVoiceTier('tier3_full_appstore'), true);
 });
 
 await check('legacy paySchedule profiles migrate without losing stops', async () => {
@@ -1396,6 +1407,21 @@ await check('legacy paySchedule profiles migrate without losing stops', async ()
   assert.equal(migrated.settings.paySchedule, undefined);
   assert.equal(migrated.days['2026-12-25'].stops[0].stopNumber, 'T01');
   assert.equal(migrated.history[0].name, 'Oak St Bakery');
+  const migratedTier4 = normalizeState({
+    schemaVersion: 3,
+    profile: { clientName: 'FedEx', useProductSpecifics: false },
+    settings: { itemTypes: [], billingPlan: { tierId: 'tier3_full_appstore', cadence: 'annual' } },
+    days: {
+      '2026-12-25': {
+        date: '2026-12-25',
+        stops: [{ id: 'st_t4', stopNumber: '380-3026', customerName: 'John Smith', address: '120 S Oak St', status: 'done' }],
+        phaseTimes: {}
+      }
+    },
+    history: []
+  });
+  assert.deepEqual(migratedTier4.settings.billingPlan, { tierId: 'tier4_full_appstore', cadence: 'annual' });
+  assert.equal(migratedTier4.days['2026-12-25'].stops[0].stopNumber, '380-3026');
 
   await Store.wipeAllData();
   await Store.initEncrypted();

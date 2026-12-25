@@ -131,7 +131,13 @@ try {
       step3Copy.includes('$4.99/mo') &&
       step3Copy.includes('Tier 2 — Push-to-Talk Voice AI') &&
       step3Copy.includes('$7.99/mo') &&
+      step3Copy.includes('Tier 3 — Live Voice AI (Capped + unlimited PTT)') &&
+      step3Copy.includes('Tier 3 Light — 2 hrs/mo Live Voice + unlimited PTT') &&
+      step3Copy.includes('Tier 4 — Full-Shift Live Voice (10 hrs/wk + unlimited PTT)') &&
+      step3Copy.includes('Tier 4 Full-Shift Direct B2B — 10 hrs/wk Live Voice + unlimited PTT') &&
+      step3Copy.includes('Tier 4 Full-Shift App Store — 10 hrs/wk Live Voice + unlimited PTT') &&
       step3Copy.includes('Live Voice Top-Up: $6.99/hr') &&
+      !/Tier 3 Full-Shift/i.test(step3Copy) &&
       !/Hourly|Per stop|Pay period|Payment schedule|Est\. pay/i.test(step3Copy)
   );
   record(
