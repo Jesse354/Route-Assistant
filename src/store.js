@@ -64,7 +64,8 @@ import {
 } from './lockout.js';
 import {
   cloneCulliganProducts,
-  defaultPaySettings,
+  defaultBillingPlan,
+  normalizeBillingPlan,
   normalizeProducts,
   asStopNumber,
   CULLIGAN_PRESET,
@@ -178,7 +179,7 @@ export function createDefaultState(profile = {}) {
       itemTypes,
       depotStart: { label: '', address: '', lat: null, lng: null },
       depotEnd: { label: '', address: '', lat: null, lng: null, sameAsStart: true },
-      pay: defaultPaySettings(profile.pay || {}),
+      billingPlan: defaultBillingPlan(profile.billingPlan || profile),
       security: { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, privacyBlur: true }
     },
     days: {},
@@ -251,7 +252,7 @@ export function normalizeState(st, profileHint = {}) {
       productDisplayMode: 'names',
       isTestProfile: true,
       products: cloneCulliganProducts(),
-      pay: { ...(st && st.settings && st.settings.pay), hourlyRate: st && st.settings && st.settings.pay ? st.settings.pay.hourlyRate : null, pieceRate: st && st.settings && st.settings.pay ? st.settings.pay.pieceRate : null }
+      billingPlan: (st && st.settings && (st.settings.billingPlan || st.settings.paySchedule || st.settings.pay)) || defaultBillingPlan()
     }
     : { ...profileHint, ...(st.profile || {}) };
   const def = createDefaultState(defProfile);
@@ -283,18 +284,13 @@ export function normalizeState(st, profileHint = {}) {
   if (!s.depotStart || typeof s.depotStart !== 'object') s.depotStart = def.settings.depotStart;
   if (!s.depotEnd || typeof s.depotEnd !== 'object') s.depotEnd = def.settings.depotEnd;
   if (typeof s.depotEnd.sameAsStart !== 'boolean') s.depotEnd.sameAsStart = true;
-  if (!s.pay || typeof s.pay !== 'object') s.pay = def.settings.pay;
-  s.pay = defaultPaySettings({
-    ...s.pay,
-    hourlyRate: s.pay.hourlyRate,
-    pieceRate: s.pay.pieceRate,
-    stopRate: s.pay.stopRate,
-    palletRate: s.pay.palletRate,
-    flatDayRate: s.pay.flatDayRate,
-    frequency: s.pay.frequency,
-    weekStartDay: s.pay.weekStartDay,
-    defaultLunchMinutes: s.pay.defaultLunchMinutes
-  });
+  s.billingPlan = normalizeBillingPlan(
+    (s.billingPlan && typeof s.billingPlan === 'object' && (s.billingPlan.tierId || s.billingPlan.cadence))
+      ? s.billingPlan
+      : (s.paySchedule || s.pay || def.settings.billingPlan)
+  );
+  delete s.pay;
+  delete s.paySchedule;
   if (!s.security || typeof s.security !== 'object') s.security = def.settings.security;
   s.security.autoLockMinutes = normalizeAutoLockMinutes(s.security.autoLockMinutes ?? DEFAULT_AUTO_LOCK_MINUTES);
   s.security.privacyBlur = s.security.privacyBlur !== false;
@@ -720,14 +716,11 @@ export const Store = {
     if (!Array.isArray(migrated.settings.itemTypes) || !migrated.settings.itemTypes.length) {
       migrated.settings.itemTypes = cloneCulliganProducts();
     }
-    migrated.settings.pay = defaultPaySettings({
-      ...(migrated.settings.pay || {}),
-      frequency: (migrated.settings.pay && migrated.settings.pay.frequency) || 'biweekly',
-      weekStartDay: migrated.settings.pay && migrated.settings.pay.weekStartDay != null ? migrated.settings.pay.weekStartDay : 0,
-      hourlyRate: migrated.settings.pay && migrated.settings.pay.hourlyRate != null ? migrated.settings.pay.hourlyRate : 16,
-      pieceRate: migrated.settings.pay && migrated.settings.pay.pieceRate != null ? migrated.settings.pay.pieceRate : 0.5,
-      palletRate: migrated.settings.pay && migrated.settings.pay.palletRate != null ? migrated.settings.pay.palletRate : 10
-    });
+    migrated.settings.billingPlan = normalizeBillingPlan(
+      migrated.settings.billingPlan || migrated.settings.paySchedule || migrated.settings.pay || defaultBillingPlan()
+    );
+    delete migrated.settings.pay;
+    delete migrated.settings.paySchedule;
     state = normalizeState(migrated, { profileId: created.profileId, clientName: CULLIGAN_TEST_CLIENT_NAME });
     persist();
     await persistQueue;
@@ -885,7 +878,7 @@ export const Store = {
       productDisplayMode: state.profile && state.profile.productDisplayMode,
       isTestProfile: state.profile && state.profile.isTestProfile,
       products: state.settings && state.settings.itemTypes,
-      pay: state.settings && state.settings.pay
+      billingPlan: state.settings && state.settings.billingPlan
     };
     optimizeSnapshots.clear();
     wipeClientStorageKeys(profileId);
@@ -938,7 +931,7 @@ export const Store = {
       profileId: activeProfileId,
       ...(state.profile || {}),
       products: state.settings && state.settings.itemTypes,
-      pay: state.settings && state.settings.pay
+      billingPlan: state.settings && state.settings.billingPlan
     });
     optimizeSnapshots.clear();
     persist();

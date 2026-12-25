@@ -49,8 +49,8 @@ const { csvCell } = await import('../src/xlsxExport.js');
 const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.js');
 const { parseStopList } = await import('../src/importParser.js');
 const { parseProductList, parseProductXlsx } = await import('../src/productImport.js');
-const { formatStopDisplay, CULLIGAN_TEST_CLIENT_NAME } = await import('../src/profile.js');
-const { computeDayEarnings } = await import('../src/pay.js');
+const { formatStopDisplay, CULLIGAN_TEST_CLIENT_NAME, normalizeBillingPlan, billingPriceLabel } = await import('../src/profile.js');
+const { computeDayDeliverySummary } = await import('../src/pay.js');
 const { clientGeocacheKey, clientStateKey } = await import('../src/crypto.js');
 const { optimizePendingStops } = await import('../src/optimize.js');
 const { parseVoiceMemo, scanManifestPhoto, AI_UNCONFIGURED_MESSAGE } = await import('../src/aiClient.js');
@@ -69,7 +69,7 @@ async function signInCulligan(username = 'culligan-test') {
       productDisplayMode: 'names',
       isTestProfile: true,
       products: DEFAULT_ITEM_TYPES,
-      pay: { frequency: 'biweekly', weekStartDay: 0, hourlyRate: 16, pieceRate: 0.5, palletRate: 10 }
+      billingPlan: { tierId: 'tier2_ptt', cadence: 'monthly' }
     }
   });
 }
@@ -185,7 +185,7 @@ await check('daily CSV and XLSX include bottle returns, attempted status, and to
   };
   const state = {
     profile: { clientName: 'Culligan (Test Profile)', useProductSpecifics: true, productDisplayMode: 'names' },
-    settings: { itemTypes: DEFAULT_ITEM_TYPES, pay: { hourlyRate: null, pieceRate: null, defaultLunchMinutes: 0 } }
+    settings: { itemTypes: DEFAULT_ITEM_TYPES, billingPlan: { tierId: 'tier2_ptt', cadence: 'monthly' } }
   };
   const csv = buildDailyCsv(day, state);
   assert.match(csv, /Bottle Returns/);
@@ -311,7 +311,7 @@ await check('quantity 0 is a placeholder and leading zeros never stick', () => {
   assert.equal(isBlankQtyValue('5'), false);
 });
 
-await check('null and empty pay/lunch/returns are not coerced into configured zeros', () => {
+await check('null and empty lunch/returns are not coerced into configured zeros', () => {
   assert.equal(toNumOrNull(null), null);
   assert.equal(toNumOrNull(''), null);
   assert.equal(toNumOrNull(undefined), null);
@@ -330,8 +330,8 @@ await check('null and empty pay/lunch/returns are not coerced into configured ze
     },
     history: [{ id: 'h1', name: 'Oak St Bakery', bottleReturns: null, status: 'done' }]
   });
-  assert.equal(normalized.settings.pay.hourlyRate, null);
-  assert.equal(normalized.settings.pay.pieceRate, null);
+  assert.equal(normalized.settings.pay, undefined);
+  assert.deepEqual(normalized.settings.billingPlan, { tierId: 'tier2_ptt', cadence: 'monthly' });
   assert.equal(normalized.days['2026-12-25'].lunchMinutes, null);
   const day = {
     date: '2026-12-25',
@@ -432,7 +432,7 @@ await check('strict per-client isolation, geocache namespace, scoped wipe, and w
     profile: {
       clientName: 'FedEx',
       useProductSpecifics: false,
-      pay: { frequency: 'weekly', weekStartDay: 0, stopRate: 1.25, flatDayRate: 40 }
+      billingPlan: { tierId: 'tier1_text', cadence: 'monthly' }
     }
   });
   const idA = Store.activeProfileId();
@@ -467,7 +467,7 @@ await check('strict per-client isolation, geocache namespace, scoped wipe, and w
       productDisplayMode: 'both',
       isTestProfile: true,
       products: DEFAULT_ITEM_TYPES,
-      pay: { frequency: 'biweekly', weekStartDay: 0, hourlyRate: 16, pieceRate: 0.5, palletRate: 10 }
+      billingPlan: { tierId: 'tier2_ptt', cadence: 'monthly' }
     }
   });
   const idB = Store.activeProfileId();
@@ -494,7 +494,7 @@ await check('strict per-client isolation, geocache namespace, scoped wipe, and w
   assert.equal(Store.get().geocodeCache['120 s oak'].lat, 43.6);
 });
 
-await check('generic and product exports keep stop numbers as text and honor pay models', () => {
+await check('generic and product exports keep stop numbers as text and omit employee pay rows', () => {
   const fedexDay = {
     date: '2026-12-25',
     stops: [{ stopNumber: '380-3026', customerName: 'John Smith', address: '120 S Oak St [Boise, ID 83702]', status: 'done', counts: {}, statusAt: '2026-12-25T15:04:00.000Z' }],
@@ -507,12 +507,15 @@ await check('generic and product exports keep stop numbers as text and honor pay
   const csv = buildDailyCsv(fedexDay, fedexState);
   assert.equal(csv.includes('Bottle Returns'), false);
   assert.match(csv, /"380-3026"/);
+  assert.match(csv, /Shift Summary/);
+  assert.match(csv, /Delivered stops/);
+  assert.equal(/Hourly Pay|Stop Pay|Piece Pay|Pallet Pay|Flat Day Rate|Estimated Total Pay|Pay Summary/.test(csv), false);
   const xml = new TextDecoder().decode(buildDailyXlsxBytes(fedexDay, fedexState));
   assert.match(xml, /t="inlineStr"/);
   assert.match(xml, /380-3026/);
   assert.equal(xml.includes('Bottle Returns'), false);
-  assert.match(xml, /Stop Pay/);
-  assert.match(xml, /Flat Day Rate/);
+  assert.match(xml, /Shift Summary/);
+  assert.equal(/Hourly Pay|Stop Pay|Piece Pay|Pallet Pay|Flat Day Rate|Estimated Total Pay|Pay Summary/.test(xml), false);
 
   const culliganDay = {
     date: '2026-12-25',
@@ -526,8 +529,12 @@ await check('generic and product exports keep stop numbers as text and honor pay
   };
   const bothCsv = buildDailyCsv(culliganDay, culliganState);
   assert.match(bothCsv, /5G-PUR — 5-Gallon Purified Water/);
-  const earnings = computeDayEarnings(culliganDay, culliganState);
-  assert.equal(earnings.total, 16 * 8 + 0.5 * 2 + 10 * 2);
+  assert.match(bothCsv, /Total pieces/);
+  assert.equal(/Hourly Pay|Piece Pay|Pallet Pay|Estimated Total Pay/.test(bothCsv), false);
+  const summary = computeDayDeliverySummary(culliganDay, culliganState);
+  assert.equal(summary.doneStops, 1);
+  assert.equal(summary.pieces, 2);
+  assert.equal(summary.totalHours, 8);
 });
 
 await check('settings edits preserve historical stops', async () => {
@@ -546,7 +553,7 @@ await check('settings edits preserve historical stops', async () => {
     st.profile.clientName = 'Renamed Client';
     st.profile.productDisplayMode = 'codes';
     st.settings.itemTypes = st.settings.itemTypes.concat([{ id: 'it_new', name: 'New Product', code: 'NEW', trackReturns: false }]);
-    st.settings.pay.frequency = 'monthly';
+    st.settings.billingPlan = { tierId: 'tier3_light', cadence: 'annual' };
   });
   assert.equal(Store.get().days[date].stops[0].stopNumber, 'T14');
   assert.equal(Store.get().history[0].name, 'Oak St Bakery');
@@ -849,7 +856,7 @@ await check('CSV formula injection is neutralized and xlsx stop numbers stay inl
     stops: [{ stopNumber: '380-3026', customerName: '=HYPERLINK("http://evil")', address: '+1 Main', status: 'done', counts: {}, bottleReturns: -2, statusAt: '2026-12-25T15:04:00.000Z' }],
     phaseTimes: {}
   };
-  const state = { profile: { clientName: 'FedEx', useProductSpecifics: false }, settings: { itemTypes: [], pay: {} } };
+  const state = { profile: { clientName: 'FedEx', useProductSpecifics: false }, settings: { itemTypes: [], billingPlan: { tierId: 'tier2_ptt', cadence: 'monthly' } } };
   const csv = buildDailyCsv(day, state);
   assert.match(csv, /"'=HYPERLINK/);
   assert.match(csv, /"'\+1 Main"/);
@@ -1352,6 +1359,75 @@ await check('client bundle has no xAI key material', async () => {
     assert.equal(text.includes('XAI_API_KEY'), false, file);
     assert.equal(text.includes('api.x.ai'), false, file);
   }
+});
+
+await check('billing plan stores only tier and cadence with approved prices', () => {
+  assert.deepEqual(normalizeBillingPlan({}), { tierId: 'tier2_ptt', cadence: 'monthly' });
+  assert.deepEqual(normalizeBillingPlan({ paySchedule: { frequency: 'biweekly' }, pay: { hourlyRate: 16 } }), { tierId: 'tier2_ptt', cadence: 'monthly' });
+  assert.deepEqual(normalizeBillingPlan({ billingPlan: { tierId: 'tier3_full_b2b', cadence: 'annual' } }), { tierId: 'tier3_full_b2b', cadence: 'annual' });
+  assert.equal(billingPriceLabel('tier1_text', 'monthly'), '$4.99/mo');
+  assert.equal(billingPriceLabel('tier2_ptt', 'biannual'), '$45.54 / 6 mo');
+  assert.equal(billingPriceLabel('tier3_light', 'annual'), '$183.49 / yr');
+  assert.equal(billingPriceLabel('tier3_standard', 'monthly'), '$38.99/mo');
+  assert.equal(billingPriceLabel('tier3_full_b2b', 'biannual'), '$1,590.30 / 6 mo');
+  assert.equal(billingPriceLabel('tier3_full_appstore', 'annual'), '$3,563.89 / yr');
+});
+
+await check('legacy paySchedule profiles migrate without losing stops', async () => {
+  const migrated = normalizeState({
+    schemaVersion: 3,
+    profile: { clientName: CULLIGAN_TEST_CLIENT_NAME, useProductSpecifics: true, productDisplayMode: 'names', isTestProfile: true },
+    settings: {
+      itemTypes: DEFAULT_ITEM_TYPES,
+      paySchedule: { frequency: 'biweekly', weekStartDay: 0 },
+      pay: { hourlyRate: 16, pieceRate: 0.5, palletRate: 10 }
+    },
+    days: {
+      '2026-12-25': {
+        date: '2026-12-25',
+        stops: [{ id: 'st_keep', stopNumber: 'T01', customerName: 'Oak St Bakery', address: '120 Oak St', status: 'done', counts: { it_5g_purified: 1 } }],
+        phaseTimes: {}
+      }
+    },
+    history: [{ id: 'h_keep', name: 'Oak St Bakery', status: 'done' }]
+  });
+  assert.deepEqual(migrated.settings.billingPlan, { tierId: 'tier2_ptt', cadence: 'monthly' });
+  assert.equal(migrated.settings.pay, undefined);
+  assert.equal(migrated.settings.paySchedule, undefined);
+  assert.equal(migrated.days['2026-12-25'].stops[0].stopNumber, 'T01');
+  assert.equal(migrated.history[0].name, 'Oak St Bakery');
+
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'legacy-pay',
+    passphrase: 'legacy-pay-pass',
+    profile: {
+      clientName: CULLIGAN_TEST_CLIENT_NAME,
+      useProductSpecifics: true,
+      isTestProfile: true,
+      products: DEFAULT_ITEM_TYPES,
+      pay: { frequency: 'biweekly', hourlyRate: 16, pieceRate: 0.5, palletRate: 10 }
+    }
+  });
+  assert.deepEqual(Store.get().settings.billingPlan, { tierId: 'tier2_ptt', cadence: 'monthly' });
+  assert.equal(Store.get().settings.pay, undefined);
+});
+
+await check('app source has no card, CVV, bank, routing, or ACH inputs', async () => {
+  const fs = await import('node:fs');
+  const files = ['src/app.js', 'src/store.js', 'src/profile.js', 'index.html'];
+  const banned = /credit card|card number|\bcvv\b|routing number|bank account|\bach\b|account number/i;
+  for (const file of files) {
+    const text = fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+    assert.equal(banned.test(text), false, file);
+  }
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.equal(app.includes('Hourly ($/hr)'), false);
+  assert.equal(app.includes('Payment schedule'), false);
+  assert.equal(app.includes('Est. pay'), false);
+  assert.match(app, /Client Billing Schedule/);
+  assert.match(app, /Billing Schedule/);
 });
 
 console.log('\n' + passed + ' unit checks passed');

@@ -8,8 +8,33 @@ function makeUid(prefix = 'id') {
 }
 
 export const PRODUCT_DISPLAY_MODES = ['names', 'codes', 'both'];
-export const PAY_FREQUENCIES = ['weekly', 'biweekly', 'semimonthly', 'monthly'];
 export const WEEKDAY_LABELS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+export const BILLING_CADENCE_IDS = ['monthly', 'biannual', 'annual'];
+export const BILLING_CADENCES = [
+  { id: 'monthly', label: 'Monthly', hint: '' },
+  { id: 'biannual', label: '6-Month', hint: '5% off up-front' },
+  { id: 'annual', label: 'Annual', hint: '10% off up-front' }
+];
+export const BILLING_TIER_IDS = [
+  'tier1_text',
+  'tier2_ptt',
+  'tier3_light',
+  'tier3_standard',
+  'tier3_full_b2b',
+  'tier3_full_appstore'
+];
+export const BILLING_TIERS = [
+  { id: 'tier1_text', name: 'Tier 1 — Text-Only', monthly: 4.99, biannual: 28.44, annual: 53.89, liveVoice: false },
+  { id: 'tier2_ptt', name: 'Tier 2 — Push-to-Talk Voice AI', monthly: 7.99, biannual: 45.54, annual: 86.29, liveVoice: false },
+  { id: 'tier3_light', name: 'Tier 3 Light — 2 hrs/mo Live Voice + unlimited PTT', monthly: 16.99, biannual: 96.84, annual: 183.49, liveVoice: true },
+  { id: 'tier3_standard', name: 'Tier 3 Standard — 5 hrs/mo Live Voice + unlimited PTT', monthly: 38.99, biannual: 222.24, annual: 421.09, liveVoice: true },
+  { id: 'tier3_full_b2b', name: 'Tier 3 Full-Shift Direct B2B — 10 hrs/wk Live Voice + unlimited PTT', monthly: 279.00, biannual: 1590.30, annual: 3013.20, liveVoice: true },
+  { id: 'tier3_full_appstore', name: 'Tier 3 Full-Shift App Store — 10 hrs/wk Live Voice + unlimited PTT', monthly: 329.99, biannual: 1880.94, annual: 3563.89, liveVoice: true }
+];
+export const DEFAULT_BILLING_PLAN = { tierId: 'tier2_ptt', cadence: 'monthly' };
+export const BILLING_CANCEL_NOTE = 'Cancel anytime — access continues through the end of your billing cycle. No payment details are collected inside the app.';
+export const LIVE_VOICE_TOPUP_NOTE = 'Live Voice Top-Up: $6.99/hr';
 
 export const CULLIGAN_PRODUCTS = [
   { id: 'it_5g_purified', name: '5-Gallon Purified Water', code: '5G-PUR', countsPieces: true, autoReturnBottle: true, trackReturns: true },
@@ -29,44 +54,55 @@ export const CULLIGAN_PRESET = {
   productDisplayMode: 'names',
   products: CULLIGAN_PRODUCTS.map((p) => ({ ...p })),
   isTestProfile: true,
-  pay: {
-    frequency: 'biweekly',
-    weekStartDay: 0,
-    hourlyRate: 16,
-    stopRate: null,
-    pieceRate: 0.5,
-    palletRate: 10,
-    flatDayRate: null,
-    defaultLunchMinutes: 0
-  }
+  billingPlan: { ...DEFAULT_BILLING_PLAN }
 };
 
 export function cloneCulliganProducts() {
   return CULLIGAN_PRODUCTS.map((p) => ({ ...p }));
 }
 
-export function defaultPaySettings(overrides = {}) {
+function billingSource(input = {}) {
+  if (!input || typeof input !== 'object') return {};
+  if (input.billingPlan && typeof input.billingPlan === 'object') return input.billingPlan;
+  if (BILLING_TIER_IDS.includes(input.tierId) || BILLING_CADENCE_IDS.includes(input.cadence)) return input;
+  return {};
+}
+
+/** Keep only plan ID + cadence. Legacy pay / paySchedule fields migrate to the default plan. */
+export function normalizeBillingPlan(input = {}) {
+  const src = billingSource(input);
   return {
-    frequency: PAY_FREQUENCIES.includes(overrides.frequency) ? overrides.frequency : 'weekly',
-    weekStartDay: clampWeekday(overrides.weekStartDay, 0),
-    hourlyRate: numOrNull(overrides.hourlyRate),
-    stopRate: numOrNull(overrides.stopRate),
-    pieceRate: numOrNull(overrides.pieceRate),
-    palletRate: numOrNull(overrides.palletRate),
-    flatDayRate: numOrNull(overrides.flatDayRate),
-    defaultLunchMinutes: Math.max(0, Math.floor(Number(overrides.defaultLunchMinutes) || 0))
+    tierId: BILLING_TIER_IDS.includes(src.tierId) ? src.tierId : DEFAULT_BILLING_PLAN.tierId,
+    cadence: BILLING_CADENCE_IDS.includes(src.cadence) ? src.cadence : DEFAULT_BILLING_PLAN.cadence
   };
 }
 
-function numOrNull(v) {
-  if (v === null || v === undefined || v === '') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
+export function defaultBillingPlan(overrides = {}) {
+  return normalizeBillingPlan(overrides);
 }
 
-function clampWeekday(v, fallback = 0) {
-  const n = Math.floor(Number(v));
-  return n >= 0 && n <= 6 ? n : fallback;
+export function billingTierById(tierId) {
+  return BILLING_TIERS.find((t) => t.id === tierId) || BILLING_TIERS.find((t) => t.id === DEFAULT_BILLING_PLAN.tierId);
+}
+
+export function formatBillingAmount(amount) {
+  const n = Number(amount);
+  if (!Number.isFinite(n)) return '$0.00';
+  return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+export function billingPriceLabel(tierId, cadence) {
+  const tier = billingTierById(tierId);
+  const planCadence = BILLING_CADENCE_IDS.includes(cadence) ? cadence : DEFAULT_BILLING_PLAN.cadence;
+  const amount = formatBillingAmount(tier[planCadence]);
+  if (planCadence === 'monthly') return amount + '/mo';
+  if (planCadence === 'biannual') return amount + ' / 6 mo';
+  return amount + ' / yr';
+}
+
+export function isLiveVoiceTier(tierId) {
+  const tier = billingTierById(tierId);
+  return !!(tier && tier.liveVoice);
 }
 
 export function createProfileSettings(input = {}) {

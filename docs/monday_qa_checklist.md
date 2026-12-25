@@ -17,7 +17,7 @@ Zero personal or employer data anywhere in code, defaults, sample files, or expo
 ## 3. Daily `.xlsx` & CSV Export
 - [ ] Works 100% offline client-side and opens cleanly in Excel / Google Sheets / Apple Numbers.
 - [ ] Columns: Stop Code, Customer/Location, Address, per-item columns, Bottle Returns, Total Pieces, Clock Time, Status (`Delivered` / `Attempted — Nothing Delivered` / `Skipped`), Notes.
-- [ ] Auto-computed totals row matches logged stops; optional shift/pay summary only populates if driver configures rates in Settings (all defaults generic/blank).
+- [ ] Auto-computed totals row matches logged stops; optional shift start/end timestamps and duration may appear. Employee pay, rate, commission, and earnings rows must not appear.
 
 ## 4. Road Optimization & AI Features (Graceful Unconfigured State)
 - [ ] Nominatim geocoding + OSRM driving-time optimization works online; falls back cleanly to offline order/heuristic with zero crash when offline or rate-limited.

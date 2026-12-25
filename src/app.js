@@ -24,11 +24,15 @@ import {
   CULLIGAN_TEST_PRESET_LABEL,
   CULLIGAN_TEST_CLIENT_NAME,
   returnsEnabled,
-  WEEKDAY_LABELS,
-  PAY_FREQUENCIES,
-  normalizeProducts
+  normalizeProducts,
+  BILLING_CADENCES,
+  BILLING_TIERS,
+  BILLING_CANCEL_NOTE,
+  LIVE_VOICE_TOPUP_NOTE,
+  DEFAULT_BILLING_PLAN,
+  normalizeBillingPlan,
+  billingPriceLabel
 } from './profile.js';
-import { computeDayEarnings, formatMoney } from './pay.js';
 import { parseProductList, parseProductFile } from './productImport.js';
 import {
   abortAiRequest,
@@ -77,6 +81,7 @@ let lockoutTimer = null;
 const INTENTIONAL_PICKER_FAILSAFE_MS = 10000;
 let productImportPreview = [];
 let productImportWarnings = [];
+let billingDraft = null;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const view = () => $('#app-view');
@@ -162,16 +167,7 @@ function defaultSetupDraft() {
     useProductSpecifics: null,
     productDisplayMode: 'names',
     products: [],
-    pay: {
-      frequency: 'weekly',
-      weekStartDay: 0,
-      hourlyRate: '',
-      stopRate: '',
-      pieceRate: '',
-      palletRate: '',
-      flatDayRate: '',
-      defaultLunchMinutes: 0
-    }
+    billingPlan: { ...DEFAULT_BILLING_PLAN }
   };
 }
 
@@ -410,7 +406,7 @@ function renderSetupSteps() {
       '<p class="muted small">Password (8+ characters). Optional quick-unlock PINs require 4+ digits.</p>' +
       '<label for="auth-client">Client name</label><input id="auth-client" value="' + esc(d.clientName) + '" placeholder="e.g. FedEx" />' +
       '<button class="btn outline block mt-8" data-action="load-culligan-preset">' + esc(CULLIGAN_TEST_PRESET_LABEL) + '</button>' +
-      '<p class="muted small">The Culligan preset is a testing profile with sample products and pay settings. It contains zero customer data.</p>' +
+      '<p class="muted small">The Culligan preset is a testing profile with sample products and a default billing plan. It contains zero customer data.</p>' +
       '<button class="btn block mt-10" data-action="setup-next">Continue</button>';
   } else if (setupStep === 2) {
     html += '<p><b>Track product specifics?</b></p>' +
@@ -440,7 +436,8 @@ function renderSetupSteps() {
     }
     html += '<div class="grid-2 mt-10"><button class="btn ghost" data-action="setup-back">Back</button><button class="btn" data-action="setup-next">Continue</button></div>';
   } else {
-    html += payFieldsHtml(d.pay, 'setup-');
+    html += '<h2>Client Billing Schedule</h2>' +
+      billingScheduleHtml(d.billingPlan, { prefix: 'setup-', editable: true });
     html += '<div class="grid-2 mt-10"><button class="btn ghost" data-action="setup-back">Back</button><button class="btn" data-action="setup-finish">Create account</button></div>';
   }
   return html;
@@ -581,8 +578,6 @@ function renderRoute() {
   const chips = useProducts() ? Object.entries(t.counts).map(([id, n]) => '<span class="chip">' + esc(itemName(id)) + ': <b>' + n + '</b></span>').join('') : '';
   const handled = t.done + t.attempted + t.skipped;
   const pct = t.total ? Math.round((handled / t.total) * 100) : 0;
-  const earnings = computeDayEarnings(d || { date: selectedDate, stops, phaseTimes: {} }, state());
-
   let html = '<div class="card">' +
     '<div class="row"><label for="route-date" class="m-0">Route date</label>' +
     '<input type="date" id="route-date" value="' + esc(selectedDate) + '" class="w-auto" /></div>' +
@@ -594,7 +589,7 @@ function renderRoute() {
     '<div class="summary mt-8">' +
       '<div class="stat"><b>' + t.skipped + '</b><span>Skipped</span></div>' +
       (useProducts() ? '<div class="stat"><b>' + t.bottleReturns + '</b><span>Bottle returns</span></div>' : '<div class="stat"><b>' + handled + '</b><span>Handled</span></div>') +
-      (earnings.hasPay ? '<div class="stat"><b>' + esc(formatMoney(earnings.total)) + '</b><span>Est. pay</span></div>' : '<div class="stat"><b>' + t.pending + '</b><span>Pending</span></div>') +
+      '<div class="stat"><b>' + t.pending + '</b><span>Pending</span></div>' +
     '</div>' +
     (chips ? '<div class="chips">' + chips + (t.bottleReturns ? '<span class="chip returns">Bottle returns: <b>' + t.bottleReturns + '</b></span>' : '') + '</div>' : (useProducts() && t.bottleReturns ? '<div class="chips"><span class="chip returns">Bottle returns: <b>' + t.bottleReturns + '</b></span></div>' : '')) +
     '<div class="progress" aria-hidden="true"><div data-progress="' + pct + '"></div></div>' +
@@ -721,7 +716,6 @@ function renderReminders() {
       '<button class="btn ' + (PHASE_ORDER[phase] >= 3 ? 'success' : 'outline') + '" data-action="phase" data-phase="clockedout">Clock Out' + (pt.clockedout ? '<br><span class="small">' + esc(fmtTime(pt.clockedout)) + '</span>' : '') + '</button>' +
     '</div>' +
     '<label for="lunch-min">Lunch minutes</label><input id="lunch-min" inputmode="numeric" value="' + esc(d && d.lunchMinutes != null ? d.lunchMinutes : '') + '" placeholder="Optional" />' +
-    (toNumOrNull(state().settings.pay && state().settings.pay.palletRate) != null ? '<label for="pallet-count">Pallets today</label><input id="pallet-count" type="text" inputmode="numeric" value="' + esc(qtyDisplayValue(d && d.palletCount)) + '" placeholder="0" />' : '') +
     (phase !== 'before' ? '<button class="btn ghost sm mt-8" data-action="phase-reset">Reset day progress</button>' : '') +
   '</div>';
 
@@ -750,18 +744,36 @@ function depotSummary(dp) {
     (hasCoords(dp) ? ' <span class="badge done">located</span>' : '');
 }
 
-function payFieldsHtml(pay, prefix) {
+function billingScheduleHtml(plan, { prefix = '', editable = true } = {}) {
+  const current = normalizeBillingPlan(plan || DEFAULT_BILLING_PLAN);
   const p = prefix || '';
-  return '<label for="' + p + 'pay-frequency">Pay period frequency</label>' +
-    '<select id="' + p + 'pay-frequency">' + PAY_FREQUENCIES.map((f) => '<option value="' + f + '"' + ((pay.frequency || 'weekly') === f ? ' selected' : '') + '>' + f.replace('semimonthly', 'Semi-monthly').replace(/^\w/, (c) => c.toUpperCase()) + '</option>').join('') + '</select>' +
-    '<label for="' + p + 'pay-week-start">Pay week start day</label>' +
-    '<select id="' + p + 'pay-week-start">' + WEEKDAY_LABELS.map((d, i) => '<option value="' + i + '"' + (Number(pay.weekStartDay ?? 0) === i ? ' selected' : '') + '>' + d + '</option>').join('') + '</select>' +
-    '<label for="' + p + 'pay-hourly">Hourly ($/hr)</label><input id="' + p + 'pay-hourly" inputmode="decimal" value="' + esc(pay.hourlyRate ?? '') + '" placeholder="Leave blank if unused" />' +
-    '<label for="' + p + 'pay-stop">Per stop ($/stop)</label><input id="' + p + 'pay-stop" inputmode="decimal" value="' + esc(pay.stopRate ?? '') + '" placeholder="Leave blank if unused" />' +
-    '<label for="' + p + 'pay-piece">Per piece / package ($/piece)</label><input id="' + p + 'pay-piece" inputmode="decimal" value="' + esc(pay.pieceRate ?? '') + '" placeholder="Leave blank if unused" />' +
-    '<label for="' + p + 'pay-pallet">Per pallet ($/pallet)</label><input id="' + p + 'pay-pallet" inputmode="decimal" value="' + esc(pay.palletRate ?? '') + '" placeholder="Leave blank if unused" />' +
-    '<label for="' + p + 'pay-flat">Flat day rate ($/day)</label><input id="' + p + 'pay-flat" inputmode="decimal" value="' + esc(pay.flatDayRate ?? '') + '" placeholder="Leave blank if unused" />' +
-    '<label for="' + p + 'pay-lunch">Default lunch minutes</label><input id="' + p + 'pay-lunch" type="text" inputmode="numeric" value="' + esc(qtyDisplayValue(pay.defaultLunchMinutes)) + '" placeholder="0" />';
+  const disabled = editable ? '' : ' disabled';
+  let html = '<p class="muted small">Choose a Curtis Labs client plan and billing cadence. This records preference only.</p>' +
+    '<p class="choice-label">Billing cadence</p>' +
+    '<div class="choice-grid" role="group" aria-label="Billing cadence">';
+  for (const cadence of BILLING_CADENCES) {
+    const selected = current.cadence === cadence.id;
+    html += '<button type="button" class="choice-btn' + (selected ? ' selected' : '') + '" data-action="' + p + 'billing-cadence" data-cadence="' + cadence.id + '"' + disabled + '>' +
+      '<b>' + esc(cadence.label) + '</b>' +
+      (cadence.hint ? '<span>' + esc(cadence.hint) + '</span>' : '') +
+      '</button>';
+  }
+  html += '</div>' +
+    '<p class="muted small">' + esc(BILLING_CANCEL_NOTE) + '</p>' +
+    '<p class="choice-label">Plan / tier</p>' +
+    '<div class="choice-grid choice-grid-stack" role="group" aria-label="Billing plan">';
+  for (const tier of BILLING_TIERS) {
+    const selected = current.tierId === tier.id;
+    html += '<button type="button" class="choice-btn choice-btn-plan' + (selected ? ' selected' : '') + '" data-action="' + p + 'billing-tier" data-tier="' + tier.id + '"' + disabled + '>' +
+      '<b>' + esc(tier.name) + '</b>' +
+      '<span>' + esc(billingPriceLabel(tier.id, current.cadence)) + '</span>' +
+      '</button>';
+  }
+  html += '</div>';
+  if (BILLING_TIERS.some((t) => t.liveVoice)) {
+    html += '<p class="muted small">' + esc(LIVE_VOICE_TOPUP_NOTE) + '</p>';
+  }
+  return html;
 }
 
 function renderSettings() {
@@ -795,10 +807,14 @@ function renderSettings() {
     '<p class="muted small">Optimize Order looks up addresses and driving times when online, then falls back to on-device ordering if the network is unavailable.</p>' +
   '</div>';
 
-  html += '<div class="card"><h2>Payment schedule</h2>' +
-    '<p class="muted small">Use one pay model or any combination. Live earnings appear on the route summary and the pay-summary export.</p>' +
-    payFieldsHtml(s.pay, '') +
-    '<button class="btn ghost sm mt-8" data-action="save-pay">Save pay settings</button></div>';
+  const billingPlan = normalizeBillingPlan(billingDraft || s.billingPlan);
+  const canEditBilling = Store.isAdmin();
+  html += '<div class="card" id="billing-schedule"><h2>Billing Schedule</h2>' +
+    billingScheduleHtml(billingPlan, { prefix: '', editable: canEditBilling }) +
+    (canEditBilling
+      ? '<button class="btn ghost sm mt-8" data-action="save-billing">Save billing plan</button>'
+      : '<p class="muted small">Client admins can change the billing plan.</p>') +
+    '</div>';
 
   html += '<div class="card"><h2>Security</h2>' +
     '<p class="muted small">This client\'s route data is encrypted with its own key. Account passwords require at least 8 characters. Brief switches to Maps keep you signed in; auto-lock waits for the timeout below. Privacy blur still hides route data immediately in the app switcher.</p>' +
@@ -901,6 +917,7 @@ function clearSessionBuffers() {
   adminUnlockDraft = { target: '', username: '', pass: '', temp: '' };
   teamAction = null;
   pendingBackup = null;
+  billingDraft = null;
   try { if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel(); } catch (_) {}
   closeSheet();
   const lockRoot = $('#lock-root');
@@ -1677,17 +1694,7 @@ function readSetupDraftFromDom() {
     if (name) p.name = name.value;
     if (ret) p.trackReturns = ret.checked;
   });
-  const freq = $('#setup-pay-frequency');
-  if (freq) {
-    setupDraft.pay.frequency = freq.value;
-    setupDraft.pay.weekStartDay = Number($('#setup-pay-week-start').value);
-    setupDraft.pay.hourlyRate = $('#setup-pay-hourly').value;
-    setupDraft.pay.stopRate = $('#setup-pay-stop').value;
-    setupDraft.pay.pieceRate = $('#setup-pay-piece').value;
-    setupDraft.pay.palletRate = $('#setup-pay-pallet').value;
-    setupDraft.pay.flatDayRate = $('#setup-pay-flat').value;
-    setupDraft.pay.defaultLunchMinutes = parseQtyInput($('#setup-pay-lunch').value);
-  }
+  setupDraft.billingPlan = normalizeBillingPlan(setupDraft.billingPlan);
 }
 
 function applyCulliganPresetToDraft() {
@@ -1696,7 +1703,7 @@ function applyCulliganPresetToDraft() {
   setupDraft.useProductSpecifics = true;
   setupDraft.productDisplayMode = CULLIGAN_PRESET.productDisplayMode;
   setupDraft.products = CULLIGAN_PRESET.products.map((p) => ({ ...p }));
-  setupDraft.pay = { ...CULLIGAN_PRESET.pay };
+  setupDraft.billingPlan = { ...CULLIGAN_PRESET.billingPlan };
 }
 
 async function handleAuthAction(a, el) {
@@ -1854,6 +1861,15 @@ async function handleAuthAction(a, el) {
     render();
     return true;
   }
+  if (a === 'setup-billing-cadence' || a === 'setup-billing-tier') {
+    readSetupDraftFromDom();
+    const current = normalizeBillingPlan(setupDraft.billingPlan);
+    if (a === 'setup-billing-cadence') current.cadence = el.dataset.cadence;
+    if (a === 'setup-billing-tier') current.tierId = el.dataset.tier;
+    setupDraft.billingPlan = normalizeBillingPlan(current);
+    render();
+    return true;
+  }
   if (a === 'setup-finish') {
     readSetupDraftFromDom();
     try {
@@ -1866,7 +1882,7 @@ async function handleAuthAction(a, el) {
           productDisplayMode: setupDraft.productDisplayMode,
           isTestProfile: setupDraft.clientName === CULLIGAN_TEST_CLIENT_NAME,
           products: setupDraft.products,
-          pay: setupDraft.pay
+          billingPlan: normalizeBillingPlan(setupDraft.billingPlan)
         }
       });
       setupDraft = defaultSetupDraft();
@@ -2303,18 +2319,21 @@ document.addEventListener('click', async (e) => {
     closeSheet(); render(); toast('Depots saved');
     return;
   }
-  if (a === 'save-pay') {
-    Store.update((st) => {
-      st.settings.pay.frequency = $('#pay-frequency').value;
-      st.settings.pay.weekStartDay = Number($('#pay-week-start').value);
-      st.settings.pay.hourlyRate = toNumOrNull($('#pay-hourly').value);
-      st.settings.pay.stopRate = toNumOrNull($('#pay-stop').value);
-      st.settings.pay.pieceRate = toNumOrNull($('#pay-piece').value);
-      st.settings.pay.palletRate = toNumOrNull($('#pay-pallet').value);
-      st.settings.pay.flatDayRate = toNumOrNull($('#pay-flat').value);
-      st.settings.pay.defaultLunchMinutes = parseQtyInput($('#pay-lunch').value);
-    });
-    toast('Pay settings saved');
+  if (a === 'save-billing') {
+    if (!Store.isAdmin()) { toast('Only a client admin can change the billing plan.'); return; }
+    const next = normalizeBillingPlan(billingDraft || state().settings.billingPlan);
+    Store.update((st) => { st.settings.billingPlan = next; });
+    billingDraft = null;
+    toast('Billing plan saved');
+    render();
+    return;
+  }
+  if (a === 'billing-cadence' || a === 'billing-tier') {
+    if (!Store.isAdmin()) return;
+    const current = normalizeBillingPlan(billingDraft || state().settings.billingPlan);
+    if (a === 'billing-cadence') current.cadence = el.dataset.cadence;
+    if (a === 'billing-tier') current.tierId = el.dataset.tier;
+    billingDraft = normalizeBillingPlan(current);
     render();
     return;
   }
@@ -2455,13 +2474,6 @@ document.addEventListener('change', (e) => {
     Store.update((st) => {
       if (!st.days[selectedDate]) Store.getDay(selectedDate, true);
       st.days[selectedDate].lunchMinutes = el.value === '' ? null : Math.max(0, Math.floor(Number(el.value) || 0));
-    });
-    return;
-  }
-  if (el.id === 'pallet-count') {
-    Store.update((st) => {
-      if (!st.days[selectedDate]) Store.getDay(selectedDate, true);
-      st.days[selectedDate].palletCount = el.value === '' ? null : Math.max(0, Math.floor(Number(el.value) || 0));
     });
     return;
   }

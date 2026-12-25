@@ -3,7 +3,7 @@
 
 import { STOP_STATUS_LABELS, sumDeliveredPieces, toNumOrNull } from './store.js';
 import { productLabel, stopNumberOf, customerNameOf, returnsEnabled } from './profile.js';
-import { computeDayEarnings } from './pay.js';
+import { computeDayDeliverySummary } from './pay.js';
 
 function xmlEsc(v) {
   return String(v == null ? '' : v)
@@ -331,57 +331,46 @@ function buildLogSheet(day, state) {
   return { xml: sheetXml(rowsXml, colWidths), totalPiecesAll };
 }
 
-function buildPaySheet(day, state) {
-  const earnings = computeDayEarnings(day, state);
+function buildShiftSheet(day, state) {
+  const summary = computeDayDeliverySummary(day, state);
   const rowsXml = [];
-  rowsXml.push(`<row r="1">${cellStr('A1', (profileOf(state).clientName || 'Route Assistant') + ' — Pay Summary', 3)}</row>`);
+  rowsXml.push(`<row r="1">${cellStr('A1', (profileOf(state).clientName || 'Route Assistant') + ' — Shift Summary', 3)}</row>`);
   let sr = 3;
-  const pay = settingsOf(state).pay || {};
-  rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Pay period')}${cellStr(`B${sr}`, String(pay.frequency || 'weekly'))}</row>`);
+  if (summary.startIso) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Clock-In')}${cellStr(`B${sr}`, fmtClock(summary.startIso))}</row>`);
+    sr++;
+  }
+  if (summary.returnIso) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Return / Unload')}${cellStr(`B${sr}`, fmtClock(summary.returnIso))}</row>`);
+    sr++;
+  }
+  if (summary.endIso) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Clock-Out')}${cellStr(`B${sr}`, fmtClock(summary.endIso))}</row>`);
+    sr++;
+  }
+  if (summary.lunchMin > 0) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Lunch (min)')}${cellNum(`B${sr}`, summary.lunchMin)}</row>`);
+    sr++;
+  }
+  if (summary.totalHours != null) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Shift duration (hours)')}${cellNum(`B${sr}`, summary.totalHours)}</row>`);
+    sr++;
+  }
+  rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Delivered stops')}${cellNum(`B${sr}`, summary.doneStops)}</row>`);
   sr++;
-  if (earnings.startIso) {
-    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Clock-In')}${cellStr(`B${sr}`, fmtClock(earnings.startIso))}</row>`);
-    sr++;
-  }
-  if (earnings.returnIso) {
-    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Return / Unload')}${cellStr(`B${sr}`, fmtClock(earnings.returnIso))}</row>`);
-    sr++;
-  }
-  if (earnings.endIso) {
-    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Clock-Out')}${cellStr(`B${sr}`, fmtClock(earnings.endIso))}</row>`);
-    sr++;
-  }
-  if (earnings.lunchMin > 0) {
-    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Lunch (min)')}${cellNum(`B${sr}`, earnings.lunchMin)}</row>`);
-    sr++;
-  }
-  if (earnings.totalHours != null) {
-    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Total Hours')}${cellNum(`B${sr}`, earnings.totalHours)}</row>`);
-    sr++;
-  }
-  rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Delivered stops')}${cellNum(`B${sr}`, earnings.doneStops)}</row>`);
+  rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Attempted stops')}${cellNum(`B${sr}`, summary.attemptedStops)}</row>`);
+  sr++;
+  rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Skipped stops')}${cellNum(`B${sr}`, summary.skippedStops)}</row>`);
   sr++;
   if (useProducts(state)) {
-    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Total pieces')}${cellNum(`B${sr}`, earnings.pieces)}</row>`);
-    sr++;
-  }
-  if (earnings.palletRate != null) {
-    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Pallets')}${cellNum(`B${sr}`, earnings.pallets)}</row>`);
-    sr++;
-  }
-  for (const line of earnings.lines) {
-    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, line.label)}${cellNum(`B${sr}`, line.amount, 4)}</row>`);
-    sr++;
-  }
-  if (earnings.hasPay) {
-    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Estimated Total Pay', 2)}${cellNum(`B${sr}`, earnings.total, 4)}</row>`);
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Total pieces')}${cellNum(`B${sr}`, summary.pieces)}</row>`);
   }
   return sheetXml(rowsXml, [36, 22]);
 }
 
 export function buildDailyXlsxBytes(day, state) {
   const log = buildLogSheet(day, state);
-  const payXml = buildPaySheet(day, state);
+  const shiftXml = buildShiftSheet(day, state);
 
   const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -402,7 +391,7 @@ export function buildDailyXlsxBytes(day, state) {
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <sheets>
     <sheet name="Daily Delivery Log" sheetId="1" r:id="rId1"/>
-    <sheet name="Pay Summary" sheetId="2" r:id="rId2"/>
+    <sheet name="Shift Summary" sheetId="2" r:id="rId2"/>
   </sheets>
 </workbook>`;
 
@@ -420,7 +409,7 @@ export function buildDailyXlsxBytes(day, state) {
     { name: 'xl/_rels/workbook.xml.rels', data: wbRelsXml },
     { name: 'xl/styles.xml', data: stylesXml() },
     { name: 'xl/worksheets/sheet1.xml', data: log.xml },
-    { name: 'xl/worksheets/sheet2.xml', data: payXml }
+    { name: 'xl/worksheets/sheet2.xml', data: shiftXml }
   ]);
 }
 
@@ -473,13 +462,18 @@ export function buildDailyCsv(day, state) {
     ];
     rows.push(line.join(','));
   }
-  const earnings = computeDayEarnings(day, state);
-  if (earnings.hasPay) {
-    rows.push('');
-    rows.push([csvCell('Pay Summary'), csvCell(profileOf(state).clientName || '')].join(','));
-    for (const line of earnings.lines) rows.push([csvCell(line.label), csvCell(line.amount)].join(','));
-    rows.push([csvCell('Estimated Total Pay'), csvCell(earnings.total)].join(','));
-  }
+  const summary = computeDayDeliverySummary(day, state);
+  rows.push('');
+  rows.push([csvCell('Shift Summary'), csvCell(profileOf(state).clientName || '')].join(','));
+  if (summary.startIso) rows.push([csvCell('Clock-In'), csvCell(fmtClock(summary.startIso))].join(','));
+  if (summary.returnIso) rows.push([csvCell('Return / Unload'), csvCell(fmtClock(summary.returnIso))].join(','));
+  if (summary.endIso) rows.push([csvCell('Clock-Out'), csvCell(fmtClock(summary.endIso))].join(','));
+  if (summary.lunchMin > 0) rows.push([csvCell('Lunch (min)'), csvCell(summary.lunchMin)].join(','));
+  if (summary.totalHours != null) rows.push([csvCell('Shift duration (hours)'), csvCell(summary.totalHours)].join(','));
+  rows.push([csvCell('Delivered stops'), csvCell(summary.doneStops)].join(','));
+  rows.push([csvCell('Attempted stops'), csvCell(summary.attemptedStops)].join(','));
+  rows.push([csvCell('Skipped stops'), csvCell(summary.skippedStops)].join(','));
+  if (productsOn) rows.push([csvCell('Total pieces'), csvCell(summary.pieces)].join(','));
   return rows.join('\r\n') + '\r\n';
 }
 
