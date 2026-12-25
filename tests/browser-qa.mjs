@@ -260,6 +260,68 @@ try {
   record('Load Sample Route adds fictional stops', stopCount >= 7, String(stopCount) + ' stops');
   record('Tier 2 Culligan default hides Start Live Voice', (await page.locator('[data-action="live-voice-start"]').count()) === 0);
 
+  const sampleNavCount = await page.locator('.stop .stop-navigate').count();
+  const sampleNavBox = await page.locator('.stop .stop-navigate').first().boundingBox();
+  record(
+    'mobile stop cards show a glove-friendly Navigate button',
+    sampleNavCount >= 7 && sampleNavBox && sampleNavBox.height >= 48,
+    'count=' + sampleNavCount + ' height=' + (sampleNavBox && sampleNavBox.height)
+  );
+  await page.click('[data-tab="settings"]');
+  await page.waitForSelector('#preferred-nav-app');
+  const navSettingsCopy = await page.locator('#navigation-settings').innerText();
+  const navOptions = await page.locator('#preferred-nav-app option').evaluateAll((els) => els.map((el) => el.value));
+  record(
+    'mobile Settings Navigation picker lists allowlisted apps',
+    navOptions.join(',') === 'default,google_maps,apple_maps,waze,copilot,hammer,trucker_path' &&
+      /never customer names or notes/i.test(navSettingsCopy) &&
+      /System Default or Google\/Apple Maps/i.test(navSettingsCopy),
+    navOptions.join(',')
+  );
+  await page.selectOption('#preferred-nav-app', 'google_maps');
+  await page.waitForTimeout(150);
+  await page.click('#lock-now-btn');
+  await page.waitForSelector('.lock-screen');
+  await page.fill('#unlock-pass', 'culligan-pass');
+  await page.click('[data-action="unlock-passphrase"]');
+  await page.waitForSelector('.lock-screen', { state: 'detached', timeout: 8000 });
+  await page.click('[data-tab="settings"]');
+  await page.waitForSelector('#preferred-nav-app');
+  record('preferred navigation app persists across lock/unlock', (await page.inputValue('#preferred-nav-app')) === 'google_maps');
+  await page.click('[data-tab="route"]');
+  await page.waitForSelector('.stop .stop-navigate');
+  const navHref = await page.locator('.stop .stop-navigate').first().getAttribute('href');
+  const navRel = await page.locator('.stop .stop-navigate').first().getAttribute('rel');
+  const navTarget = await page.locator('.stop .stop-navigate').first().getAttribute('target');
+  record(
+    'mobile Navigate href matches Google Maps and contains zero customer PII',
+    /^https:\/\/www\.google\.com\/maps\/dir\/\?api=1&destination=/.test(navHref || '') &&
+      decodeURIComponent(navHref || '').includes('120 Oak St') &&
+      !(navHref || '').includes('Oak St Bakery') &&
+      !(navHref || '').includes('side door') &&
+      navRel === 'noopener noreferrer' &&
+      navTarget === '_blank',
+    navHref
+  );
+  await page.click('[data-action="add-stop"]');
+  await page.waitForSelector('#f-name');
+  await page.fill('#f-name', 'No Address Stop');
+  await page.fill('#f-notes', 'Gate code 7788');
+  await page.click('[data-action="save-stop"]');
+  await page.waitForSelector('.stop');
+  const noAddrCard = page.locator('.stop', { hasText: 'No Address Stop' });
+  record(
+    'Navigate is omitted on a stop without an address or coordinates',
+    (await noAddrCard.count()) === 1 && (await noAddrCard.locator('.stop-navigate').count()) === 0,
+    'cards=' + (await noAddrCard.count()) + ' nav=' + (await noAddrCard.locator('.stop-navigate').count())
+  );
+  await noAddrCard.locator('[data-action="edit-stop"]').click();
+  await page.waitForSelector('[data-action="delete-stop"]');
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.click('[data-action="delete-stop"]');
+  await page.waitForSelector('[data-action="delete-stop"]', { state: 'detached' });
+  await page.screenshot({ path: '/opt/cursor/artifacts/mobile_stop_navigate.png', fullPage: true });
+
   await enableLiveVoiceTier(page, 'tier3_light');
   const startBtn = page.locator('[data-action="live-voice-start"]');
   const startBox = await startBtn.boundingBox();
@@ -1005,6 +1067,49 @@ try {
   await desk.click('[data-tab="route"]');
   await desk.click('[data-action="load-sample"]');
   record('desktop Tier 2 hides Start Live Voice', (await desk.locator('[data-action="live-voice-start"]').count()) === 0);
+  await desk.click('[data-tab="settings"]');
+  await desk.waitForSelector('#preferred-nav-app');
+  record(
+    'desktop Settings Navigation picker renders',
+    (await desk.locator('#preferred-nav-app option').count()) === 7 &&
+      /never customer names or notes/i.test(await desk.locator('#navigation-settings').innerText())
+  );
+  await desk.selectOption('#preferred-nav-app', 'waze');
+  await desk.waitForTimeout(150);
+  await desk.click('#lock-now-btn');
+  await desk.waitForSelector('.lock-screen');
+  await desk.fill('#unlock-pass', 'culligan-pass');
+  await desk.click('[data-action="unlock-passphrase"]');
+  await desk.waitForSelector('.lock-screen', { state: 'detached', timeout: 8000 });
+  await desk.click('[data-tab="settings"]');
+  record('desktop preferred navigation app persists across lock/unlock', (await desk.inputValue('#preferred-nav-app')) === 'waze');
+  await desk.click('[data-tab="route"]');
+  await desk.waitForSelector('.stop .stop-navigate');
+  const deskNavHref = await desk.locator('.stop .stop-navigate').first().getAttribute('href');
+  record(
+    'desktop Navigate href matches Waze and contains zero customer PII',
+    /^https:\/\/waze\.com\/ul\?q=/.test(deskNavHref || '') &&
+      decodeURIComponent(deskNavHref || '').includes('120 Oak St') &&
+      !(deskNavHref || '').includes('Oak St Bakery') &&
+      !(deskNavHref || '').includes('side door') &&
+      (await desk.locator('.stop .stop-navigate').first().getAttribute('rel')) === 'noopener noreferrer',
+    deskNavHref
+  );
+  await desk.click('[data-action="add-stop"]');
+  await desk.waitForSelector('#f-name');
+  await desk.fill('#f-name', 'Desktop No Address');
+  await desk.click('[data-action="save-stop"]');
+  const deskNoAddr = desk.locator('.stop', { hasText: 'Desktop No Address' });
+  record(
+    'desktop Navigate is omitted on a stop without an address or coordinates',
+    (await deskNoAddr.count()) === 1 && (await deskNoAddr.locator('.stop-navigate').count()) === 0
+  );
+  await deskNoAddr.locator('[data-action="edit-stop"]').click();
+  await desk.waitForSelector('[data-action="delete-stop"]');
+  desk.once('dialog', (dialog) => dialog.accept());
+  await desk.click('[data-action="delete-stop"]');
+  await desk.waitForSelector('[data-action="delete-stop"]', { state: 'detached' });
+  await desk.screenshot({ path: '/opt/cursor/artifacts/desktop_stop_navigate.png' });
   await enableLiveVoiceTier(desk, 'tier3_standard');
   await installLiveVoiceMock(desk);
   const deskStart = desk.locator('[data-action="live-voice-start"]');

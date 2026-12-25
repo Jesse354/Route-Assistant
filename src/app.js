@@ -57,6 +57,14 @@ import {
   AI_PROXY_BASE
 } from './aiClient.js';
 import { parseQtyInput, qtyDisplayValue, normalizeQtyInputString, isBlankQtyValue } from './qtyInput.js';
+import {
+  NAV_APPS,
+  NAV_APP_IDS,
+  normalizeNavApp,
+  detectNavPlatform,
+  buildNavigationUrl,
+  navigationAnchorAttrs
+} from './navigation.js';
 
 const TABS = ['route', 'history', 'reminders', 'settings'];
 let currentTab = 'route';
@@ -556,6 +564,19 @@ function statusBadge(s) {
   return '';
 }
 
+function preferredNavApp() {
+  return normalizeNavApp(state().settings && state().settings.preferredNavApp);
+}
+
+function navigateButtonHtml(stop) {
+  const url = buildNavigationUrl(stop, preferredNavApp(), detectNavPlatform());
+  const attrs = navigationAnchorAttrs(url);
+  if (!attrs) return '';
+  return '<a class="btn outline stop-navigate" href="' + esc(attrs.href) + '"' +
+    (attrs.target ? ' target="_blank"' : '') +
+    ' rel="noopener noreferrer">Navigate</a>';
+}
+
 function stopCard(s, idx, isNext, total) {
   const cls = ['stop', s.status === 'done' ? 'done' : '', s.status === 'attempted' ? 'attempted' : '', s.status === 'skipped' ? 'skipped' : '', isNext ? 'next' : ''].filter(Boolean).join(' ');
   const maps = s.address ? esc(s.address) : '<span class="muted">No address</span>';
@@ -591,7 +612,7 @@ function stopCard(s, idx, isNext, total) {
       '<button class="btn ghost sm icon" data-action="move-up" data-id="' + s.id + '" aria-label="Move up"' + (idx === 0 ? ' disabled' : '') + '>&#9650;</button>' +
       '<button class="btn ghost sm icon" data-action="move-down" data-id="' + s.id + '" aria-label="Move down"' + (idx === total - 1 ? ' disabled' : '') + '>&#9660;</button>' +
     '</div>' +
-    '<div class="stop-actions">' + actions +
+    '<div class="stop-actions">' + navigateButtonHtml(s) + actions +
       '<button class="btn ghost icon" data-action="edit-stop" data-id="' + s.id + '" aria-label="Edit stop">Edit</button>' +
     '</div>' +
   '</article>';
@@ -651,7 +672,8 @@ function renderRoute() {
       '<div class="stop-name">' + esc(formatStopDisplay(n)) + (n.willCall ? '<span class="badge willcall">Will Call</span>' : '') + '</div>' +
       '<div class="stop-address">' + esc(n.address) + '</div>' +
       (n.notes ? '<div class="stop-notes">' + esc(n.notes) + '</div>' : '') +
-      '<div class="stop-actions mt-10"><button class="btn success" data-action="complete" data-id="' + n.id + '">Complete</button>' +
+      '<div class="stop-actions mt-10">' + navigateButtonHtml(n) +
+      '<button class="btn success" data-action="complete" data-id="' + n.id + '">Complete</button>' +
       '<button class="btn attempted" data-action="attempted" data-id="' + n.id + '">Attempted</button>' +
       '<button class="btn ghost" data-action="skip" data-id="' + n.id + '">Skip</button></div>' +
     '</div>';
@@ -833,6 +855,15 @@ function renderSettings() {
     html += '<div class="grid-2 mt-8"><button class="btn ghost sm" data-action="add-item">+ Add product</button>' +
       '<button class="btn ghost sm" data-action="import-products">Import products</button></div></div>';
   }
+
+  const navApp = preferredNavApp();
+  html += '<div class="card" id="navigation-settings"><h2>Navigation</h2>' +
+    '<label for="preferred-nav-app">Preferred navigation app</label>' +
+    '<select id="preferred-nav-app">' +
+      NAV_APP_IDS.map((id) => '<option value="' + esc(id) + '"' + (navApp === id ? ' selected' : '') + '>' + esc(NAV_APPS[id].label) + '</option>').join('') +
+    '</select>' +
+    '<p class="muted small">Tapping Navigate on any stop sends only the destination address or coordinates, never customer names or notes. If a commercial truck GPS app isn\'t installed on this device, switch to System Default or Google/Apple Maps.</p>' +
+  '</div>';
 
   html += '<div class="card"><h2>Start / End depot</h2>' +
     '<div class="rem"><div class="rem-text"><span class="muted small">Start</span><br>' + depotSummary(s.depotStart) + '</div></div>' +
@@ -2698,6 +2729,10 @@ document.addEventListener('change', (e) => {
   }
   if (el.id === 'privacy-blur') {
     Store.update((st) => { st.settings.security.privacyBlur = el.checked; });
+    return;
+  }
+  if (el.id === 'preferred-nav-app') {
+    Store.update((st) => { st.settings.preferredNavApp = normalizeNavApp(el.value); });
     return;
   }
   if (el.dataset && el.dataset.action === 'product-select') {

@@ -56,6 +56,15 @@ const { optimizePendingStops } = await import('../src/optimize.js');
 const { parseVoiceMemo, scanManifestPhoto, AI_UNCONFIGURED_MESSAGE } = await import('../src/aiClient.js');
 const { parseQtyInput, qtyDisplayValue, normalizeQtyInputString, isBlankQtyValue } = await import('../src/qtyInput.js');
 const { toNumOrNull, normalizeState } = await import('../src/store.js');
+const {
+  NAV_APPS,
+  NAV_APP_IDS,
+  normalizeNavApp,
+  buildNavigationUrl,
+  canNavigateStop,
+  isSafeNavigationUrl,
+  sanitizeNavAddress
+} = await import('../src/navigation.js');
 
 async function signInCulligan(username = 'culligan-test') {
   await Store.wipeAllData();
@@ -1778,6 +1787,124 @@ await check('app source resets Live Voice quota on session clear and skips local
   assert.match(app, /toast\('Last change undone'\)/);
   const chrome = app.slice(app.indexOf('function renderLiveVoiceChrome'), app.indexOf('function showQuietModeHint'));
   assert.equal(chrome.includes("currentTab === 'route'"), false);
+});
+
+await check('navigation allowlist builds zero-PII URLs and rejects unknown keys', async () => {
+  assert.deepEqual(NAV_APP_IDS, ['default', 'google_maps', 'apple_maps', 'waze', 'copilot', 'hammer', 'trucker_path']);
+  assert.equal(Object.isFrozen(NAV_APPS), true);
+  assert.equal(normalizeNavApp('google_maps'), 'google_maps');
+  assert.equal(normalizeNavApp('waze'), 'waze');
+  assert.equal(normalizeNavApp('not-an-app'), 'default');
+  assert.equal(normalizeNavApp(''), 'default');
+  assert.equal(normalizeNavApp(null), 'default');
+  assert.equal(normalizeNavApp('__proto__'), 'default');
+  assert.equal(normalizeNavApp('constructor'), 'default');
+  assert.equal(normalizeNavApp('prototype'), 'default');
+  assert.equal(normalizeNavApp('toString'), 'default');
+  assert.equal(normalizeNavApp('javascript:alert(1)'), 'default');
+
+  const stop = {
+    customerName: 'Jane Customer',
+    name: 'Jane Customer',
+    stopNumber: '380-3026',
+    notes: 'Gate code 4455',
+    logNote: 'Left at dock',
+    tags: ['secret-tag'],
+    address: '120 Oak St & Pine #4',
+    lat: 43.615,
+    lng: -116.202
+  };
+  const pii = ['Jane Customer', '380-3026', 'Gate code 4455', 'Left at dock', 'secret-tag', '4455'];
+  for (const id of NAV_APP_IDS) {
+    const url = buildNavigationUrl(stop, id, 'web');
+    assert.equal(typeof url, 'string', id);
+    assert.equal(isSafeNavigationUrl(url), true, id + ' ' + url);
+    for (const leak of pii) assert.equal(url.includes(leak), false, id + ' leaked ' + leak + ' in ' + url);
+    assert.equal(url.includes('Jane'), false, id);
+  }
+
+  const google = buildNavigationUrl(stop, 'google_maps', 'web');
+  assert.match(google, /^https:\/\/www\.google\.com\/maps\/dir\/\?api=1&destination=/);
+  assert.equal(google.includes(encodeURIComponent('120 Oak St & Pine #4')), true);
+  const apple = buildNavigationUrl(stop, 'apple_maps', 'ios');
+  assert.match(apple, /^https:\/\/maps\.apple\.com\/\?daddr=/);
+  const waze = buildNavigationUrl(stop, 'waze', 'android');
+  assert.equal(waze, 'https://waze.com/ul?ll=43.615,-116.202&navigate=yes');
+  const copilot = buildNavigationUrl(stop, 'copilot', 'android');
+  assert.equal(copilot, 'copilot://options?type=STOPS&stop=Start|||||||&stop=End||||||43.615|-116.202');
+  const hammer = buildNavigationUrl(stop, 'hammer', 'ios');
+  assert.equal(hammer, 'https://hammerapp.com/app/route/current-location/43.615,-116.202');
+  const truckerIos = buildNavigationUrl(stop, 'trucker_path', 'ios');
+  assert.equal(truckerIos, 'truckerpath://cal_route?daddr=43.615,-116.202');
+  const truckerAndroid = buildNavigationUrl(stop, 'trucker_path', 'android');
+  assert.equal(truckerAndroid, 'truckerpath://cal_route?d_addr=43.615,-116.202');
+
+  const special = { address: '12 A&B St, Suite #4 / "Dock"', notes: 'Gate 9988', customerName: 'Hidden Co' };
+  const encoded = buildNavigationUrl(special, 'google_maps', 'web');
+  assert.equal(encoded.includes(encodeURIComponent(sanitizeNavAddress(special.address))), true);
+  assert.equal(encoded.includes('Hidden Co'), false);
+  assert.equal(encoded.includes('9988'), false);
+  assert.equal(encoded.includes('A&B'), false);
+
+  const wazeAddr = buildNavigationUrl({ address: '410 Pine Ave' }, 'waze', 'web');
+  assert.equal(wazeAddr, 'https://waze.com/ul?q=' + encodeURIComponent('410 Pine Ave') + '&navigate=yes');
+  const copilotAddr = buildNavigationUrl({ address: '410 Pine Ave' }, 'copilot', 'web');
+  assert.equal(copilotAddr, 'copilot://options?type=STOPS&stop=Start|||||||&stop=End|' + encodeURIComponent('410 Pine Ave') + '||||||');
+  const hammerAddr = buildNavigationUrl({ address: '410 Pine Ave' }, 'hammer', 'web');
+  assert.equal(hammerAddr, 'https://hammerapp.com/app/route/current-location/' + encodeURIComponent('410 Pine Ave'));
+
+  assert.equal(buildNavigationUrl({ address: '   ' }, 'google_maps', 'web'), null);
+  assert.equal(buildNavigationUrl({ customerName: 'Only Name', notes: 'Gate 1' }, 'waze', 'web'), null);
+  assert.equal(buildNavigationUrl({ customerName: 'Only Name', address: '', lat: null, lng: null }, 'google_maps', 'web'), null);
+  assert.equal(canNavigateStop({ lat: 1, lng: 2 }), true);
+  assert.equal(canNavigateStop({ lat: null, lng: null, address: '' }), false);
+  assert.equal(canNavigateStop({ lat: 'nope', lng: 2, address: '' }), false);
+  assert.equal(buildNavigationUrl({ lat: Infinity, lng: 2 }, 'default', 'web'), null);
+
+  const iosDefault = buildNavigationUrl({ address: '120 Oak St' }, 'default', 'ios');
+  assert.match(iosDefault, /^https:\/\/maps\.apple\.com\/\?daddr=/);
+  const androidDefault = buildNavigationUrl({ lat: 43.6, lng: -116.2, address: '120 Oak St' }, 'default', 'android');
+  assert.match(androidDefault, /^geo:43\.6,-116\.2\?q=/);
+  const webDefault = buildNavigationUrl({ address: '120 Oak St' }, 'unknown-app', 'web');
+  assert.match(webDefault, /^https:\/\/www\.google\.com\/maps\/dir\/\?api=1&destination=/);
+
+  const fallback = buildNavigationUrl(stop, '__proto__', 'web');
+  assert.equal(fallback, buildNavigationUrl(stop, 'default', 'web'));
+
+  const dirty = normalizeState({
+    settings: { preferredNavApp: 'constructor', itemTypes: [], billingPlan: { tierId: 'tier1_text', cadence: 'monthly' } }
+  });
+  assert.equal(dirty.settings.preferredNavApp, 'default');
+
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'nav-driver',
+    passphrase: 'nav-driver-pass',
+    profile: { clientName: 'FedEx', useProductSpecifics: false }
+  });
+  assert.equal(Store.get().settings.preferredNavApp, 'default');
+  Store.update((st) => { st.settings.preferredNavApp = normalizeNavApp('waze'); });
+  await Store.flush();
+  const raw = [];
+  for (let i = 0; i < localStorage.length; i++) raw.push(localStorage.getItem(localStorage.key(i)) || '');
+  const joined = raw.join('\n');
+  assert.equal(joined.includes('preferredNavApp'), false);
+  assert.equal(joined.includes('"waze"'), false);
+  Store.lockSession();
+  await Store.login('nav-driver', 'nav-driver-pass');
+  assert.equal(Store.get().settings.preferredNavApp, 'waze');
+
+  const fs = await import('node:fs');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  const sw = fs.readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+  assert.match(app, /preferred-nav-app/);
+  assert.match(app, /rel="noopener noreferrer"/);
+  const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
+  assert.match(navSrc, /noopener noreferrer/);
+  assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
+  assert.match(sw, /route-assistant-app-v2\.7\.0/);
+  assert.match(sw, /src\/navigation\.js/);
 });
 
 console.log('\n' + passed + ' unit checks passed');

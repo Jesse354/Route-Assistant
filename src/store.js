@@ -71,6 +71,7 @@ import {
   CULLIGAN_PRESET,
   CULLIGAN_TEST_CLIENT_NAME
 } from './profile.js';
+import { normalizeNavApp, DEFAULT_NAV_APP } from './navigation.js';
 
 const LEGACY_STORAGE_KEY = 'route-assistant_state_v1';
 const ENC_STORAGE_KEY = 'route-assistant_enc_v2';
@@ -181,6 +182,7 @@ export function createDefaultState(profile = {}) {
       depotStart: { label: '', address: '', lat: null, lng: null },
       depotEnd: { label: '', address: '', lat: null, lng: null, sameAsStart: true },
       billingPlan: defaultBillingPlan(profile.billingPlan || profile),
+      preferredNavApp: DEFAULT_NAV_APP,
       security: { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, privacyBlur: true }
     },
     days: {},
@@ -296,6 +298,7 @@ export function normalizeState(st, profileHint = {}) {
   if (!s.security || typeof s.security !== 'object') s.security = def.settings.security;
   s.security.autoLockMinutes = normalizeAutoLockMinutes(s.security.autoLockMinutes ?? DEFAULT_AUTO_LOCK_MINUTES);
   s.security.privacyBlur = s.security.privacyBlur !== false;
+  s.preferredNavApp = normalizeNavApp(s.preferredNavApp);
 
   if (!st.days || typeof st.days !== 'object' || Array.isArray(st.days)) st.days = {};
   for (const [k, day] of Object.entries(st.days)) {
