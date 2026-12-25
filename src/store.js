@@ -536,12 +536,18 @@ export const Store = {
   activeProfileId() { return activeProfileId; },
   activeUsername() { return activeUsername; },
   async authLockoutRemainingMs(username) {
-    const lookup = username ? await findAccountByUsername(username) : null;
-    const accountKey = lookup && lookup.hash ? lookup.hash : (activeUsernameHash || String(username || '').trim().toLowerCase());
+    const accountKey = username
+      ? await hashUsername(username)
+      : (activeUsernameHash || await hashUsername(activeUsername || ''));
     return readAuthLockoutRemainingMs(accountKey);
   },
   pinLockoutRemainingMs() {
     return readPinLockoutRemainingMs(activeProfileId);
+  },
+  async lockScreenLockoutRemainingMs() {
+    if (readPinMeta()) return readPinLockoutRemainingMs(activeProfileId);
+    const accountKey = activeUsernameHash || await hashUsername(activeUsername || '');
+    return readAuthLockoutRemainingMs(accountKey);
   },
   hasLegacyV1Data,
   hasAccounts() { return registryHasAccounts(); },
@@ -581,7 +587,7 @@ export const Store = {
 
   async login(username, passphrase) {
     const lookup = await findAccountByUsername(username);
-    const accountKey = lookup && lookup.hash ? lookup.hash : String(username || '').trim().toLowerCase();
+    const accountKey = (lookup && lookup.hash) || await hashUsername(username);
     assertAuthNotLockedOut(accountKey);
     let auth;
     try {

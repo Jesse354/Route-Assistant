@@ -170,14 +170,64 @@ try {
     hiddenDom.includes('Oak St Bakery') === false && /passphrase|PIN/i.test(lockCopyBg),
     lockCopyBg
   );
+  const signOutVisible = await page.locator('[data-action="lock-sign-out"]').count();
+  record('lock screen offers Sign out / Switch account', signOutVisible === 1 && /Sign out \/ Switch account/.test(lockCopyBg));
   await page.evaluate(() => {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
     document.dispatchEvent(new Event('visibilitychange'));
   });
+  await page.fill('#unlock-pass', 'wrong-pass');
+  await page.click('[data-action="unlock-passphrase"]');
+  await page.waitForSelector('#lock-root .danger-text');
+  await page.fill('#unlock-pass', 'wrong-pass');
+  await page.click('[data-action="unlock-passphrase"]');
+  await page.waitForFunction(() => /did not match|Too many attempts/i.test((document.querySelector('#lock-root .danger-text') || {}).textContent || ''));
+  await page.fill('#unlock-pass', 'wrong-pass');
+  await page.click('[data-action="unlock-passphrase"]');
+  await page.waitForFunction(() => /Too many attempts/i.test((document.querySelector('#lock-root .danger-text') || {}).textContent || ''));
+  const firstCountdown = await page.locator('#lock-root .danger-text').innerText();
+  await page.waitForTimeout(1200);
+  const laterCountdown = await page.locator('#lock-root .danger-text').innerText();
+  record(
+    'passphrase lock screen shows a live lockout countdown',
+    /Too many attempts/i.test(firstCountdown) && /Too many attempts/i.test(laterCountdown),
+    firstCountdown + ' -> ' + laterCountdown
+  );
+  await page.evaluate(() => {
+    const raw = localStorage.getItem('ra_auth_lockout_v1');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    parsed.device.until = 0;
+    parsed.device.fails = 0;
+    Object.values(parsed.accounts || {}).forEach((rec) => { rec.until = 0; rec.fails = 0; });
+    localStorage.setItem('ra_auth_lockout_v1', JSON.stringify(parsed));
+  });
+  await page.waitForFunction(() => !/Too many attempts/i.test((document.querySelector('#lock-root .danger-text') || {}).textContent || ''));
   await page.fill('#unlock-pass', 'culligan-pass');
   await page.click('[data-action="unlock-passphrase"]');
   await page.waitForSelector('.stop', { timeout: 15000 });
   record('passphrase unlock restores route after background lock', (await page.locator('.stop').count()) >= 7);
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForSelector('[data-action="lock-sign-out"]');
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.click('[data-action="lock-sign-out"]');
+  await page.waitForSelector('[data-action="auth-signin"]');
+  const signedOutView = await page.locator('#app-view').innerText();
+  record(
+    'lock screen Sign out / Switch account returns to sign-in',
+    (await page.locator('[data-action="auth-signin"]').count()) === 1 && signedOutView.includes('Oak St Bakery') === false
+  );
+  await page.fill('#auth-username', 'culliganqa');
+  await page.fill('#auth-pass', 'culligan-pass');
+  await page.click('[data-action="auth-signin"]');
+  await page.waitForSelector('.stop', { timeout: 15000 });
 
   await page.locator('.next-card [data-action="complete"]').click();
   await page.waitForSelector('.product-row');
@@ -383,7 +433,78 @@ try {
   await page.click('[data-action="take-manifest-photo"]');
   record('Take Photo falls back to camera file input when getUserMedia fails', await fallbackClicked);
 
-  await page.click('[data-action="close-sheet"]');
+  await page.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 240;
+    canvas.getContext('2d').fillRect(0, 0, 320, 240);
+    const stream = canvas.captureStream(5);
+    navigator.mediaDevices.getUserMedia = async () => stream;
+  });
+  await page.click('[data-action="take-manifest-photo"]');
+  await page.waitForSelector('#manifest-camera-video');
+  await page.click('[data-action="cancel-camera"]');
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForSelector('.lock-screen');
+  record('getUserMedia settle does not leave a stale picker bypass', (await page.locator('.lock-screen').count()) === 1);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  for (const key of ['2', '4', '6', '8', 'OK']) {
+    await page.click(`.pin-key[data-key="${key}"]`);
+  }
+  await page.waitForSelector('.lock-screen', { state: 'detached', timeout: 8000 });
+
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const chooserPromise = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  const chooser = await chooserPromise;
+  await chooser.setFiles([]);
+  await page.waitForTimeout(50);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForSelector('.lock-screen');
+  record('canceled file picker and window focus re-arm background lock', (await page.locator('.lock-screen').count()) === 1);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  for (const key of ['2', '4', '6', '8', 'OK']) {
+    await page.click(`.pin-key[data-key="${key}"]`);
+  }
+  await page.waitForSelector('.lock-screen', { state: 'detached', timeout: 8000 });
+
+  await page.click('[data-action="scan-manifest"]');
+  const failsafeChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await failsafeChooser;
+  await page.waitForTimeout(10100);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForSelector('.lock-screen');
+  record('10s failsafe disarms a stale intentional picker', (await page.locator('.lock-screen').count()) === 1);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  for (const key of ['2', '4', '6', '8', 'OK']) {
+    await page.click(`.pin-key[data-key="${key}"]`);
+  }
+  await page.waitForSelector('.lock-screen', { state: 'detached', timeout: 8000 });
+
+  if (await page.locator('[data-action="close-sheet"]').count()) {
+    await page.click('[data-action="close-sheet"]');
+  }
   await page.click('[data-tab="settings"]');
   page.once('dialog', async (dialog) => { await dialog.accept(); });
   await page.click('[data-action="wipe-all"]');

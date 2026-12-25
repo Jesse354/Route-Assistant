@@ -899,6 +899,62 @@ await check('zero plaintext leak to storage, SW cache policy, and locked memory'
   assert.equal(JSON.stringify(Store.get()).includes('Oak St Bakery'), false);
 });
 
+await check('unknown-username lockout stores only HMAC keys, never plaintext input', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'known-user',
+    passphrase: 'known-user-pass',
+    profile: { clientName: 'FedEx', useProductSpecifics: false }
+  });
+  Store.logout();
+  const mistyped = 'SecretPassphrase!';
+  await assert.rejects(() => Store.login('unknown-user', 'whatever-pass'), /did not match/);
+  await assert.rejects(() => Store.login(mistyped, 'whatever-pass'), /did not match/);
+  const raw = localStorage.getItem(LOCKOUT_KEY) || '';
+  assert.equal(raw.toLowerCase().includes('unknown-user'), false);
+  assert.equal(raw.includes(mistyped), false);
+  assert.equal(raw.toLowerCase().includes('secretpassphrase'), false);
+  const unknownHash = await hashUsername('unknown-user');
+  const mistypedHash = await hashUsername(mistyped);
+  const parsed = JSON.parse(raw);
+  assert.ok(parsed.accounts[unknownHash]);
+  assert.ok(parsed.accounts[mistypedHash]);
+  assert.equal(parsed.accounts['unknown-user'], undefined);
+  assert.equal(parsed.accounts[mistyped.toLowerCase()], undefined);
+});
+
+await check('passphrase lock screen lockout remaining is tracked for accounts without a PIN', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'pass-lock',
+    passphrase: 'pass-lock-secret',
+    profile: { clientName: 'FedEx', useProductSpecifics: false }
+  });
+  Store.lockSession();
+  assert.equal(Store.hasPin(), false);
+  await assert.rejects(() => Store.unlockWithPassphrase('wrong-pass'), /did not match/);
+  await assert.rejects(() => Store.unlockWithPassphrase('wrong-pass'), /did not match/);
+  await assert.rejects(() => Store.unlockWithPassphrase('wrong-pass'), /Too many attempts/);
+  const remaining = await Store.lockScreenLockoutRemainingMs();
+  assert.ok(remaining > 0);
+  assert.equal(Store.pinLockoutRemainingMs() > 0, true);
+});
+
+await check('intentional picker failsafe and settle cleanup are wired in app.js', async () => {
+  const fs = await import('node:fs');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.match(app, /INTENTIONAL_PICKER_FAILSAFE_MS = 10000/);
+  assert.match(app, /function disarmIntentionalPicker/);
+  assert.match(app, /finally \{\s*disarmIntentionalPicker\(\);/);
+  assert.match(app, /input\[type="file"\].*disarmIntentionalPicker|disarmIntentionalPicker\(\);\s*\}, true\)/);
+  assert.match(app, /window\.addEventListener\('focus'/);
+  assert.match(app, /lock-sign-out/);
+  assert.match(app, /Sign out \/ Switch account/);
+  assert.match(app, /lockScreenLockoutRemainingMs/);
+});
+
 await check('client bundle has no xAI key material', async () => {
   const fs = await import('node:fs');
   const files = ['src/app.js', 'src/aiClient.js', 'src/store.js', 'index.html'];

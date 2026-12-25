@@ -60,7 +60,9 @@ let authError = '';
 let setupStep = 1;
 let setupDraft = null;
 let intentionalPicker = false;
+let intentionalPickerTimer = null;
 let lockoutTimer = null;
+const INTENTIONAL_PICKER_FAILSAFE_MS = 10000;
 let productImportPreview = [];
 let productImportWarnings = [];
 
@@ -235,8 +237,7 @@ function renderLockScreen() {
   }
   document.body.classList.add('app-locked');
   applyPrivacyBlur(true);
-  const remaining = Store.pinLockoutRemainingMs();
-  if (remaining > 0 && !pinError) pinError = 'Too many attempts. Try again in ' + Math.ceil(remaining / 1000) + 's.';
+  const signOutBtn = '<button type="button" class="btn ghost block mt-10" data-action="lock-sign-out">Sign out / Switch account</button>';
   if (Store.hasPin()) {
     const dots = Array.from({ length: Math.max(4, pinBuffer.length) }, (_, i) =>
       '<span class="pin-dot' + (i < pinBuffer.length ? ' filled' : '') + '"></span>'
@@ -250,7 +251,7 @@ function renderLockScreen() {
       (pinError ? '<p class="danger-text">' + esc(pinError) + '</p>' : '') +
       '<div class="pin-pad">' + keys.map((k) =>
         '<button type="button" class="pin-key" data-action="pin-key" data-key="' + k + '">' + k + '</button>'
-      ).join('') + '</div></div>';
+      ).join('') + '</div>' + signOutBtn + '</div>';
   } else {
     root.innerHTML = '<div class="lock-screen" role="dialog" aria-modal="true" aria-labelledby="lock-title">' +
       '<div>' + icon('lock', 36) + '</div>' +
@@ -258,31 +259,62 @@ function renderLockScreen() {
       '<p class="muted">Enter your passphrase to unlock route data.</p>' +
       '<label for="unlock-pass">Passphrase</label><input id="unlock-pass" type="password" autocomplete="current-password" />' +
       (pinError ? '<p class="danger-text">' + esc(pinError) + '</p>' : '') +
-      '<button type="button" class="btn block mt-10" data-action="unlock-passphrase">Unlock</button></div>';
+      '<button type="button" class="btn block mt-10" data-action="unlock-passphrase">Unlock</button>' +
+      signOutBtn + '</div>';
   }
   scheduleLockoutCountdown();
 }
 
+function disarmIntentionalPicker() {
+  intentionalPicker = false;
+  if (intentionalPickerTimer) {
+    clearTimeout(intentionalPickerTimer);
+    intentionalPickerTimer = null;
+  }
+}
+
 function armIntentionalPicker() {
   intentionalPicker = true;
+  if (intentionalPickerTimer) clearTimeout(intentionalPickerTimer);
+  intentionalPickerTimer = setTimeout(() => {
+    intentionalPicker = false;
+    intentionalPickerTimer = null;
+  }, INTENTIONAL_PICKER_FAILSAFE_MS);
+}
+
+async function lockScreenLockoutRemainingMs() {
+  if (!Store.isLocked()) return 0;
+  return Store.lockScreenLockoutRemainingMs();
 }
 
 function scheduleLockoutCountdown() {
   clearInterval(lockoutTimer);
-  const remaining = Store.isLocked() ? Store.pinLockoutRemainingMs() : 0;
-  if (remaining <= 0) return;
-  lockoutTimer = setInterval(() => {
-    const left = Store.isLocked() ? Store.pinLockoutRemainingMs() : 0;
-    if (left <= 0) {
-      pinError = '';
-      clearInterval(lockoutTimer);
-      renderLockScreen();
-      return;
+  lockScreenLockoutRemainingMs().then((remaining) => {
+    if (remaining > 0 && !pinError) {
+      pinError = 'Too many attempts. Try again in ' + Math.ceil(remaining / 1000) + 's.';
+      const err = document.querySelector('#lock-root .danger-text');
+      if (err) err.textContent = pinError;
+      else renderLockScreen();
     }
-    pinError = 'Too many attempts. Try again in ' + Math.ceil(left / 1000) + 's.';
-    const err = document.querySelector('#lock-root .danger-text');
-    if (err) err.textContent = pinError;
-  }, 250);
+    if (remaining <= 0) return;
+    lockoutTimer = setInterval(() => {
+      lockScreenLockoutRemainingMs().then((left) => {
+        if (!Store.isLocked()) {
+          clearInterval(lockoutTimer);
+          return;
+        }
+        if (left <= 0) {
+          pinError = '';
+          clearInterval(lockoutTimer);
+          renderLockScreen();
+          return;
+        }
+        pinError = 'Too many attempts. Try again in ' + Math.ceil(left / 1000) + 's.';
+        const err = document.querySelector('#lock-root .danger-text');
+        if (err) err.textContent = pinError;
+      }).catch(() => {});
+    }, 250);
+  }).catch(() => {});
 }
 
 function setChromeVisible(on) {
@@ -403,6 +435,7 @@ function render() {
     return;
   }
   setChromeVisible(true);
+  if (!document.hidden) applyPrivacyBlur(false);
   document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === currentTab));
   const client = profile().clientName || 'Route Assistant';
   const appName = $('#topbar-app-name');
@@ -798,6 +831,7 @@ function logoutNow() {
   setupStep = 1;
   setupDraft = defaultSetupDraft();
   productImportPreview = [];
+  applyPrivacyBlur(false);
   render();
 }
 function sheetOpen() { return !!$('#sheet-root').innerHTML; }
@@ -1039,6 +1073,7 @@ async function openManifestCamera() {
     $('#manifest-camera-fallback').click();
     return;
   }
+  let openFallback = false;
   try {
     cameraStream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: 'environment' } },
@@ -1047,6 +1082,12 @@ async function openManifestCamera() {
     cameraSheet();
   } catch (_) {
     stopCameraTracks();
+    openFallback = true;
+  } finally {
+    disarmIntentionalPicker();
+  }
+  if (openFallback) {
+    armIntentionalPicker();
     $('#manifest-camera-fallback').click();
   }
 }
@@ -1373,6 +1414,8 @@ async function startVoiceMemo() {
     session.raf = requestAnimationFrame(tick);
   } catch (_) {
     // Speech recognition can still auto-end; VAD is best-effort.
+  } finally {
+    disarmIntentionalPicker();
   }
 
   session.maxTimer = setTimeout(() => {
@@ -1684,6 +1727,11 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (Store.isLocked()) {
+    const signOutBtn = e.target.closest('[data-action="lock-sign-out"]');
+    if (signOutBtn) {
+      logoutNow();
+      return;
+    }
     const pinBtn = e.target.closest('[data-action="pin-key"]');
     if (pinBtn) await handlePinKey(pinBtn.dataset.key);
     const unlockBtn = e.target.closest('[data-action="unlock-passphrase"]');
@@ -2156,16 +2204,19 @@ document.addEventListener('change', (e) => {
     return;
   }
   if (el.id === 'import-file' && el.files && el.files[0]) {
+    disarmIntentionalPicker();
     el.files[0].text().then((t) => { $('#import-text').value = t; });
     return;
   }
   if ((el.id === 'manifest-camera-fallback' || el.id === 'manifest-upload-input') && el.files && el.files[0]) {
+    disarmIntentionalPicker();
     const file = el.files[0];
     el.value = '';
     runManifestScan(file);
     return;
   }
   if (el.id === 'restore-file' && el.files && el.files[0]) {
+    disarmIntentionalPicker();
     el.files[0].text().then(async (t) => {
       try {
         const data = JSON.parse(t);
@@ -2314,6 +2365,13 @@ document.addEventListener('click', (e) => {
   const label = t.closest ? t.closest('label') : null;
   if (label && label.querySelector && label.querySelector('input[type="file"]')) armIntentionalPicker();
 }, true);
+document.addEventListener('change', (e) => {
+  if (e.target && e.target.matches && e.target.matches('input[type="file"]')) disarmIntentionalPicker();
+}, true);
+document.addEventListener('cancel', (e) => {
+  if (e.target && e.target.matches && e.target.matches('input[type="file"]')) disarmIntentionalPicker();
+}, true);
+window.addEventListener('focus', () => disarmIntentionalPicker());
 
 function lockForBackground() {
   applyPrivacyBlur(true);
@@ -2332,7 +2390,7 @@ function lockForBackground() {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) lockForBackground();
   else if (intentionalPicker) {
-    intentionalPicker = false;
+    disarmIntentionalPicker();
     if (!Store.isLocked()) applyPrivacyBlur(false);
   } else if (Store.isLocked()) {
     render();
@@ -2343,7 +2401,7 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', () => lockForBackground());
 window.addEventListener('pageshow', () => {
   if (intentionalPicker) {
-    intentionalPicker = false;
+    disarmIntentionalPicker();
     if (!Store.isLocked()) applyPrivacyBlur(false);
     return;
   }
