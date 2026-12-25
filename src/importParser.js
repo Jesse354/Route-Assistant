@@ -1,7 +1,7 @@
 // Parses pasted stop lists: CSV, TSV, pipe-separated, or plain lines.
 
 const HEADER_ALIASES = {
-  code: ['code', 'stop', 'stop #', 'stop#', 'stop code', 'stopcode', 'no', 'no.', '#', 'number', 'seq', 'order'],
+  code: ['code', 'stop', 'stop #', 'stop#', 'stop code', 'stopcode', 'stop number', 'stopnumber', 'no', 'no.', '#', 'number', 'seq', 'order'],
   name: ['name', 'customer', 'customer name', 'stop name', 'business', 'account name', 'location'],
   address: ['address', 'addr', 'street', 'street address', 'location address'],
   notes: ['notes', 'note', 'comments', 'comment', 'access', 'access notes', 'delivery notes', 'instructions'],
@@ -11,7 +11,7 @@ const HEADER_ALIASES = {
   lng: ['lng', 'lon', 'long', 'longitude']
 };
 
-const CODE_RE = /^[A-Za-z]{0,3}\d{1,4}[A-Za-z]?$/;
+const CODE_RE = /^[A-Za-z]{0,4}\d{1,6}[A-Za-z0-9-]*$|^\d{2,4}-\d{2,6}$/;
 
 function splitRow(line, delim) {
   if (delim === '|') return line.split('|').map((c) => c.trim());
@@ -68,7 +68,17 @@ function stripWillCall(v) {
 }
 
 function blankStop() {
-  return { code: '', name: '', address: '', notes: '', tags: [], willCall: false, lat: null, lng: null };
+  return { stopNumber: '', code: '', customerName: '', name: '', address: '', notes: '', tags: [], willCall: false, lat: null, lng: null };
+}
+
+function finalizeStop(s) {
+  const stopNumber = String(s.stopNumber || s.code || '');
+  const customerName = String(s.customerName || s.name || '');
+  s.stopNumber = stopNumber;
+  s.code = stopNumber;
+  s.customerName = customerName;
+  s.name = customerName;
+  return s;
 }
 
 /** Plain line, e.g. "T3 Oak St Bakery, 120 Oak St" or "3) 120 Oak St" or "120 Oak St". */
@@ -76,10 +86,20 @@ function parsePlainLine(line) {
   const s = blankStop();
   let rest = line.replace(/^[-*\u2022]\s*/, '').trim();
   s.willCall = /\bwill ?call\b/i.test(rest);
+  const generic = rest.match(/^([A-Za-z0-9][A-Za-z0-9._-]{0,46}):\s*(.+)$/);
   const lettered = rest.match(/^([A-Za-z]{1,3}\d{1,4}[A-Za-z]?)[.):\-]?\s+(.*)$/);
   const numbered = rest.match(/^(\d{1,3})[.):\-]\s+(.*)$/);
-  if (lettered) { s.code = lettered[1]; rest = lettered[2]; }
+  if (generic) { s.code = generic[1]; rest = generic[2]; }
+  else if (lettered) { s.code = lettered[1]; rest = lettered[2]; }
   else if (numbered) { s.code = numbered[1]; rest = numbered[2]; }
+  const dashSplit = rest.split(/\s+-\s+/);
+  if (dashSplit.length >= 2 && generic) {
+    s.name = dashSplit[0].trim();
+    s.address = dashSplit.slice(1).join(' - ').trim();
+    s.address = stripWillCall(s.address);
+    s.name = stripWillCall(s.name);
+    return finalizeStop(s);
+  }
   const parts = rest.split(/\s+[\u2013\u2014-]\s+|,\s*/).map((p) => p.trim()).filter(Boolean);
   if (parts.length === 1) {
     if (/^\d/.test(parts[0])) s.address = parts[0]; else s.name = parts[0];
@@ -91,7 +111,7 @@ function parsePlainLine(line) {
   }
   s.address = stripWillCall(s.address);
   s.name = stripWillCall(s.name);
-  return s;
+  return finalizeStop(s);
 }
 
 /**
@@ -101,12 +121,13 @@ export function parseStopList(text) {
   const warnings = [];
   const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (!lines.length) return { stops: [], warnings: ['Nothing to import.'] };
-  const delim = detectDelim(lines);
+  const genericLines = lines.every((l) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,46}:\s+\S/.test(l));
+  const delim = genericLines ? null : detectDelim(lines);
   const stops = [];
   if (!delim) {
     for (const l of lines) {
       const s = parsePlainLine(l);
-      if (s.name || s.address) stops.push(s);
+      if (s.name || s.address) stops.push(finalizeStop(s));
     }
     return { stops, warnings };
   }
@@ -118,7 +139,7 @@ export function parseStopList(text) {
     const s = blankStop();
     if (map) {
       const get = (f) => (map[f] !== undefined ? cells[map[f]] || '' : '');
-      s.code = get('code');
+      s.code = String(get('code') || '');
       s.name = get('name');
       s.address = get('address');
       s.notes = get('notes');
@@ -163,7 +184,7 @@ export function parseStopList(text) {
       s.name = stripWillCall(s.name);
       if (!s.name && !s.address) return;
     }
-    stops.push(s);
+    stops.push(finalizeStop(s));
   });
   return { stops, warnings };
 }

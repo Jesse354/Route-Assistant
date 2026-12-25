@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --check src/app.js && node --check src/store.js && node --check src/crypto.js && node --check src/optimize.js && node --check src/xlsxExport.js && node --check src/aiClient.js && node --check src/qtyInput.js && node --check src/importParser.js && node --check src/icons.js && node --check sw.js && node --check workers/ai-proxy/src/index.js && node tests/unit.mjs && node tests/worker.mjs",
+    "test": "node --check src/app.js && node --check src/store.js && node --check src/crypto.js && node --check src/optimize.js && node --check src/xlsxExport.js && node --check src/aiClient.js && node --check src/qtyInput.js && node --check src/importParser.js && node --check src/icons.js && node --check src/accounts.js && node --check src/profile.js && node --check src/pay.js && node --check src/productImport.js && node --check sw.js && node --check workers/ai-proxy/src/index.js && node tests/unit.mjs && node tests/worker.mjs",
     "test:browser": "node tests/browser-qa.mjs"
   },
   "devDependencies": {

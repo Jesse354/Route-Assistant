@@ -28,10 +28,31 @@ const {
 const { encryptJson, decryptJson, getOrCreateDeviceKey, cryptographicWipeAll, sanitizeText } = await import('../src/crypto.js');
 const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.js');
 const { parseStopList } = await import('../src/importParser.js');
+const { parseProductList, parseProductXlsx } = await import('../src/productImport.js');
+const { formatStopDisplay, CULLIGAN_TEST_CLIENT_NAME } = await import('../src/profile.js');
+const { computeDayEarnings } = await import('../src/pay.js');
+const { clientGeocacheKey, clientStateKey } = await import('../src/crypto.js');
 const { optimizePendingStops } = await import('../src/optimize.js');
 const { parseVoiceMemo, scanManifestPhoto, AI_UNCONFIGURED_MESSAGE } = await import('../src/aiClient.js');
 const { parseQtyInput, qtyDisplayValue, normalizeQtyInputString, isBlankQtyValue } = await import('../src/qtyInput.js');
 const { toNumOrNull, normalizeState } = await import('../src/store.js');
+
+async function signInCulligan(username = 'culligan-test') {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username,
+    passphrase: '2468',
+    profile: {
+      clientName: 'Culligan (Test Profile)',
+      useProductSpecifics: true,
+      productDisplayMode: 'names',
+      isTestProfile: true,
+      products: DEFAULT_ITEM_TYPES,
+      pay: { frequency: 'biweekly', weekStartDay: 0, hourlyRate: 16, pieceRate: 0.5, palletRate: 10 }
+    }
+  });
+}
 
 let passed = 0;
 function check(name, fn) {
@@ -61,8 +82,7 @@ await check('auto bottle returns exclude 1-Gallon DI Water and salt', () => {
 });
 
 await check('manual bottle return override is preserved on log', async () => {
-  await Store.wipeAllData();
-  await Store.initEncrypted();
+  await signInCulligan();
   const date = todayKey();
   Store.update((st) => {
     st.days[date] = {
@@ -101,8 +121,7 @@ await check('manual bottle return override is preserved on log', async () => {
 });
 
 await check('Attempted — Nothing Delivered is distinct from Skipped', async () => {
-  await Store.wipeAllData();
-  await Store.initEncrypted();
+  await signInCulligan();
   const date = todayKey();
   Store.update((st) => {
     st.days[date] = {
@@ -144,7 +163,10 @@ await check('daily CSV and XLSX include bottle returns, attempted status, and to
     ],
     phaseTimes: {}
   };
-  const state = { settings: { itemTypes: DEFAULT_ITEM_TYPES, pay: { hourlyRate: null, pieceRate: null, defaultLunchMinutes: 0 } } };
+  const state = {
+    profile: { clientName: 'Culligan (Test Profile)', useProductSpecifics: true, productDisplayMode: 'names' },
+    settings: { itemTypes: DEFAULT_ITEM_TYPES, pay: { hourlyRate: null, pieceRate: null, defaultLunchMinutes: 0 } }
+  };
   const csv = buildDailyCsv(day, state);
   assert.match(csv, /Bottle Returns/);
   assert.match(csv, /Attempted — Nothing Delivered/);
@@ -158,6 +180,7 @@ await check('daily CSV and XLSX include bottle returns, attempted status, and to
   assert.match(xml, /Attempted — Nothing Delivered/);
   assert.match(xml, /TOTALS/);
   assert.match(xml, /SUM\(/);
+  assert.match(xml, /t="inlineStr"/);
 });
 
 await check('AES-256-GCM encrypt/decrypt and cryptographic wipe', async () => {
@@ -176,8 +199,7 @@ await check('AES-256-GCM encrypt/decrypt and cryptographic wipe', async () => {
 });
 
 await check('encrypted store writes no plaintext customer fields', async () => {
-  await Store.wipeAllData();
-  await Store.initEncrypted();
+  await signInCulligan();
   const date = todayKey();
   Store.update((st) => {
     st.days[date] = {
@@ -191,10 +213,14 @@ await check('encrypted store writes no plaintext customer fields', async () => {
     };
   });
   await Store.flush();
-  const raw = localStorage.getItem('route-assistant_enc_v2') || '';
+  const profileId = Store.activeProfileId();
+  const raw = localStorage.getItem('ra_client_' + profileId + '_state') || '';
+  const geo = localStorage.getItem('ra_client_' + profileId + '_geocache') || '';
   assert.ok(raw.includes('AES-256-GCM'));
+  assert.ok(geo.includes('AES-256-GCM'));
   assert.equal(raw.includes('Cedar Park Cafe'), false);
   assert.equal(raw.includes('902 Cedar Rd'), false);
+  assert.equal(geo.includes('Cedar Park Cafe'), false);
   assert.equal(localStorage.getItem('route-assistant_state_v1'), null);
 });
 
@@ -297,12 +323,214 @@ await check('null and empty pay/lunch/returns are not coerced into configured ze
     }
   };
   const xml = new TextDecoder().decode(buildDailyXlsxBytes(day, {
+    profile: { useProductSpecifics: true, clientName: 'Culligan (Test Profile)' },
     settings: { itemTypes: DEFAULT_ITEM_TYPES, pay: { hourlyRate: null, pieceRate: '', defaultLunchMinutes: null } }
   }));
   assert.equal(xml.includes('Hourly Pay'), false);
   assert.equal(xml.includes('Piece Pay'), false);
   assert.equal(xml.includes('$0.00'), false);
   assert.equal(xml.includes('Estimated Total Pay'), false);
+});
+
+await check('stop numbers stay strings and generic display format is stable', () => {
+  const parsed = parseStopList('380-3026: John Smith - 120 S Oak St [Boise, ID 83702]\n042-0105: Sample Recipient A - 88 Pine Ave [Boise, ID 83703]');
+  assert.equal(parsed.stops[0].stopNumber, '380-3026');
+  assert.equal(typeof parsed.stops[0].stopNumber, 'string');
+  assert.equal(parsed.stops[1].stopNumber, '042-0105');
+  assert.equal(formatStopDisplay(parsed.stops[0]), '380-3026: John Smith - 120 S Oak St [Boise, ID 83702]');
+});
+
+await check('product import handles BOM, blanks, duplicates, and code/name rows', async () => {
+  const parsed = parseProductList('\uFEFFCode,Name,Returns\n5G-PUR,5-Gallon Purified Water,yes\n\n5G-PUR,5-Gallon Purified Water,yes\nSALT-50,50lb Salt,no\n');
+  assert.equal(parsed.products.length, 2);
+  assert.equal(parsed.products[0].code, '5G-PUR');
+  assert.equal(parsed.products[0].trackReturns, true);
+  const pasted = parseProductList('5-Gallon Purified Water\n5-Gallon Purified Water\n40lb Salt');
+  assert.equal(pasted.products.length, 2);
+
+  const sheet = `<?xml version="1.0"?><worksheet><sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>code</t></is></c><c r="B1" t="inlineStr"><is><t>name</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>5G-DI</t></is></c><c r="B2" t="inlineStr"><is><t>5-Gallon DI Water</t></is></c></row>
+  </sheetData></worksheet>`;
+  const files = {
+    '[Content_Types].xml': '<?xml version="1.0"?><Types></Types>',
+    'xl/worksheets/sheet1.xml': sheet
+  };
+  const enc = new TextEncoder();
+  const parts = [];
+  let offset = 0;
+  const centrals = [];
+  for (const [name, data] of Object.entries(files)) {
+    const nameBytes = enc.encode(name);
+    const dataBytes = enc.encode(data);
+    const local = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(local.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint32(18, dataBytes.length, true);
+    lv.setUint32(22, dataBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    local.set(nameBytes, 30);
+    const central = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(central.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint32(20, dataBytes.length, true);
+    cv.setUint32(24, dataBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    central.set(nameBytes, 46);
+    parts.push(local, dataBytes);
+    centrals.push(central);
+    offset += local.length + dataBytes.length;
+  }
+  const centralSize = centrals.reduce((a, b) => a + b.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, centrals.length, true);
+  ev.setUint16(10, centrals.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  const total = offset + centralSize + 22;
+  const zip = new Uint8Array(total);
+  let pos = 0;
+  for (const p of parts) { zip.set(p, pos); pos += p.length; }
+  for (const p of centrals) { zip.set(p, pos); pos += p.length; }
+  zip.set(eocd, pos);
+  const xlsx = await parseProductXlsx(zip);
+  assert.equal(xlsx.products.length, 1);
+  assert.equal(xlsx.products[0].code, '5G-DI');
+  assert.equal(xlsx.products[0].name, '5-Gallon DI Water');
+});
+
+await check('strict per-client isolation, geocache namespace, scoped wipe, and wrong password', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'fedex-a',
+    passphrase: 'aaaa',
+    profile: {
+      clientName: 'FedEx',
+      useProductSpecifics: false,
+      pay: { frequency: 'weekly', weekStartDay: 0, stopRate: 1.25, flatDayRate: 40 }
+    }
+  });
+  const idA = Store.activeProfileId();
+  const date = todayKey();
+  Store.update((st) => {
+    st.days[date] = {
+      date,
+      stops: [{
+        id: 'st_a', stopNumber: '380-3026', code: '380-3026', customerName: 'John Smith', name: 'John Smith',
+        address: '120 S Oak St [Boise, ID 83702]', notes: '', tags: [], status: 'pending', counts: {}, bottleReturns: 0, logNote: ''
+      }],
+      phase: 'before',
+      phaseTimes: {}
+    };
+    st.geocodeCache['120 s oak'] = { lat: 43.6, lng: -116.2, at: Date.now() };
+  });
+  await Store.flush();
+  assert.equal(Store.get().profile.useProductSpecifics, false);
+  assert.equal(Store.get().settings.itemTypes.length, 0);
+  assert.ok(localStorage.getItem(clientGeocacheKey(idA)));
+  Store.logout();
+  assert.equal(Store.get().days[date], undefined);
+
+  await assert.rejects(() => Store.login('fedex-a', 'wrong'), /did not match/);
+
+  await Store.createAccount({
+    username: 'culligan-b',
+    passphrase: 'bbbb',
+    profile: {
+      clientName: CULLIGAN_TEST_CLIENT_NAME,
+      useProductSpecifics: true,
+      productDisplayMode: 'both',
+      isTestProfile: true,
+      products: DEFAULT_ITEM_TYPES,
+      pay: { frequency: 'biweekly', weekStartDay: 0, hourlyRate: 16, pieceRate: 0.5, palletRate: 10 }
+    }
+  });
+  const idB = Store.activeProfileId();
+  assert.notEqual(idA, idB);
+  assert.equal(Store.get().days[date], undefined);
+  assert.equal(Object.keys(Store.get().geocodeCache || {}).length, 0);
+  assert.equal(JSON.stringify(Store.get()).includes('John Smith'), false);
+  await assert.rejects(() => Store.tryDecryptForeignPartition(idA));
+  const rawA = localStorage.getItem(clientStateKey(idA)) || '';
+  assert.equal(rawA.includes('John Smith'), false);
+  assert.equal(rawA.includes('380-3026'), false);
+
+  Store.update((st) => {
+    st.geocodeCache['oak st bakery'] = { lat: 1, lng: 2, at: Date.now() };
+    st.history.push({ id: 'h_b', name: 'Oak St Bakery', status: 'done' });
+  });
+  await Store.flush();
+  await Store.wipeCurrentAccount();
+  assert.equal(Store.get().history.length, 0);
+  assert.equal(localStorage.getItem(clientStateKey(idA)) != null, true);
+  Store.logout();
+  await Store.login('fedex-a', 'aaaa');
+  assert.equal(Store.get().days[date].stops[0].stopNumber, '380-3026');
+  assert.equal(Store.get().geocodeCache['120 s oak'].lat, 43.6);
+});
+
+await check('generic and product exports keep stop numbers as text and honor pay models', () => {
+  const fedexDay = {
+    date: '2026-12-25',
+    stops: [{ stopNumber: '380-3026', customerName: 'John Smith', address: '120 S Oak St [Boise, ID 83702]', status: 'done', counts: {}, statusAt: '2026-12-25T15:04:00.000Z' }],
+    phaseTimes: { started: '2026-12-25T14:00:00.000Z', clockedout: '2026-12-25T18:00:00.000Z' }
+  };
+  const fedexState = {
+    profile: { clientName: 'FedEx', useProductSpecifics: false },
+    settings: { itemTypes: [], pay: { stopRate: 1.25, flatDayRate: 40, hourlyRate: null, pieceRate: null } }
+  };
+  const csv = buildDailyCsv(fedexDay, fedexState);
+  assert.equal(csv.includes('Bottle Returns'), false);
+  assert.match(csv, /"380-3026"/);
+  const xml = new TextDecoder().decode(buildDailyXlsxBytes(fedexDay, fedexState));
+  assert.match(xml, /t="inlineStr"/);
+  assert.match(xml, /380-3026/);
+  assert.equal(xml.includes('Bottle Returns'), false);
+  assert.match(xml, /Stop Pay/);
+  assert.match(xml, /Flat Day Rate/);
+
+  const culliganDay = {
+    date: '2026-12-25',
+    palletCount: 2,
+    stops: [{ stopNumber: 'T1', customerName: 'Oak St Bakery', address: '120 Oak St', status: 'done', counts: { it_5g_purified: 2 }, bottleReturns: -2, pieces: 2 }],
+    phaseTimes: { started: '2026-12-25T14:00:00.000Z', clockedout: '2026-12-25T22:00:00.000Z' }
+  };
+  const culliganState = {
+    profile: { clientName: CULLIGAN_TEST_CLIENT_NAME, useProductSpecifics: true, productDisplayMode: 'both' },
+    settings: { itemTypes: DEFAULT_ITEM_TYPES, pay: { hourlyRate: 16, pieceRate: 0.5, palletRate: 10 } }
+  };
+  const bothCsv = buildDailyCsv(culliganDay, culliganState);
+  assert.match(bothCsv, /5G-PUR — 5-Gallon Purified Water/);
+  const earnings = computeDayEarnings(culliganDay, culliganState);
+  assert.equal(earnings.total, 16 * 8 + 0.5 * 2 + 10 * 2);
+});
+
+await check('settings edits preserve historical stops', async () => {
+  await signInCulligan('settings-edit');
+  const date = todayKey();
+  Store.update((st) => {
+    st.days[date] = {
+      date,
+      stops: [{ id: 'st_h', stopNumber: 'T14', code: 'T14', customerName: 'Oak St Bakery', name: 'Oak St Bakery', address: '120 Oak St', status: 'done', counts: { it_5g_purified: 1 }, bottleReturns: -1, logNote: '' }],
+      phase: 'before',
+      phaseTimes: {}
+    };
+    st.history.push({ id: 'hist_h', date, stopId: 'st_h', code: 'T14', name: 'Oak St Bakery', address: '120 Oak St', status: 'done', counts: { it_5g_purified: 1 } });
+  });
+  Store.update((st) => {
+    st.profile.clientName = 'Renamed Client';
+    st.profile.productDisplayMode = 'codes';
+    st.settings.itemTypes = st.settings.itemTypes.concat([{ id: 'it_new', name: 'New Product', code: 'NEW', trackReturns: false }]);
+    st.settings.pay.frequency = 'monthly';
+  });
+  assert.equal(Store.get().days[date].stops[0].stopNumber, 'T14');
+  assert.equal(Store.get().history[0].name, 'Oak St Bakery');
+  assert.equal(Store.get().profile.clientName, 'Renamed Client');
 });
 
 await check('client bundle has no xAI key material', async () => {

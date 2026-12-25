@@ -182,8 +182,8 @@ async function handleVoiceParse(request, env) {
         content: [
           'Parse this driver voice memo for the current stop.',
           `Transcript: ${transcript}`,
-          `Current stop code: ${clip(currentStop.code, 32)}`,
-          `Current stop name: ${clip(currentStop.name, 160)}`,
+          `Current stop number: ${clip(currentStop.stopNumber || currentStop.code, 48)}`,
+          `Current stop customer name: ${clip(currentStop.customerName || currentStop.name, 160)}`,
           `Current stop address: ${clip(currentStop.address, 240)}`,
           `Access notes: ${clip(currentStop.notes, 500)}`,
           `Allowed product names: ${itemNames.join(', ') || 'none'}`,
@@ -233,12 +233,15 @@ async function handleManifestScan(request, env) {
   }
   const checked = validateImageDataUrl(body && body.imageDataUrl);
   if (!checked.ok) return jsonResponse({ error: checked.error }, 400);
+  const useProductSpecifics = body && body.useProductSpecifics === true;
+  const itemTypes = Array.isArray(body && body.itemTypes) ? body.itemTypes.slice(0, 30) : [];
+  const itemNames = itemTypes.map((t) => clip(t && (t.name || t.code || t), 80)).filter(Boolean);
 
   try {
     const parsed = await callXai(env, [
       {
         role: 'system',
-        content: 'You extract delivery stops from a photo of a paper route manifest. Reply with only strict JSON and no extra text. Do not invent stops that are not visible.'
+        content: 'You extract delivery stops from a photo of a paper route manifest. Reply with only strict JSON and no extra text. Do not invent stops that are not visible. Keep stop numbers as strings, including leading zeros and hyphenated IDs.'
       },
       {
         role: 'user',
@@ -249,8 +252,12 @@ async function handleManifestScan(request, env) {
               'Read this route manifest photo. It may be printed or handwritten.',
               'If the photo is not a manifest or is too blurry, return {"unreadable":true}.',
               'Otherwise return ONLY JSON with this shape:',
-              '{"stops":[{"code": string, "name": string, "address": string, "notes": string, "tags": [string]}]}',
-              'Keep original stop order. Use empty strings when a field is missing. tags may be empty.'
+              '{"stops":[{"stopNumber": string, "customerName": string, "address": string, "notes": string, "products": [string]}]}',
+              'stopNumber must stay a string such as "380-3026", "042-0105", or "T14". Never convert it to a number.',
+              'Keep original stop order. Use empty strings when a field is missing.',
+              useProductSpecifics
+                ? ('Configured products: ' + (itemNames.join(', ') || 'none') + '. products may list visible configured product names or codes.')
+                : 'This client does not track product specifics. products must be an empty array.'
             ].join(' ')
           },
           { type: 'image_url', image_url: { url: checked.dataUrl, detail: 'high' } }
@@ -262,13 +269,23 @@ async function handleManifestScan(request, env) {
       return jsonResponse({ error: 'That photo was too hard to read. Try a clearer picture.', code: 'UNREADABLE' }, 422);
     }
     const stops = Array.isArray(parsed && parsed.stops) ? parsed.stops : [];
-    const clean = stops.slice(0, 80).map((s) => ({
-      code: clip(s && s.code, 32),
-      name: clip(s && s.name, 160),
-      address: clip(s && s.address, 240),
-      notes: clip(s && s.notes, 500),
-      tags: Array.isArray(s && s.tags) ? s.tags.map((t) => clip(t, 60)).filter(Boolean).slice(0, 8) : []
-    })).filter((s) => s.name || s.address);
+    const clean = stops.slice(0, 80).map((s) => {
+      const stopNumber = clip(s && (s.stopNumber || s.code), 48);
+      const customerName = clip(s && (s.customerName || s.name), 160);
+      const products = Array.isArray(s && (s.products || s.tags))
+        ? (s.products || s.tags).map((t) => clip(t, 60)).filter(Boolean).slice(0, 8)
+        : [];
+      return {
+        stopNumber,
+        code: stopNumber,
+        customerName,
+        name: customerName,
+        address: clip(s && s.address, 240),
+        notes: clip(s && s.notes, 500),
+        tags: useProductSpecifics ? products : [],
+        products: useProductSpecifics ? products : []
+      };
+    }).filter((s) => s.customerName || s.name || s.address);
     if (!clean.length) {
       return jsonResponse({ error: 'No stops were found on that photo. Try a clearer picture.', code: 'UNREADABLE' }, 422);
     }

@@ -1,10 +1,11 @@
 // Route Assistant local state with AES-256-GCM encryption at rest (localStorage + IndexedDB mirror).
-// All data stays on the device; zero personal or employer-specific defaults.
+// Each signed-in client uses a namespaced partition: ra_client_<profileId>_*.
 
 import {
   isCryptoAvailable,
   getOrCreateDeviceKey,
   deriveKeyFromSecret,
+  deriveExtractableKeyFromSecret,
   encryptJson,
   decryptJson,
   encryptBackup,
@@ -12,8 +13,31 @@ import {
   generateSaltB64,
   base64ToBytes,
   sanitizeText,
-  cryptographicWipeAll
+  cryptographicWipeAll,
+  wipeClientStorageKeys,
+  clientStateKey,
+  clientGeocacheKey,
+  clientPinKey,
+  encryptBytes,
+  decryptBytes,
+  exportRawKey,
+  importAesKey,
+  hashUsername
 } from './crypto.js';
+import {
+  registerAccount,
+  authenticateAccount,
+  registryHasAccounts,
+  findAccountByUsername
+} from './accounts.js';
+import {
+  cloneCulliganProducts,
+  defaultPaySettings,
+  normalizeProducts,
+  asStopNumber,
+  CULLIGAN_PRESET,
+  CULLIGAN_TEST_CLIENT_NAME
+} from './profile.js';
 
 const LEGACY_STORAGE_KEY = 'route-assistant_state_v1';
 const ENC_STORAGE_KEY = 'route-assistant_enc_v2';
@@ -29,14 +53,7 @@ export const STOP_STATUS_LABELS = {
   skipped: 'Skipped'
 };
 
-export const DEFAULT_ITEM_TYPES = [
-  { id: 'it_5g_purified', name: '5-Gallon Purified Water', countsPieces: true, autoReturnBottle: true },
-  { id: 'it_5g_di', name: '5-Gallon DI Water', countsPieces: true, autoReturnBottle: true },
-  { id: 'it_3g_purified', name: '3-Gallon Purified Water', countsPieces: true, autoReturnBottle: true },
-  { id: 'it_1g_di', name: '1-Gallon DI Water', countsPieces: true, autoReturnBottle: false },
-  { id: 'it_50lb_salt', name: '50lb Salt', countsPieces: true, autoReturnBottle: false },
-  { id: 'it_40lb_salt', name: '40lb Salt', countsPieces: true, autoReturnBottle: false }
-];
+export const DEFAULT_ITEM_TYPES = cloneCulliganProducts();
 
 export const REMINDER_BUCKETS = [
   ['start', 'Start of Day'],
@@ -75,7 +92,7 @@ export function computeAutoBottleReturns(counts = {}, itemTypes = DEFAULT_ITEM_T
     const qty = Math.max(0, Math.floor(Number(rawQty) || 0));
     if (!qty) continue;
     const item = byId.get(id);
-    if (item && item.autoReturnBottle === true) eligible += qty;
+    if (item && (item.autoReturnBottle === true || item.trackReturns === true)) eligible += qty;
   }
   return eligible > 0 ? -eligible : 0;
 }
@@ -94,14 +111,25 @@ export function sumDeliveredPieces(counts = {}, itemTypes = DEFAULT_ITEM_TYPES) 
   return total;
 }
 
-export function createDefaultState() {
+export function createDefaultState(profile = {}) {
+  const useProductSpecifics = profile.useProductSpecifics === true;
+  const itemTypes = useProductSpecifics
+    ? normalizeProducts(profile.products && profile.products.length ? profile.products : cloneCulliganProducts(), true)
+    : [];
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
+    profile: {
+      profileId: profile.profileId || '',
+      clientName: sanitizeText(profile.clientName || 'My Route', 80) || 'My Route',
+      useProductSpecifics,
+      productDisplayMode: ['names', 'codes', 'both'].includes(profile.productDisplayMode) ? profile.productDisplayMode : 'names',
+      isTestProfile: profile.isTestProfile === true
+    },
     settings: {
-      itemTypes: DEFAULT_ITEM_TYPES.map((t) => ({ ...t })),
+      itemTypes,
       depotStart: { label: '', address: '', lat: null, lng: null },
       depotEnd: { label: '', address: '', lat: null, lng: null, sameAsStart: true },
-      pay: { hourlyRate: null, pieceRate: null, defaultLunchMinutes: 0 },
+      pay: defaultPaySettings(profile.pay || {}),
       security: { autoLockMinutes: 5, privacyBlur: true }
     },
     days: {},
@@ -115,9 +143,10 @@ export function createDay(date) {
   return {
     date,
     stops: [],
-    phase: 'before', // before | started | returned | clockedout
+    phase: 'before',
     phaseTimes: {},
     lunchMinutes: null,
+    palletCount: null,
     createdAt: new Date().toISOString()
   };
 }
@@ -129,6 +158,7 @@ function isLegacyDefaultItemTypes(list) {
 }
 
 function inferAutoReturnBottle(t) {
+  if (typeof t.trackReturns === 'boolean') return t.trackReturns;
   if (typeof t.autoReturnBottle === 'boolean') return t.autoReturnBottle;
   const name = String(t.name || '').toLowerCase();
   if (!name.includes('water')) return false;
@@ -136,33 +166,86 @@ function inferAutoReturnBottle(t) {
   return true;
 }
 
-export function normalizeState(st) {
-  const def = createDefaultState();
+function normalizeStop(stop) {
+  stop.id = sanitizeText(stop.id || makeUid('st'), 64);
+  const stopNumber = asStopNumber(stop.stopNumber != null && stop.stopNumber !== '' ? stop.stopNumber : stop.code);
+  const customerName = sanitizeText(
+    stop.customerName != null && stop.customerName !== '' ? stop.customerName : (stop.name || ''),
+    160
+  );
+  stop.stopNumber = stopNumber;
+  stop.code = stopNumber;
+  stop.customerName = customerName;
+  stop.name = customerName;
+  stop.address = sanitizeText(stop.address || '', 240);
+  stop.notes = sanitizeText(stop.notes || '', 500);
+  stop.logNote = sanitizeText(stop.logNote || '', 500);
+  stop.tags = Array.isArray(stop.tags) ? stop.tags.map((x) => sanitizeText(x, 60)).filter(Boolean) : [];
+  stop.willCall = !!stop.willCall;
+  if (!STOP_STATUSES.includes(stop.status)) stop.status = 'pending';
+  stop.lat = toNumOrNull(stop.lat);
+  stop.lng = toNumOrNull(stop.lng);
+  stop.counts = stop.counts && typeof stop.counts === 'object' ? stop.counts : {};
+  stop.bottleReturns = stop.bottleReturns !== null && stop.bottleReturns !== undefined && stop.bottleReturns !== '' && Number.isFinite(Number(stop.bottleReturns)) ? Math.trunc(Number(stop.bottleReturns)) : 0;
+  stop.bottleReturnsManuallyEdited = !!stop.bottleReturnsManuallyEdited;
+  if (stop.historyId != null) stop.historyId = sanitizeText(stop.historyId, 64);
+  return stop;
+}
+
+export function normalizeState(st, profileHint = {}) {
+  const inferredCulligan = !st || !st.profile || st.schemaVersion == null || st.schemaVersion < 3;
+  const defProfile = inferredCulligan
+    ? {
+      profileId: (st && st.profile && st.profile.profileId) || profileHint.profileId || '',
+      clientName: (st && st.profile && st.profile.clientName) || profileHint.clientName || CULLIGAN_TEST_CLIENT_NAME,
+      useProductSpecifics: true,
+      productDisplayMode: 'names',
+      isTestProfile: true,
+      products: cloneCulliganProducts(),
+      pay: { ...(st && st.settings && st.settings.pay), hourlyRate: st && st.settings && st.settings.pay ? st.settings.pay.hourlyRate : null, pieceRate: st && st.settings && st.settings.pay ? st.settings.pay.pieceRate : null }
+    }
+    : { ...profileHint, ...(st.profile || {}) };
+  const def = createDefaultState(defProfile);
   if (!st || typeof st !== 'object') return def;
-  st.schemaVersion = 2;
+  st.schemaVersion = 3;
+  if (!st.profile || typeof st.profile !== 'object') st.profile = def.profile;
+  st.profile.profileId = sanitizeText(st.profile.profileId || profileHint.profileId || '', 64);
+  st.profile.clientName = sanitizeText(st.profile.clientName || def.profile.clientName, 80) || def.profile.clientName;
+  st.profile.useProductSpecifics = st.profile.useProductSpecifics === true;
+  st.profile.productDisplayMode = ['names', 'codes', 'both'].includes(st.profile.productDisplayMode)
+    ? st.profile.productDisplayMode
+    : 'names';
+  st.profile.isTestProfile = st.profile.isTestProfile === true;
+
   if (!st.settings || typeof st.settings !== 'object') st.settings = def.settings;
   const s = st.settings;
-  if (!Array.isArray(s.itemTypes) || s.itemTypes.length === 0 || isLegacyDefaultItemTypes(s.itemTypes)) {
-    s.itemTypes = def.settings.itemTypes;
+  if (!st.profile.useProductSpecifics) {
+    s.itemTypes = [];
+  } else if (!Array.isArray(s.itemTypes) || s.itemTypes.length === 0 || isLegacyDefaultItemTypes(s.itemTypes)) {
+    s.itemTypes = def.settings.itemTypes.length ? def.settings.itemTypes : cloneCulliganProducts();
   } else {
-    s.itemTypes = s.itemTypes
-      .filter((t) => t && typeof t === 'object' && sanitizeText(t.name, 80))
-      .map((t) => ({
-        id: sanitizeText(t.id || makeUid('it'), 64),
-        name: sanitizeText(t.name, 80),
-        countsPieces: t.countsPieces !== false,
-        autoReturnBottle: inferAutoReturnBottle(t)
-      }));
-    if (!s.itemTypes.length) s.itemTypes = def.settings.itemTypes;
+    s.itemTypes = normalizeProducts(s.itemTypes.map((t) => ({
+      ...t,
+      autoReturnBottle: inferAutoReturnBottle(t),
+      trackReturns: inferAutoReturnBottle(t)
+    })), true);
+    if (!s.itemTypes.length) s.itemTypes = cloneCulliganProducts();
   }
   if (!s.depotStart || typeof s.depotStart !== 'object') s.depotStart = def.settings.depotStart;
   if (!s.depotEnd || typeof s.depotEnd !== 'object') s.depotEnd = def.settings.depotEnd;
   if (typeof s.depotEnd.sameAsStart !== 'boolean') s.depotEnd.sameAsStart = true;
   if (!s.pay || typeof s.pay !== 'object') s.pay = def.settings.pay;
-  s.pay.hourlyRate = toNumOrNull(s.pay.hourlyRate);
-  s.pay.pieceRate = toNumOrNull(s.pay.pieceRate);
-  const defaultLunch = toNumOrNull(s.pay.defaultLunchMinutes);
-  s.pay.defaultLunchMinutes = defaultLunch == null ? 0 : Math.max(0, Math.floor(defaultLunch));
+  s.pay = defaultPaySettings({
+    ...s.pay,
+    hourlyRate: s.pay.hourlyRate,
+    pieceRate: s.pay.pieceRate,
+    stopRate: s.pay.stopRate,
+    palletRate: s.pay.palletRate,
+    flatDayRate: s.pay.flatDayRate,
+    frequency: s.pay.frequency,
+    weekStartDay: s.pay.weekStartDay,
+    defaultLunchMinutes: s.pay.defaultLunchMinutes
+  });
   if (!s.security || typeof s.security !== 'object') s.security = def.settings.security;
   s.security.autoLockMinutes = Math.max(0, Math.floor(Number(s.security.autoLockMinutes ?? 5)));
   s.security.privacyBlur = s.security.privacyBlur !== false;
@@ -172,42 +255,32 @@ export function normalizeState(st) {
     if (!day || typeof day !== 'object') { delete st.days[k]; continue; }
     day.date = sanitizeText(day.date || k, 20);
     if (!Array.isArray(day.stops)) day.stops = [];
-    day.stops = day.stops.filter((x) => x && typeof x === 'object');
-    for (const stop of day.stops) {
-      stop.id = sanitizeText(stop.id || makeUid('st'), 64);
-      stop.code = sanitizeText(stop.code || '', 32);
-      stop.name = sanitizeText(stop.name || '', 160);
-      stop.address = sanitizeText(stop.address || '', 240);
-      stop.notes = sanitizeText(stop.notes || '', 500);
-      stop.logNote = sanitizeText(stop.logNote || '', 500);
-      stop.tags = Array.isArray(stop.tags) ? stop.tags.map((x) => sanitizeText(x, 60)).filter(Boolean) : [];
-      stop.willCall = !!stop.willCall;
-      if (!STOP_STATUSES.includes(stop.status)) stop.status = 'pending';
-      stop.lat = toNumOrNull(stop.lat);
-      stop.lng = toNumOrNull(stop.lng);
-      stop.counts = stop.counts && typeof stop.counts === 'object' ? stop.counts : {};
-      stop.bottleReturns = stop.bottleReturns !== null && stop.bottleReturns !== undefined && stop.bottleReturns !== '' && Number.isFinite(Number(stop.bottleReturns)) ? Math.trunc(Number(stop.bottleReturns)) : 0;
-      stop.bottleReturnsManuallyEdited = !!stop.bottleReturnsManuallyEdited;
-      if (stop.historyId != null) stop.historyId = sanitizeText(stop.historyId, 64);
-    }
+    day.stops = day.stops.filter((x) => x && typeof x === 'object').map(normalizeStop);
     if (!['before', 'started', 'returned', 'clockedout'].includes(day.phase)) day.phase = 'before';
     if (!day.phaseTimes || typeof day.phaseTimes !== 'object') day.phaseTimes = {};
     day.lunchMinutes = toNumOrNull(day.lunchMinutes);
+    day.palletCount = toNumOrNull(day.palletCount);
   }
   if (!Array.isArray(st.history)) st.history = [];
   st.history = st.history
     .filter((h) => h && typeof h === 'object')
-    .map((h) => ({
-      ...h,
-      id: sanitizeText(h.id || makeUid('hist'), 64),
-      code: sanitizeText(h.code || '', 32),
-      name: sanitizeText(h.name || '', 160),
-      address: sanitizeText(h.address || '', 240),
-      notes: sanitizeText(h.notes || '', 500),
-      status: STOP_STATUSES.includes(h.status) ? h.status : 'done',
-      counts: h.counts && typeof h.counts === 'object' ? h.counts : {},
-      bottleReturns: h.bottleReturns !== null && h.bottleReturns !== undefined && h.bottleReturns !== '' && Number.isFinite(Number(h.bottleReturns)) ? Math.trunc(Number(h.bottleReturns)) : 0
-    }));
+    .map((h) => {
+      const stopNumber = asStopNumber(h.stopNumber != null && h.stopNumber !== '' ? h.stopNumber : h.code);
+      const customerName = sanitizeText(h.customerName != null && h.customerName !== '' ? h.customerName : (h.name || ''), 160);
+      return {
+        ...h,
+        id: sanitizeText(h.id || makeUid('hist'), 64),
+        stopNumber,
+        code: stopNumber,
+        customerName,
+        name: customerName,
+        address: sanitizeText(h.address || '', 240),
+        notes: sanitizeText(h.notes || '', 500),
+        status: STOP_STATUSES.includes(h.status) ? h.status : 'done',
+        counts: h.counts && typeof h.counts === 'object' ? h.counts : {},
+        bottleReturns: h.bottleReturns !== null && h.bottleReturns !== undefined && h.bottleReturns !== '' && Number.isFinite(Number(h.bottleReturns)) ? Math.trunc(Number(h.bottleReturns)) : 0
+      };
+    });
   if (!Array.isArray(st.reminders)) st.reminders = [];
   st.reminders = st.reminders.filter((r) => r && typeof r === 'object');
   if (!st.geocodeCache || typeof st.geocodeCache !== 'object' || Array.isArray(st.geocodeCache)) {
@@ -216,7 +289,6 @@ export function normalizeState(st) {
   return st;
 }
 
-// ---------------- Storage & Encryption Plumbing ----------------
 function openIdb() {
   return new Promise((resolve) => {
     try {
@@ -257,74 +329,175 @@ async function readIdbMirror(key) {
   }
 }
 
-function readPinMeta() {
+async function deleteIdbKey(key) {
   try {
-    if (typeof localStorage === 'undefined') return null;
-    const raw = localStorage.getItem(PIN_META_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-function writePinMeta(meta) {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    if (!meta) localStorage.removeItem(PIN_META_KEY);
-    else localStorage.setItem(PIN_META_KEY, JSON.stringify(meta));
+    const db = await openIdb();
+    if (!db) return;
+    db.transaction(IDB_STORE, 'readwrite').objectStore(IDB_STORE).delete(key);
   } catch (_) {}
 }
 
-function readEncryptedEnvelopeSync() {
+function readJsonKey(key) {
   try {
     if (typeof localStorage === 'undefined') return null;
-    const raw = localStorage.getItem(ENC_STORAGE_KEY);
+    const raw = localStorage.getItem(key);
     return raw ? JSON.parse(raw) : null;
   } catch (_) {
     return null;
   }
+}
+
+function writeJsonKey(key, value) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (value == null) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(value));
+  } catch (_) {}
+}
+
+function readPinMeta() {
+  if (!activeProfileId) return readJsonKey(PIN_META_KEY);
+  return readJsonKey(clientPinKey(activeProfileId));
+}
+
+function writePinMeta(meta) {
+  if (!activeProfileId) {
+    writeJsonKey(PIN_META_KEY, meta);
+    return;
+  }
+  writeJsonKey(clientPinKey(activeProfileId), meta);
 }
 
 function readLegacyPlaintextSync() {
   try {
     if (typeof localStorage === 'undefined') return null;
     const raw = localStorage.getItem(LEGACY_STORAGE_KEY);
-    return raw ? normalizeState(JSON.parse(raw)) : null;
+    return raw ? JSON.parse(raw) : null;
   } catch (_) {
     return null;
   }
 }
 
+function hasLegacyV1Data() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (localStorage.getItem(LEGACY_STORAGE_KEY) || localStorage.getItem(ENC_STORAGE_KEY) || localStorage.getItem(PIN_META_KEY)) {
+        return true;
+      }
+    }
+  } catch (_) {}
+  return false;
+}
+
 let state = createDefaultState();
 let activeCryptoKey = null;
-let locked = !!readPinMeta();
+let activeProfileId = null;
+let activeUsernameHash = null;
+let signedIn = false;
+let locked = true;
 let persistQueue = Promise.resolve();
 const listeners = new Set();
-const optimizeSnapshots = new Map(); // date -> string[] of stop IDs
+const optimizeSnapshots = new Map();
 
 function notify() {
   listeners.forEach((fn) => fn(state));
 }
 
-function persist() {
-  if (locked) return;
+function clearMemorySecrets() {
+  activeCryptoKey = null;
+  state = createDefaultState();
+  optimizeSnapshots.clear();
+}
+
+function snapshotForPersist() {
   const snapshot = JSON.parse(JSON.stringify(state));
-  // Never write plaintext customer PII to localStorage/IDB when Web Crypto is available.
+  const geocodeCache = snapshot.geocodeCache && typeof snapshot.geocodeCache === 'object' ? snapshot.geocodeCache : {};
+  delete snapshot.geocodeCache;
+  return { snapshot, geocodeCache };
+}
+
+function persist() {
+  if (locked || !signedIn || !activeProfileId) return;
+  const { snapshot, geocodeCache } = snapshotForPersist();
   if (isCryptoAvailable() && activeCryptoKey) {
     persistQueue = persistQueue
       .then(async () => {
-        const env = await encryptJson(snapshot, activeCryptoKey, { mode: readPinMeta() ? 'pin' : 'device' });
-        const serialized = JSON.stringify(env);
+        const env = await encryptJson(snapshot, activeCryptoKey, { mode: 'client', profileId: activeProfileId });
+        const geoEnv = await encryptJson(geocodeCache, activeCryptoKey, { mode: 'geocache', profileId: activeProfileId });
+        const stateKey = clientStateKey(activeProfileId);
+        const geoKey = clientGeocacheKey(activeProfileId);
         try {
           if (typeof localStorage !== 'undefined') {
-            localStorage.setItem(ENC_STORAGE_KEY, serialized);
-            localStorage.removeItem(LEGACY_STORAGE_KEY);
+            localStorage.setItem(stateKey, JSON.stringify(env));
+            localStorage.setItem(geoKey, JSON.stringify(geoEnv));
           }
         } catch (_) {}
-        await writeIdbMirror(ENC_STORAGE_KEY, env);
+        await writeIdbMirror(stateKey, env);
+        await writeIdbMirror(geoKey, geoEnv);
       })
       .catch(() => {});
   }
+}
+
+async function loadClientPartition(profileId, key) {
+  const stateKey = clientStateKey(profileId);
+  const geoKey = clientGeocacheKey(profileId);
+  let env = readJsonKey(stateKey);
+  if (!env) env = await readIdbMirror(stateKey);
+  let next = createDefaultState({ profileId });
+  if (env && env.ct) {
+    next = normalizeState(await decryptJson(env, key), { profileId });
+  }
+  let geoEnv = readJsonKey(geoKey);
+  if (!geoEnv) geoEnv = await readIdbMirror(geoKey);
+  if (geoEnv && geoEnv.ct) {
+    try {
+      const cache = await decryptJson(geoEnv, key);
+      next.geocodeCache = cache && typeof cache === 'object' && !Array.isArray(cache) ? cache : {};
+    } catch (_) {
+      next.geocodeCache = {};
+    }
+  } else if (next.geocodeCache && Object.keys(next.geocodeCache).length) {
+    // Legacy in-state cache stays only inside this client's partition after first persist.
+  } else {
+    next.geocodeCache = {};
+  }
+  next.profile.profileId = profileId;
+  return next;
+}
+
+async function decryptLegacyV1(legacyPin) {
+  const pinMeta = readJsonKey(PIN_META_KEY);
+  if (pinMeta && pinMeta.salt) {
+    if (!legacyPin) throw new Error('Enter the previous PIN to migrate existing route data.');
+    const key = await deriveKeyFromSecret(String(legacyPin).trim(), base64ToBytes(pinMeta.salt), pinMeta.iter || 250000);
+    let env = readJsonKey(ENC_STORAGE_KEY) || await readIdbMirror(ENC_STORAGE_KEY);
+    if (env && env.ct) return normalizeState(await decryptJson(env, key));
+    return createDefaultState({ ...CULLIGAN_PRESET, clientName: CULLIGAN_TEST_CLIENT_NAME });
+  }
+  if (!isCryptoAvailable()) {
+    const legacy = readLegacyPlaintextSync();
+    return legacy ? normalizeState(legacy) : createDefaultState({ ...CULLIGAN_PRESET });
+  }
+  const deviceKey = await getOrCreateDeviceKey();
+  let env = readJsonKey(ENC_STORAGE_KEY) || await readIdbMirror(ENC_STORAGE_KEY);
+  if (env && env.ct && deviceKey) {
+    try {
+      return normalizeState(await decryptJson(env, deviceKey));
+    } catch (_) {}
+  }
+  const legacy = readLegacyPlaintextSync() || await readIdbMirror(LEGACY_STORAGE_KEY);
+  return legacy ? normalizeState(legacy) : createDefaultState({ ...CULLIGAN_PRESET });
+}
+
+function clearLegacyV1Keys() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+      localStorage.removeItem(ENC_STORAGE_KEY);
+      localStorage.removeItem(PIN_META_KEY);
+    }
+  } catch (_) {}
 }
 
 function normKey(s) {
@@ -332,8 +505,8 @@ function normKey(s) {
 }
 
 function stopSignature(stop) {
-  const code = normKey(stop.code);
-  const name = normKey(stop.name);
+  const code = normKey(stop.stopNumber || stop.code);
+  const name = normKey(stop.customerName || stop.name);
   const addr = normKey(stop.address);
   return code ? `c:${code}` : `na:${name}|${addr}`;
 }
@@ -341,131 +514,221 @@ function stopSignature(stop) {
 export const Store = {
   get() { return state; },
   isLocked() { return locked; },
+  isSignedIn() { return signedIn && !locked; },
+  needsLogin() { return !signedIn; },
   hasPin() { return !!readPinMeta(); },
+  activeProfileId() { return activeProfileId; },
+  hasLegacyV1Data,
+  hasAccounts() { return registryHasAccounts(); },
 
-  /**
-   * Initialize encrypted storage at startup.
-   * Migrates any legacy plaintext v1 state to AES-256-GCM and removes plaintext immediately.
-   */
   async initEncrypted() {
-    const pinMeta = readPinMeta();
-    if (pinMeta) {
-      locked = true;
-      activeCryptoKey = null;
-      state = createDefaultState();
-      return { locked: true, hasPin: true };
-    }
-    if (!isCryptoAvailable()) {
-      const legacy = readLegacyPlaintextSync();
-      if (legacy) state = legacy;
-      locked = false;
-      return { locked: false, hasPin: false, encrypted: false };
-    }
-    activeCryptoKey = await getOrCreateDeviceKey();
-    let env = readEncryptedEnvelopeSync();
-    if (!env) env = await readIdbMirror(ENC_STORAGE_KEY);
-    if (env && env.ct && activeCryptoKey) {
-      try {
-        state = normalizeState(await decryptJson(env, activeCryptoKey));
-      } catch (_) {
-        state = createDefaultState();
-      }
-    } else {
-      const legacy = readLegacyPlaintextSync() || (await readIdbMirror(LEGACY_STORAGE_KEY));
-      state = legacy ? normalizeState(legacy) : createDefaultState();
-      persist();
-      await persistQueue;
-    }
-    locked = false;
-    notify();
-    return { locked: false, hasPin: false, encrypted: true };
+    signedIn = false;
+    locked = true;
+    activeProfileId = null;
+    activeUsernameHash = null;
+    clearMemorySecrets();
+    return {
+      locked: true,
+      signedIn: false,
+      hasPin: false,
+      hasLegacy: hasLegacyV1Data(),
+      hasAccounts: registryHasAccounts()
+    };
   },
 
-  /** Enable or change PIN lock (re-encrypts all local data with PBKDF2-derived AES-256-GCM key). */
+  async createAccount({ username, passphrase, profile }) {
+    const created = await registerAccount({ username, passphrase });
+    activeProfileId = created.profileId;
+    activeUsernameHash = created.hash;
+    activeCryptoKey = created.key;
+    signedIn = true;
+    locked = false;
+    const preset = profile || {};
+    state = createDefaultState({ ...preset, profileId: created.profileId });
+    persist();
+    await persistQueue;
+    notify();
+    return { profileId: created.profileId };
+  },
+
+  async login(username, passphrase) {
+    const auth = await authenticateAccount(username, passphrase);
+    const next = await loadClientPartition(auth.profileId, auth.key);
+    activeProfileId = auth.profileId;
+    activeUsernameHash = auth.hash;
+    activeCryptoKey = auth.key;
+    state = next;
+    signedIn = true;
+    locked = false;
+    notify();
+    return true;
+  },
+
+  async migrateLegacyToCulligan({ username, passphrase, legacyPin } = {}) {
+    const migrated = await decryptLegacyV1(legacyPin);
+    const created = await registerAccount({ username, passphrase });
+    activeProfileId = created.profileId;
+    activeUsernameHash = created.hash;
+    activeCryptoKey = created.key;
+    signedIn = true;
+    locked = false;
+    migrated.schemaVersion = 3;
+    migrated.profile = {
+      profileId: created.profileId,
+      clientName: CULLIGAN_TEST_CLIENT_NAME,
+      useProductSpecifics: true,
+      productDisplayMode: (migrated.profile && migrated.profile.productDisplayMode) || 'names',
+      isTestProfile: true
+    };
+    if (!migrated.settings) migrated.settings = {};
+    if (!Array.isArray(migrated.settings.itemTypes) || !migrated.settings.itemTypes.length) {
+      migrated.settings.itemTypes = cloneCulliganProducts();
+    }
+    migrated.settings.pay = defaultPaySettings({
+      ...(migrated.settings.pay || {}),
+      frequency: (migrated.settings.pay && migrated.settings.pay.frequency) || 'biweekly',
+      weekStartDay: migrated.settings.pay && migrated.settings.pay.weekStartDay != null ? migrated.settings.pay.weekStartDay : 0,
+      hourlyRate: migrated.settings.pay && migrated.settings.pay.hourlyRate != null ? migrated.settings.pay.hourlyRate : 16,
+      pieceRate: migrated.settings.pay && migrated.settings.pay.pieceRate != null ? migrated.settings.pay.pieceRate : 0.5,
+      palletRate: migrated.settings.pay && migrated.settings.pay.palletRate != null ? migrated.settings.pay.palletRate : 10
+    });
+    state = normalizeState(migrated, { profileId: created.profileId, clientName: CULLIGAN_TEST_CLIENT_NAME });
+    persist();
+    await persistQueue;
+    clearLegacyV1Keys();
+    notify();
+    return { profileId: created.profileId };
+  },
+
+  logout() {
+    persistQueue = persistQueue.then(() => {}).catch(() => {});
+    signedIn = false;
+    locked = true;
+    activeProfileId = null;
+    activeUsernameHash = null;
+    clearMemorySecrets();
+    notify();
+    return true;
+  },
+
   async setPin(pin) {
+    if (!signedIn || locked) throw new Error('Sign in before setting a PIN');
     const clean = String(pin || '').trim();
     if (clean.length < 4) throw new Error('PIN must be at least 4 characters');
     const saltB64 = generateSaltB64();
-    const key = await deriveKeyFromSecret(clean, base64ToBytes(saltB64));
-    activeCryptoKey = key;
-    locked = false;
-    writePinMeta({ v: 1, salt: saltB64, iter: 250000 });
-    persist();
-    await persistQueue;
+    const pinKey = await deriveKeyFromSecret(clean, base64ToBytes(saltB64));
+    const raw = await exportRawKey(activeCryptoKey);
+    const wrapped = await encryptBytes(raw, pinKey);
+    writePinMeta({ v: 2, salt: saltB64, iter: 250000, wrapped });
     notify();
     return true;
   },
 
-  /** Unlock PIN-protected state. Throws if PIN is incorrect. */
   async unlockWithPin(pin) {
     const meta = readPinMeta();
     if (!meta) return true;
-    const key = await deriveKeyFromSecret(String(pin || '').trim(), base64ToBytes(meta.salt), meta.iter || 250000);
-    let env = readEncryptedEnvelopeSync();
-    if (!env) env = await readIdbMirror(ENC_STORAGE_KEY);
-    if (env && env.ct) {
-      const plain = await decryptJson(env, key);
-      state = normalizeState(plain);
-    } else {
-      state = createDefaultState();
+    if (!activeProfileId && signedIn === false && meta.wrapped) {
+      throw new Error('Sign in first');
     }
-    activeCryptoKey = key;
-    locked = false;
-    notify();
-    return true;
+    const pinKey = await deriveKeyFromSecret(String(pin || '').trim(), base64ToBytes(meta.salt), meta.iter || 250000);
+    if (meta.wrapped) {
+      const raw = await decryptBytes(meta.wrapped, pinKey);
+      const key = await importAesKey(raw, true);
+      const profileId = activeProfileId || (state.profile && state.profile.profileId);
+      if (!profileId) throw new Error('No active profile');
+      state = await loadClientPartition(profileId, key);
+      activeCryptoKey = key;
+      activeProfileId = profileId;
+      signedIn = true;
+      locked = false;
+      notify();
+      return true;
+    }
+    throw new Error('That PIN did not match. Try again.');
   },
 
-  /** Lock immediately: wipes plaintext state & key from RAM until PIN is entered again. */
   lock() {
-    if (!readPinMeta()) return false;
+    if (!signedIn || !readPinMeta()) return false;
     locked = true;
     activeCryptoKey = null;
-    state = createDefaultState();
+    const profileId = activeProfileId;
+    const usernameHash = activeUsernameHash;
+    state = createDefaultState({ profileId });
+    activeProfileId = profileId;
+    activeUsernameHash = usernameHash;
     optimizeSnapshots.clear();
     notify();
     return true;
   },
 
-  /** Disable PIN lock and re-encrypt state under the device key. */
   async removePin() {
     if (locked) throw new Error('Unlock before removing PIN');
     writePinMeta(null);
-    activeCryptoKey = isCryptoAvailable() ? await getOrCreateDeviceKey() : null;
+    notify();
+    return true;
+  },
+
+  /** Wipe only the signed-in client's namespaced keys, geocache, and in-memory state. */
+  async wipeCurrentAccount() {
+    if (!signedIn || !activeProfileId) throw new Error('Sign in before wiping account data');
+    const profileId = activeProfileId;
+    const keepProfile = {
+      profileId,
+      clientName: state.profile && state.profile.clientName,
+      useProductSpecifics: state.profile && state.profile.useProductSpecifics,
+      productDisplayMode: state.profile && state.profile.productDisplayMode,
+      isTestProfile: state.profile && state.profile.isTestProfile,
+      products: state.settings && state.settings.itemTypes,
+      pay: state.settings && state.settings.pay
+    };
+    optimizeSnapshots.clear();
+    wipeClientStorageKeys(profileId);
+    await deleteIdbKey(clientStateKey(profileId));
+    await deleteIdbKey(clientGeocacheKey(profileId));
+    await deleteIdbKey(clientPinKey(profileId));
+    state = createDefaultState(keepProfile);
     persist();
     await persistQueue;
     notify();
     return true;
   },
 
-  /** One-tap cryptographic Wipe All Data. */
+  /** Full wipe for automated tests. Production UI uses wipeCurrentAccount. */
   async wipeAllData() {
     activeCryptoKey = null;
-    locked = false;
+    activeProfileId = null;
+    activeUsernameHash = null;
+    signedIn = false;
+    locked = true;
     optimizeSnapshots.clear();
     await cryptographicWipeAll([IDB_NAME]);
     state = createDefaultState();
-    if (isCryptoAvailable()) activeCryptoKey = await getOrCreateDeviceKey();
     notify();
     return true;
   },
 
   update(mutator) {
-    if (locked) return;
+    if (locked || !signedIn) return;
     mutator(state);
     persist();
     notify();
   },
 
   replace(next) {
-    if (locked) return;
-    state = normalizeState(next);
+    if (locked || !signedIn) return;
+    state = normalizeState(next, { profileId: activeProfileId });
     persist();
     notify();
   },
 
   reset() {
-    if (locked) return;
-    state = createDefaultState();
+    if (locked || !signedIn) return;
+    state = createDefaultState({
+      profileId: activeProfileId,
+      ...(state.profile || {}),
+      products: state.settings && state.settings.itemTypes,
+      pay: state.settings && state.settings.pay
+    });
     optimizeSnapshots.clear();
     persist();
     notify();
@@ -481,8 +744,6 @@ export const Store = {
 
   subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
   uid: makeUid,
-
-  /** Flush pending async encrypted writes (useful for tests & before page unload). */
   flush() { return persistQueue; },
 
   exportJson() {
@@ -506,19 +767,34 @@ export const Store = {
     return true;
   },
 
-  /** Backward-compatible startup hook (calls initEncrypted). */
   async restoreMirrorIfEmpty() {
     const res = await Store.initEncrypted();
     return !res.locked;
   },
 
-  // ---------------- Delivery Logging & Clean Undo ----------------
-  /**
-   * Atomically log a stop as done / attempted / skipped and upsert its single History entry.
-   * For 'attempted' or 'skipped', counts default to empty and bottleReturns to 0 unless supplied.
-   */
+  /** Attempt to decrypt another client's stored envelope with the active key (must fail). */
+  async tryDecryptForeignPartition(profileId) {
+    if (!activeCryptoKey) throw new Error('No active key');
+    const env = readJsonKey(clientStateKey(profileId)) || await readIdbMirror(clientStateKey(profileId));
+    if (!env) return null;
+    return decryptJson(env, activeCryptoKey);
+  },
+
+  readRawClientStorage(profileId) {
+    const keys = [];
+    try {
+      if (typeof localStorage === 'undefined') return keys;
+      const prefix = 'ra_client_' + profileId + '_';
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(prefix)) keys.push({ key: k, value: localStorage.getItem(k) });
+      }
+    } catch (_) {}
+    return keys;
+  },
+
   logStopResult(date, stopId, { status = 'done', counts = {}, bottleReturns, bottleReturnsManuallyEdited = false, logNote = '', completedAt } = {}) {
-    if (locked) return null;
+    if (locked || !signedIn) return null;
     const day = Store.getDay(date, true);
     const stop = day.stops.find((s) => s.id === stopId);
     if (!stop) return null;
@@ -531,13 +807,14 @@ export const Store = {
         if (n > 0) cleanCounts[k] = n;
       }
     }
+    const useProducts = state.profile && state.profile.useProductSpecifics;
     const hasExplicitReturns = bottleReturns !== null && bottleReturns !== undefined && bottleReturns !== '' && Number.isFinite(Number(bottleReturns));
-    const returnsVal = validStatus === 'done'
+    const returnsVal = validStatus === 'done' && useProducts
       ? (hasExplicitReturns
         ? Math.trunc(Number(bottleReturns))
         : computeAutoBottleReturns(cleanCounts, state.settings.itemTypes))
       : 0;
-    const pieces = sumDeliveredPieces(cleanCounts, state.settings.itemTypes);
+    const pieces = useProducts ? sumDeliveredPieces(cleanCounts, state.settings.itemTypes) : 0;
     const note = sanitizeText(logNote, 500);
 
     stop.status = validStatus;
@@ -547,7 +824,6 @@ export const Store = {
     stop.bottleReturnsManuallyEdited = validStatus === 'done' && !!bottleReturnsManuallyEdited;
     stop.logNote = note;
 
-    // Remove any previous history record for this (date, stopId) so re-logging never duplicates.
     state.history = state.history.filter(
       (h) => !(h.id === stop.historyId || (h.date === date && h.stopId === stop.id))
     );
@@ -558,8 +834,10 @@ export const Store = {
       id: histId,
       date,
       stopId: stop.id,
-      code: stop.code,
-      name: stop.name,
+      stopNumber: stop.stopNumber || stop.code,
+      code: stop.stopNumber || stop.code,
+      customerName: stop.customerName || stop.name,
+      name: stop.customerName || stop.name,
       address: stop.address,
       status: validStatus,
       counts: { ...cleanCounts },
@@ -574,12 +852,8 @@ export const Store = {
     return entry;
   },
 
-  /**
-   * Undo a stop's done / attempted / skipped status AND remove its logged history record
-   * so history never retains stale or duplicate entries.
-   */
   undoStopStatus(date, stopId) {
-    if (locked) return false;
+    if (locked || !signedIn) return false;
     const day = Store.getDay(date, false);
     if (!day) return false;
     const stop = day.stops.find((s) => s.id === stopId);
@@ -602,8 +876,6 @@ export const Store = {
     return beforeLen !== state.history.length || true;
   },
 
-  // ---------------- Carryover & Copy Route ----------------
-  /** Find the most recent date strictly before `beforeDate` that has at least 1 stop. */
   getPreviousRouteDate(beforeDate) {
     const dates = Object.keys(state.days)
       .filter((d) => d < beforeDate && Array.isArray(state.days[d].stops) && state.days[d].stops.length > 0)
@@ -611,12 +883,8 @@ export const Store = {
     return dates.length ? dates[dates.length - 1] : null;
   },
 
-  /**
-   * Copy skipped/attempted stops (or the full route when copyAll: true) from an earlier day
-   * into `targetDate`, reset to pending and deduplicated against stops already on `targetDate`.
-   */
   carryoverStops(targetDate, { sourceDate, statuses = ['skipped', 'attempted'], copyAll = false } = {}) {
-    if (locked) return { copiedCount: 0, sourceDate: null };
+    if (locked || !signedIn) return { copiedCount: 0, sourceDate: null };
     const srcDate = sourceDate || Store.getPreviousRouteDate(targetDate);
     if (!srcDate || !state.days[srcDate]) return { copiedCount: 0, sourceDate: null };
     const srcStops = state.days[srcDate].stops || [];
@@ -632,8 +900,10 @@ export const Store = {
       existingSigs.add(sig);
       targetDay.stops.push({
         id: makeUid('st'),
-        code: s.code,
-        name: s.name,
+        stopNumber: asStopNumber(s.stopNumber || s.code),
+        code: asStopNumber(s.stopNumber || s.code),
+        customerName: s.customerName || s.name,
+        name: s.customerName || s.name,
         address: s.address,
         notes: s.notes,
         tags: Array.isArray(s.tags) ? [...s.tags] : [],
@@ -656,22 +926,17 @@ export const Store = {
     return { copiedCount, sourceDate: srcDate };
   },
 
-  // ---------------- Last Delivered / Repeat Last ----------------
-  /**
-   * Look up the most recent completed delivery for a stop in `state.history`
-   * so the UI can show "Last delivered" and offer a 1-tap "Repeat Last" prefill.
-   */
   getLastDeliveryForStop(stop, { excludeDate = null } = {}) {
     if (!stop || !Array.isArray(state.history) || !state.history.length) return null;
-    const codeKey = normKey(stop.code);
-    const nameKey = normKey(stop.name);
+    const codeKey = normKey(stop.stopNumber || stop.code);
+    const nameKey = normKey(stop.customerName || stop.name);
     const addrKey = normKey(stop.address);
 
     const match = state.history.find((h) => {
       if (!h || h.status !== 'done') return false;
       if (excludeDate && h.date === excludeDate) return false;
-      if (codeKey && normKey(h.code) === codeKey) return true;
-      if (nameKey && addrKey && normKey(h.name) === nameKey && normKey(h.address) === addrKey) return true;
+      if (codeKey && normKey(h.stopNumber || h.code) === codeKey) return true;
+      if (nameKey && addrKey && normKey(h.customerName || h.name) === nameKey && normKey(h.address) === addrKey) return true;
       if (!nameKey && addrKey && normKey(h.address) === addrKey) return true;
       return false;
     });
@@ -695,7 +960,6 @@ export const Store = {
     };
   },
 
-  // ---------------- Undo Optimize ----------------
   saveOptimizeSnapshot(date) {
     const day = state.days[date];
     if (!day || !Array.isArray(day.stops)) return false;
@@ -708,7 +972,7 @@ export const Store = {
   },
 
   undoOptimize(date) {
-    if (locked) return false;
+    if (locked || !signedIn) return false;
     const snap = optimizeSnapshots.get(date);
     const day = state.days[date];
     if (!snap || !day) return false;
@@ -731,3 +995,5 @@ export const Store = {
     return true;
   }
 };
+
+export { findAccountByUsername, hashUsername };

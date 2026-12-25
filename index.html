@@ -17,11 +17,12 @@
 <body>
   <header class="topbar">
     <div class="topbar-title">
-      <h1>Route Assistant</h1>
+      <h1 id="topbar-app-name">Route Assistant</h1>
       <span id="topbar-sub" class="topbar-sub"></span>
     </div>
     <div class="topbar-actions">
       <span id="net-status" class="status-pill">Offline-Ready</span>
+      <button type="button" class="btn ghost sm" id="logout-btn" data-action="logout" hidden>Log out</button>
       <button type="button" class="btn ghost sm icon" id="lock-now-btn" data-action="lock-now" aria-label="Lock app" hidden></button>
     </div>
   </header>
@@ -45,6 +46,7 @@
 
   <div id="sheet-root"></div>
   <div id="lock-root"></div>
+  <div id="auth-root"></div>
   <div id="toast" class="toast" role="status" hidden></div>
 
   <script type="module" src="./src/app.js"></script>

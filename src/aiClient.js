@@ -88,7 +88,12 @@ export async function parseVoiceMemo(payload, opts = {}) {
 }
 
 export async function scanManifestPhoto(imageDataUrl, opts = {}) {
-  return requestJson('/api/manifest-scan', { method: 'POST', body: { imageDataUrl }, ...opts });
+  const { itemTypes, useProductSpecifics, productDisplayMode, ...rest } = opts;
+  return requestJson('/api/manifest-scan', {
+    method: 'POST',
+    body: { imageDataUrl, itemTypes, useProductSpecifics, productDisplayMode },
+    ...rest
+  });
 }
 
 export function validateImageDataUrl(value) {
