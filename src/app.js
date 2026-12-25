@@ -22,7 +22,7 @@ import {
   validateImageDataUrl,
   AI_UNCONFIGURED_MESSAGE
 } from './aiClient.js';
-import { parseQtyInput, qtyDisplayValue, normalizeQtyInputString } from './qtyInput.js';
+import { parseQtyInput, qtyDisplayValue, normalizeQtyInputString, isBlankQtyValue } from './qtyInput.js';
 
 const TABS = ['route', 'history', 'reminders', 'settings'];
 let currentTab = 'route';
@@ -493,7 +493,7 @@ function renderSettings() {
     '<p class="muted small">Optional. Used only on the daily spreadsheet if you fill these in.</p>' +
     '<label for="pay-hourly">Hourly rate</label><input id="pay-hourly" inputmode="decimal" value="' + esc(s.pay.hourlyRate ?? '') + '" placeholder="Leave blank if unused" />' +
     '<label for="pay-piece">Piece rate</label><input id="pay-piece" inputmode="decimal" value="' + esc(s.pay.pieceRate ?? '') + '" placeholder="Leave blank if unused" />' +
-    '<label for="pay-lunch">Default lunch minutes</label><input id="pay-lunch" inputmode="numeric" value="' + esc(s.pay.defaultLunchMinutes || 0) + '" />' +
+    '<label for="pay-lunch">Default lunch minutes</label><input id="pay-lunch" type="text" inputmode="numeric" value="' + esc(qtyDisplayValue(s.pay.defaultLunchMinutes)) + '" placeholder="0" />' +
     '<button class="btn ghost sm mt-8" data-action="save-pay">Save pay settings</button></div>';
 
   html += '<div class="card"><h2>Security</h2>' +
@@ -588,11 +588,25 @@ function productRowHtml(row, idx) {
     '<select class="product-select" data-action="product-select" data-row="' + idx + '" aria-label="Product">' + options + '</select>' +
     '<div class="qty-stepper">' +
       '<button type="button" class="btn ghost" data-action="row-dec" data-row="' + idx + '" aria-label="Fewer">−</button>' +
-      '<input type="number" inputmode="numeric" min="0" data-row-qty="' + idx + '" value="' + esc(qtyDisplayValue(row.qty)) + '" placeholder="0" aria-label="Quantity" />' +
+      '<input type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" data-row-qty="' + idx + '" value="' + esc(qtyDisplayValue(row.qty)) + '" placeholder="0" aria-label="Quantity" />' +
       '<button type="button" class="btn ghost" data-action="row-inc" data-row="' + idx + '" aria-label="More">+</button>' +
     '</div>' +
     (canRemove ? '<button type="button" class="remove-row-btn" data-action="remove-row" data-row="' + idx + '" aria-label="Remove product row">✕</button>' : '') +
   '</div>';
+}
+
+function isQtyField(el) {
+  return !!(el && ((el.dataset && el.dataset.rowQty != null) || el.id === 'bottle-returns'));
+}
+
+function sanitizeQtyField(el) {
+  if (!isQtyField(el)) return;
+  if (isBlankQtyValue(el.value)) el.value = '';
+  el.placeholder = '0';
+}
+
+function sanitizeQtyFields(root = document) {
+  root.querySelectorAll('[data-row-qty], #bottle-returns').forEach(sanitizeQtyField);
 }
 
 function renderCompleteProducts() {
@@ -601,6 +615,7 @@ function renderCompleteProducts() {
   wrap.innerHTML = productRows.map(productRowHtml).join('');
   const ret = $('#bottle-returns');
   if (ret) ret.value = qtyDisplayValue(bottleReturnsValue);
+  sanitizeQtyFields($('#sheet-root') || document);
   const hint = $('#returns-hint');
   if (hint) hint.textContent = bottleReturnsManual ? 'Manual bottle return count.' : 'Auto-matched to eligible water bottles — tap to adjust.';
 }
@@ -626,7 +641,7 @@ function completeSheet(stop) {
       '</span></div>' +
       '<div class="qty-stepper">' +
         '<button type="button" class="btn ghost" data-action="returns-dec" aria-label="Fewer returns">−</button>' +
-        '<input type="number" inputmode="numeric" id="bottle-returns" value="' + esc(qtyDisplayValue(bottleReturnsValue)) + '" placeholder="0" aria-label="Bottle returns" />' +
+        '<input type="text" inputmode="decimal" autocomplete="off" id="bottle-returns" value="' + esc(qtyDisplayValue(bottleReturnsValue)) + '" placeholder="0" aria-label="Bottle returns" />' +
         '<button type="button" class="btn ghost" data-action="returns-inc" aria-label="More returns">+</button>' +
       '</div>' +
     '</div>' +
@@ -634,6 +649,7 @@ function completeSheet(stop) {
     '<input id="c-note" enterkeyhint="done" autocomplete="off" value="' + esc(stop.logNote || '') + '" />' +
     '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Cancel</button>' +
     '<button class="btn success" data-action="save-complete" data-id="' + stop.id + '">' + (stop.status === 'done' ? 'Save' : 'Complete') + '</button></div>');
+  sanitizeQtyFields($('#sheet-root') || document);
 }
 
 function attemptedSheet(stop) {
@@ -1478,7 +1494,7 @@ document.addEventListener('click', async (e) => {
     Store.update((st) => {
       st.settings.pay.hourlyRate = toNumOrNull($('#pay-hourly').value);
       st.settings.pay.pieceRate = toNumOrNull($('#pay-piece').value);
-      st.settings.pay.defaultLunchMinutes = Math.max(0, Math.floor(Number($('#pay-lunch').value) || 0));
+      st.settings.pay.defaultLunchMinutes = parseQtyInput($('#pay-lunch').value);
     });
     toast('Pay settings saved');
     return;
@@ -1626,6 +1642,13 @@ document.addEventListener('input', (e) => {
   }
 });
 
+document.addEventListener('focusin', (e) => {
+  const el = e.target;
+  if (!isQtyField(el)) return;
+  sanitizeQtyFields($('#sheet-root') || document);
+  try { el.setSelectionRange(el.value.length, el.value.length); } catch (_) {}
+});
+
 document.addEventListener('blur', (e) => {
   const el = e.target;
   if (!el) return;
@@ -1716,6 +1739,8 @@ window.addEventListener('pageshow', () => { if (!Store.isLocked()) applyPrivacyB
     render();
   }
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
+      if (reg && typeof reg.update === 'function') reg.update().catch(() => {});
+    }).catch(() => {});
   }
 })();

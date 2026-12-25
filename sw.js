@@ -1,4 +1,4 @@
-const CACHE_NAME = 'route-assistant-app-v2.0.1';
+const CACHE_NAME = 'route-assistant-app-v2.0.2';
 const APP_SHELL = [
   './',
   './index.html',
@@ -47,7 +47,7 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
 
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: 'no-cache' })
       .then((resp) => {
         if (resp && resp.status === 200 && (resp.type === 'basic' || resp.type === 'default')) {
           const copy = resp.clone();

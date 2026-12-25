@@ -94,6 +94,38 @@ try {
   const expected = ['5-Gallon Purified Water', '5-Gallon DI Water', '3-Gallon Purified Water', '1-Gallon DI Water', '50lb Salt', '40lb Salt'];
   record('default product dropdown options', expected.every((name) => options.includes(name)), options.join(', '));
 
+  async function qtyFieldReport() {
+    return page.evaluate(() => [...document.querySelectorAll('[data-row-qty], #bottle-returns')].map((el) => ({
+      value: el.value,
+      placeholder: el.placeholder,
+      type: el.type
+    })));
+  }
+  function allEmptyPlaceholders(rows) {
+    return rows.length > 0 && rows.every((r) => r.value === '' && r.placeholder === '0' && r.value !== '0' && r.type === 'text');
+  }
+  const restFields = await qtyFieldReport();
+  record('every quantity and Bottle Returns input is empty with placeholder 0 at rest', allEmptyPlaceholders(restFields), JSON.stringify(restFields));
+
+  await page.evaluate(() => {
+    document.querySelectorAll('[data-row-qty], #bottle-returns').forEach((el) => { el.value = '0'; });
+  });
+  await page.click('[data-row-qty="0"]');
+  const afterStuckZero = await qtyFieldReport();
+  const focused = await page.evaluate(() => {
+    const el = document.querySelector('[data-row-qty="0"]');
+    return { value: el.value, placeholder: el.placeholder, start: el.selectionStart, end: el.selectionEnd, active: document.activeElement === el };
+  });
+  record('click/focus clears a stuck 0 so the field is empty', focused.active && focused.value === '' && focused.placeholder === '0' && focused.start === 0 && focused.end === 0, JSON.stringify(focused));
+  record('focus sanitizes every quantity and Bottle Returns input', allEmptyPlaceholders(afterStuckZero), JSON.stringify(afterStuckZero));
+
+  await page.click('#bottle-returns');
+  const returnsFocus = await page.evaluate(() => {
+    const el = document.querySelector('#bottle-returns');
+    return { value: el.value, placeholder: el.placeholder, start: el.selectionStart, end: el.selectionEnd };
+  });
+  record('clicking Bottle Returns focuses an empty placeholder field', returnsFocus.value === '' && returnsFocus.placeholder === '0', JSON.stringify(returnsFocus));
+
   const qtyInput = page.locator('[data-row-qty="0"]');
   const qtyValue = await qtyInput.inputValue();
   const qtyPlaceholder = await qtyInput.getAttribute('placeholder');
@@ -116,10 +148,12 @@ try {
   const afterTypedGallon = await page.inputValue('#bottle-returns');
   record('typed 1-Gallon DI Water does not change auto bottle returns', afterTypedGallon === '-5', afterTypedGallon);
 
-  await qtyInput.fill('');
-  await qtyInput.blur();
-  const clearedValue = await qtyInput.inputValue();
-  const clearedPlaceholder = await qtyInput.getAttribute('placeholder');
+  await page.locator('[data-row-qty="0"]').click();
+  await page.keyboard.press('Control+A');
+  await page.keyboard.press('Backspace');
+  await page.locator('[data-row-qty="0"]').blur();
+  const clearedValue = await page.locator('[data-row-qty="0"]').inputValue();
+  const clearedPlaceholder = await page.locator('[data-row-qty="0"]').getAttribute('placeholder');
   record('clearing and blurring quantity keeps empty placeholder 0', clearedValue === '' && clearedPlaceholder === '0', 'value=' + JSON.stringify(clearedValue));
 
   await page.click('.product-row:nth-child(1) [data-action="row-inc"]');
@@ -153,8 +187,11 @@ try {
   const afterGallon = await page.inputValue('#bottle-returns');
   record('1-Gallon DI Water does not change auto bottle returns', afterGallon === '-2', afterGallon);
 
-  await page.fill('#bottle-returns', '-1');
-  await page.dispatchEvent('#bottle-returns', 'input');
+  await page.click('#bottle-returns');
+  await page.locator('#bottle-returns').evaluate((el) => {
+    el.value = '-1';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
   await page.click('.product-row:nth-child(1) [data-action="row-inc"]');
   const manual = await page.inputValue('#bottle-returns');
   record('manual bottle returns edit is respected', manual === '-1', manual);
@@ -269,6 +306,32 @@ try {
 
   record('zero console errors', consoleErrors.length === 0, consoleErrors.join(' | '));
   record('zero broken relative paths', failed.length === 0, failed.join(' | '));
+
+  const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const desk = await desktop.newPage();
+  await desk.goto(base, { waitUntil: 'networkidle' });
+  await desk.click('[data-action="load-sample"]');
+  await desk.click('.next-card [data-action="complete"]');
+  await desk.waitForSelector('[data-row-qty="0"]');
+  await desk.evaluate(() => {
+    document.querySelectorAll('[data-row-qty], #bottle-returns').forEach((el) => { el.value = '0'; });
+  });
+  await desk.click('[data-row-qty="0"]');
+  const deskFocus = await desk.evaluate(() => {
+    const fields = [...document.querySelectorAll('[data-row-qty], #bottle-returns')].map((el) => ({
+      value: el.value, placeholder: el.placeholder, type: el.type
+    }));
+    const el = document.querySelector('[data-row-qty="0"]');
+    return { fields, value: el.value, start: el.selectionStart, end: el.selectionEnd };
+  });
+  await desk.keyboard.type('5');
+  const deskTyped = await desk.inputValue('[data-row-qty="0"]');
+  record(
+    'desktop click focuses empty quantity field and typing 5 yields 5',
+    deskFocus.value === '' && deskFocus.start === 0 && deskFocus.end === 0 && deskTyped === '5' && deskFocus.fields.every((f) => f.placeholder === '0' && f.type === 'text' && f.value !== '0'),
+    JSON.stringify({ deskFocus, deskTyped })
+  );
+  await desktop.close();
 } catch (err) {
   record('browser QA run', false, String(err && err.stack || err));
 } finally {

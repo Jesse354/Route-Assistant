@@ -30,7 +30,7 @@ const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.j
 const { parseStopList } = await import('../src/importParser.js');
 const { optimizePendingStops } = await import('../src/optimize.js');
 const { parseVoiceMemo, scanManifestPhoto, AI_UNCONFIGURED_MESSAGE } = await import('../src/aiClient.js');
-const { parseQtyInput, qtyDisplayValue, normalizeQtyInputString } = await import('../src/qtyInput.js');
+const { parseQtyInput, qtyDisplayValue, normalizeQtyInputString, isBlankQtyValue } = await import('../src/qtyInput.js');
 const { toNumOrNull, normalizeState } = await import('../src/store.js');
 
 let passed = 0;
@@ -260,6 +260,9 @@ await check('quantity 0 is a placeholder and leading zeros never stick', () => {
   assert.equal(normalizeQtyInputString(''), '');
   assert.equal(parseQtyInput('-05', { allowNegative: true }), -5);
   assert.equal(normalizeQtyInputString('-05', { allowNegative: true }), '-5');
+  assert.equal(isBlankQtyValue('0'), true);
+  assert.equal(isBlankQtyValue(''), true);
+  assert.equal(isBlankQtyValue('5'), false);
 });
 
 await check('null and empty pay/lunch/returns are not coerced into configured zeros', () => {

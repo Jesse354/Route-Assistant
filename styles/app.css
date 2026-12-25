@@ -375,6 +375,11 @@ label { display: block; font-size: 0.82rem; font-weight: 650; margin: 10px 0 4px
   font-weight: 700;
   font-size: 1rem;
 }
+.qty-stepper input::placeholder {
+  color: var(--ink-muted);
+  font-weight: 600;
+  opacity: 0.7;
+}
 .remove-row-btn {
   min-width: 40px;
   min-height: 44px;
