@@ -371,6 +371,12 @@ label { display: block; font-size: 0.82rem; font-weight: 650; margin: 10px 0 4px
 .stop-actions { grid-column: 1 / -1; display: flex; gap: 8px; flex-wrap: wrap; }
 .stop-actions .btn { flex: 1; min-height: var(--tap-lg); }
 .stop-actions .btn.icon { flex: 0 0 auto; min-width: 48px; }
+a.btn { text-decoration: none; }
+.stop-actions .stop-navigate {
+  flex: 1 1 100%;
+  min-height: var(--tap-lg);
+  font-weight: 750;
+}
 
 /* Next stop hero */
 .next-card {

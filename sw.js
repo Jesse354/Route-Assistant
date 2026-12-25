@@ -1,4 +1,4 @@
-const CACHE_NAME = 'route-assistant-app-v2.6.0';
+const CACHE_NAME = 'route-assistant-app-v2.7.0';
 const APP_SHELL = [
   './',
   './index.html',
@@ -23,7 +23,8 @@ const APP_SHELL = [
   './src/pay.js',
   './src/productImport.js',
   './src/liveVoice.js',
-  './src/pcmCapture.worklet.js'
+  './src/pcmCapture.worklet.js',
+  './src/navigation.js'
 ];
 
 self.addEventListener('install', (event) => {

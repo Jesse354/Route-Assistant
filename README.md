@@ -10,6 +10,7 @@ AI proxy: [https://route-assistant.curtis-jesse22.workers.dev/](https://route-as
 ## Features
 
 - **Daily Route Order** — ordered stops with stop code, name, address, access notes, item tags, and Will Call. Add stops manually, paste/import a list, scan a paper manifest, reorder, and Optimize Order with OpenStreetMap + OSRM driving times (offline fallback included). Undo Optimize restores the previous order.
+- **Preferred navigation app** — Settings stores a per-account Navigate target (System Default, Google Maps, Apple Maps, Waze, CoPilot, Hammer, or Trucker Path). One tap on a stop opens that app with only the destination address or coordinates.
 - **Single-row product logger** — product dropdown plus quantity steppers on one row, with `+` to add more products. Defaults: 5-Gallon Purified Water, 5-Gallon DI Water, 3-Gallon Purified Water, 1-Gallon DI Water, 50lb Salt, 40lb Salt.
 - **Bottle returns** — tracked separately from delivered pieces. Eligible water except 1-Gallon DI Water auto-fills a negative return count; a manual edit on that stop is kept.
 - **Stop statuses** — Delivered, Attempted — Nothing Delivered, and Skipped, each counted in the daily summary and exports.
@@ -45,6 +46,7 @@ route-assistant/
 │   ├── optimize.js
 │   ├── xlsxExport.js
 │   ├── aiClient.js
+│   ├── navigation.js
 │   └── icons.js
 ├── workers/ai-proxy/
 ├── styles/app.css
