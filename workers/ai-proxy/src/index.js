@@ -1,0 +1,312 @@
+// Zero-retention Route Assistant AI proxy.
+// Never log request payloads, transcripts, photos, or API keys.
+
+const ALLOWED_GITHUB_ORIGIN = 'https://jesse354.github.io';
+const XAI_CHAT_URL = 'https://api.x.ai/v1/chat/completions';
+const DEFAULT_MODEL = 'grok-4.3';
+const DEFAULT_TIMEOUT_MS = 25000;
+const MAX_TRANSCRIPT_CHARS = 2000;
+const MAX_IMAGE_DATA_URL_CHARS = 2_400_000;
+
+function jsonResponse(body, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...extraHeaders
+    }
+  });
+}
+
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  if (origin === ALLOWED_GITHUB_ORIGIN) return true;
+  try {
+    const url = new URL(origin);
+    return url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+  } catch (_) {
+    return false;
+  }
+}
+
+function corsHeaders(request) {
+  const origin = request.headers.get('Origin') || '';
+  const headers = {
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin'
+  };
+  if (isAllowedOrigin(origin)) headers['Access-Control-Allow-Origin'] = origin;
+  return headers;
+}
+
+function withCors(response, request) {
+  const headers = new Headers(response.headers);
+  const cors = corsHeaders(request);
+  for (const [key, value] of Object.entries(cors)) headers.set(key, value);
+  return new Response(response.body, { status: response.status, headers });
+}
+
+function timeoutMs(env) {
+  const n = Number(env && env.XAI_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_TIMEOUT_MS;
+}
+
+function extractChatText(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  const content = payload.choices && payload.choices[0] && payload.choices[0].message
+    ? payload.choices[0].message.content
+    : '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((part) => (part && typeof part.text === 'string' ? part.text : '')).join('\n');
+  }
+  return '';
+}
+
+function parseModelJson(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+  const unfenced = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  try {
+    return JSON.parse(unfenced);
+  } catch (_) {}
+  const match = unfenced.match(/\{[\s\S]*\}/);
+  if (!match) return null;
+  try {
+    return JSON.parse(match[0]);
+  } catch (_) {
+    return null;
+  }
+}
+
+function clip(value, max) {
+  return String(value == null ? '' : value).trim().slice(0, max);
+}
+
+function validateImageDataUrl(value) {
+  const dataUrl = String(value || '');
+  if (!/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(dataUrl)) {
+    return { ok: false, error: 'Send a JPEG, PNG, or WebP photo as a data URL.' };
+  }
+  if (dataUrl.length > MAX_IMAGE_DATA_URL_CHARS) {
+    return { ok: false, error: 'That photo is too large. Try a closer, smaller picture.' };
+  }
+  return { ok: true, dataUrl };
+}
+
+async function callXai(env, messages, { json = true } = {}) {
+  if (!env.XAI_API_KEY) {
+    const err = new Error('UNCONFIGURED');
+    err.code = 'UNCONFIGURED';
+    throw err;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs(env));
+  let resp;
+  try {
+    resp = await fetch(XAI_CHAT_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${env.XAI_API_KEY}`
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: String(env.XAI_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL,
+        temperature: 0.1,
+        messages
+      })
+    });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      const timeoutErr = new Error('The AI request timed out.');
+      timeoutErr.code = 'TIMEOUT';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const payload = await resp.json().catch(() => null);
+  if (!resp.ok) {
+    const fail = new Error('Upstream AI request failed.');
+    fail.code = 'UPSTREAM';
+    fail.status = resp.status;
+    throw fail;
+  }
+  const text = extractChatText(payload);
+  if (!json) return text;
+  const parsed = parseModelJson(text);
+  if (!parsed) {
+    const fail = new Error('The AI response could not be read.');
+    fail.code = 'PARSE';
+    throw fail;
+  }
+  return parsed;
+}
+
+function unconfiguredResponse() {
+  return jsonResponse({
+    error: 'AI voice and manifest scan are not configured on this worker yet.',
+    code: 'UNCONFIGURED'
+  }, 503);
+}
+
+async function handleVoiceParse(request, env) {
+  if (!env.XAI_API_KEY) return unconfiguredResponse();
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return jsonResponse({ error: 'Request body must be JSON with a transcript.' }, 400);
+  }
+  const transcript = clip(body && body.transcript, MAX_TRANSCRIPT_CHARS);
+  if (!transcript) return jsonResponse({ error: 'transcript is required.' }, 400);
+
+  const currentStop = body && body.currentStop && typeof body.currentStop === 'object' ? body.currentStop : {};
+  const itemTypes = Array.isArray(body && body.itemTypes) ? body.itemTypes.slice(0, 20) : [];
+  const itemNames = itemTypes.map((t) => clip(t && (t.name || t), 80)).filter(Boolean);
+
+  try {
+    const parsed = await callXai(env, [
+      {
+        role: 'system',
+        content: 'You convert a delivery driver voice memo into a structured stop log. Reply with only strict JSON and no extra text. Never invent products that were not mentioned.'
+      },
+      {
+        role: 'user',
+        content: [
+          'Parse this driver voice memo for the current stop.',
+          `Transcript: ${transcript}`,
+          `Current stop code: ${clip(currentStop.code, 32)}`,
+          `Current stop name: ${clip(currentStop.name, 160)}`,
+          `Current stop address: ${clip(currentStop.address, 240)}`,
+          `Access notes: ${clip(currentStop.notes, 500)}`,
+          `Allowed product names: ${itemNames.join(', ') || 'none'}`,
+          'Return ONLY JSON with this shape:',
+          '{"action":"complete"|"attempted"|"skip"|"note","counts":{"<product name>": number},"bottleReturns": number|null,"logNote": string,"speak": string}',
+          'action complete means products were delivered. attempted means nothing was delivered. skip means skip the stop. note means keep the stop pending and only save a note.',
+          'counts keys must match allowed product names. bottleReturns is a negative integer when empty bottles were picked up, otherwise null.',
+          'speak is a short confirmation the phone can read aloud, including the logged result.'
+        ].join('\n')
+      }
+    ]);
+
+    const action = ['complete', 'attempted', 'skip', 'note'].includes(parsed.action) ? parsed.action : 'complete';
+    const counts = {};
+    if (parsed.counts && typeof parsed.counts === 'object') {
+      for (const [name, qty] of Object.entries(parsed.counts)) {
+        const n = Math.max(0, Math.floor(Number(qty) || 0));
+        if (n > 0) counts[clip(name, 80)] = n;
+      }
+    }
+    const bottleReturns = parsed.bottleReturns == null || parsed.bottleReturns === ''
+      ? null
+      : Math.trunc(Number(parsed.bottleReturns));
+    return jsonResponse({
+      action,
+      counts,
+      bottleReturns: Number.isFinite(bottleReturns) ? bottleReturns : null,
+      logNote: clip(parsed.logNote, 500),
+      speak: clip(parsed.speak, 400) || 'Stop logged.'
+    }, 200);
+  } catch (err) {
+    if (err && err.code === 'UNCONFIGURED') return unconfiguredResponse();
+    if (err && err.code === 'TIMEOUT') {
+      return jsonResponse({ error: 'Voice parse timed out. Try again.', code: 'TIMEOUT' }, 504);
+    }
+    return jsonResponse({ error: 'Could not parse that voice memo right now.', code: 'UPSTREAM' }, 502);
+  }
+}
+
+async function handleManifestScan(request, env) {
+  if (!env.XAI_API_KEY) return unconfiguredResponse();
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return jsonResponse({ error: 'Request body must be JSON with imageDataUrl.' }, 400);
+  }
+  const checked = validateImageDataUrl(body && body.imageDataUrl);
+  if (!checked.ok) return jsonResponse({ error: checked.error }, 400);
+
+  try {
+    const parsed = await callXai(env, [
+      {
+        role: 'system',
+        content: 'You extract delivery stops from a photo of a paper route manifest. Reply with only strict JSON and no extra text. Do not invent stops that are not visible.'
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: [
+              'Read this route manifest photo. It may be printed or handwritten.',
+              'If the photo is not a manifest or is too blurry, return {"unreadable":true}.',
+              'Otherwise return ONLY JSON with this shape:',
+              '{"stops":[{"code": string, "name": string, "address": string, "notes": string, "tags": [string]}]}',
+              'Keep original stop order. Use empty strings when a field is missing. tags may be empty.'
+            ].join(' ')
+          },
+          { type: 'image_url', image_url: { url: checked.dataUrl, detail: 'high' } }
+        ]
+      }
+    ]);
+
+    if (parsed && parsed.unreadable) {
+      return jsonResponse({ error: 'That photo was too hard to read. Try a clearer picture.', code: 'UNREADABLE' }, 422);
+    }
+    const stops = Array.isArray(parsed && parsed.stops) ? parsed.stops : [];
+    const clean = stops.slice(0, 80).map((s) => ({
+      code: clip(s && s.code, 32),
+      name: clip(s && s.name, 160),
+      address: clip(s && s.address, 240),
+      notes: clip(s && s.notes, 500),
+      tags: Array.isArray(s && s.tags) ? s.tags.map((t) => clip(t, 60)).filter(Boolean).slice(0, 8) : []
+    })).filter((s) => s.name || s.address);
+    if (!clean.length) {
+      return jsonResponse({ error: 'No stops were found on that photo. Try a clearer picture.', code: 'UNREADABLE' }, 422);
+    }
+    return jsonResponse({ stops: clean }, 200);
+  } catch (err) {
+    if (err && err.code === 'UNCONFIGURED') return unconfiguredResponse();
+    if (err && err.code === 'TIMEOUT') {
+      return jsonResponse({ error: 'Manifest scan timed out. Try again with a clearer photo.', code: 'TIMEOUT' }, 504);
+    }
+    return jsonResponse({ error: 'Could not scan that manifest photo right now.', code: 'UPSTREAM' }, 502);
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders(request) });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+
+    if (request.method === 'GET' && (path === '/health' || path === '/')) {
+      return withCors(jsonResponse({
+        ok: true,
+        service: 'route-assistant',
+        configured: Boolean(env && env.XAI_API_KEY)
+      }), request);
+    }
+
+    if (request.method === 'POST' && path === '/api/voice-parse') {
+      return withCors(await handleVoiceParse(request, env || {}), request);
+    }
+
+    if (request.method === 'POST' && path === '/api/manifest-scan') {
+      return withCors(await handleManifestScan(request, env || {}), request);
+    }
+
+    return withCors(jsonResponse({ error: 'Use GET /health, POST /api/voice-parse, or POST /api/manifest-scan.' }, 404), request);
+  }
+};

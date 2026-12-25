@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https://route-assistant.curtis-jesse22.workers.dev https://nominatim.openstreetmap.org https://router.project-osrm.org; media-src 'self' blob: mediastream:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'" />
+  <meta name="theme-color" content="#1F4E79" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="description" content="Route Assistant — offline-first daily route order, delivery logging, and reminders for delivery drivers." />
+  <title>Route Assistant</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/favicon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./styles/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-title">
+      <h1>Route Assistant</h1>
+      <span id="topbar-sub" class="topbar-sub"></span>
+    </div>
+    <div class="topbar-actions">
+      <span id="net-status" class="status-pill">Offline-Ready</span>
+      <button type="button" class="btn ghost sm icon" id="lock-now-btn" data-action="lock-now" aria-label="Lock app" hidden></button>
+    </div>
+  </header>
+
+  <div id="reminder-banner" class="reminder-banner" hidden></div>
+
+  <main id="app-view" aria-live="polite"></main>
+
+  <nav class="bottom-nav" aria-label="Primary navigation">
+    <button class="nav-btn active" data-tab="route"><span class="nav-icon" data-icon="route" aria-hidden="true"></span><span>Route</span></button>
+    <button class="nav-btn" data-tab="history"><span class="nav-icon" data-icon="history" aria-hidden="true"></span><span>History</span></button>
+    <button class="nav-btn" data-tab="reminders"><span class="nav-icon" data-icon="reminders" aria-hidden="true"></span><span>Reminders</span><span class="nav-badge" id="nav-reminder-badge" hidden>0</span></button>
+    <button class="nav-btn" data-tab="settings"><span class="nav-icon" data-icon="settings" aria-hidden="true"></span><span>Settings</span></button>
+  </nav>
+
+  <button type="button" id="voice-fab" class="voice-fab" data-action="voice-memo" aria-label="Voice memo"></button>
+  <div id="voice-status-bar" class="voice-status-bar" hidden role="status"></div>
+
+  <input id="manifest-camera-fallback" type="file" accept="image/*" capture="environment" hidden />
+  <input id="manifest-upload-input" type="file" accept="image/*" hidden />
+
+  <div id="sheet-root"></div>
+  <div id="lock-root"></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>

@@ -1,1 +1,79 @@
-# Route-Assistant
+# Route Assistant
+
+**Your day's stops, in order. Log each delivery. Never miss a reminder.**
+
+Route Assistant is a mobile-first, offline-first route helper for delivery drivers. It is a zero-build Progressive Web App (plain HTML/CSS/JavaScript ES modules) that can later be wrapped with Capacitor.
+
+Live PWA: [https://jesse354.github.io/Route-Assistant/](https://jesse354.github.io/Route-Assistant/)  
+AI proxy: [https://route-assistant.curtis-jesse22.workers.dev/](https://route-assistant.curtis-jesse22.workers.dev/)
+
+## Features
+
+- **Daily Route Order** — ordered stops with stop code, name, address, access notes, item tags, and Will Call. Add stops manually, paste/import a list, scan a paper manifest, reorder, and Optimize Order with OpenStreetMap + OSRM driving times (offline fallback included). Undo Optimize restores the previous order.
+- **Single-row product logger** — product dropdown plus quantity steppers on one row, with `+` to add more products. Defaults: 5-Gallon Purified Water, 5-Gallon DI Water, 3-Gallon Purified Water, 1-Gallon DI Water, 50lb Salt, 40lb Salt.
+- **Bottle returns** — tracked separately from delivered pieces. Eligible water except 1-Gallon DI Water auto-fills a negative return count; a manual edit on that stop is kept.
+- **Stop statuses** — Delivered, Attempted — Nothing Delivered, and Skipped, each counted in the daily summary and exports.
+- **Daily `.xlsx` and CSV export** — client-side, offline, with item columns, bottle returns, totals, and optional generic shift/pay fields from Settings.
+- **Voice memo** — one tap, 2.0-second silence auto-stop, parse through the Worker, log the stop, and speak confirmation plus the next stop.
+- **Manifest scan** — **Take Photo** opens an in-app camera viewfinder with Snap Photo. **Upload Photo** picks an existing image. If the camera is unavailable, Take Photo falls back to the device camera picker.
+- **Reminders** — Start of Day, On Return / Unload, Clock-Out, and Custom.
+- **Security** — AES-256-GCM encrypted local storage, optional PIN lock, auto-lock, privacy blur, and Wipe All Data.
+- **Offline** — service worker uses network-first caching with versioned caches so updates deploy reliably. Relative paths work at `/` and at `/Route-Assistant/`.
+
+## Privacy
+
+The app starts empty. **Load Sample Route** adds clearly fictional stops such as Oak St Bakery, 120 Oak St. Customer data stays encrypted on the device. The xAI API key lives only on the Cloudflare Worker.
+
+Voice memo and manifest scan turn on once the server key is added. Everything else works offline.
+
+## Project Structure
+
+```text
+route-assistant/
+├── index.html
+├── manifest.json
+├── manifest.webmanifest
+├── sw.js
+├── src/
+│   ├── app.js
+│   ├── store.js
+│   ├── crypto.js
+│   ├── importParser.js
+│   ├── optimize.js
+│   ├── xlsxExport.js
+│   ├── aiClient.js
+│   └── icons.js
+├── workers/ai-proxy/
+├── styles/app.css
+├── icons/
+└── tests/
+```
+
+## Run Locally
+
+```bash
+python3 -m http.server 8080
+```
+
+Open `http://localhost:8080`. Service workers need http/https, not `file://`.
+
+```bash
+npm test
+```
+
+## GitHub Pages
+
+The workflow in `.github/workflows/pages.yml` publishes the static app from `main` to `https://jesse354.github.io/Route-Assistant/`. All asset paths are relative (`./...`).
+
+## Cloudflare Worker
+
+See `workers/ai-proxy/README.md`. Deploy with Wrangler, then set `XAI_API_KEY` as a Worker secret. The PWA calls the Worker in the background and does not expose a Worker URL field in Settings.
+
+## Package with Capacitor (later)
+
+```bash
+npm install @capacitor/core @capacitor/cli
+npx cap add android
+npx cap add ios
+npx cap sync
+```

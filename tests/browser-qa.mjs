@@ -1,0 +1,236 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const prefix = '/Route-Assistant';
+
+const mime = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png'
+};
+
+function startServer() {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (!url.pathname.startsWith(prefix + '/') && url.pathname !== prefix) {
+      res.writeHead(404); res.end('not found'); return;
+    }
+    let rel = url.pathname.slice(prefix.length) || '/';
+    if (rel === '/') rel = '/index.html';
+    const file = path.join(root, rel);
+    if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+      res.writeHead(404); res.end('missing'); return;
+    }
+    res.writeHead(200, { 'Content-Type': mime[path.extname(file)] || 'application/octet-stream' });
+    fs.createReadStream(file).pipe(res);
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+}
+
+const server = await startServer();
+const { port } = server.address();
+const base = `http://127.0.0.1:${port}${prefix}/`;
+
+const browser = await chromium.launch({
+  executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome',
+  args: ['--no-sandbox', '--disable-gpu']
+});
+const context = await browser.newContext({
+  viewport: { width: 390, height: 844 },
+  isMobile: true,
+  hasTouch: true
+});
+const page = await context.newPage();
+const consoleErrors = [];
+const failed = [];
+page.on('console', (msg) => {
+  if (msg.type() === 'error') consoleErrors.push(msg.text());
+});
+page.on('pageerror', (err) => consoleErrors.push(String(err)));
+page.on('requestfailed', (req) => failed.push(req.url() + ' ' + req.failure()?.errorText));
+page.on('response', (res) => {
+  if (res.status() >= 400 && res.url().startsWith(base.slice(0, -1))) failed.push(res.status() + ' ' + res.url());
+});
+
+const results = [];
+function record(name, ok, detail = '') {
+  results.push({ name, ok, detail });
+  console.log((ok ? 'ok  ' : 'FAIL  ') + name + (detail ? ' — ' + detail : ''));
+}
+
+try {
+  await page.goto(base, { waitUntil: 'networkidle' });
+  await page.waitForSelector('#app-view');
+
+  const empty = await page.locator('text=No stops yet').count();
+  const sampleBtn = await page.locator('[data-action="load-sample"]').count();
+  record('empty start with Load Sample Route', empty > 0 && sampleBtn > 0);
+
+  await page.click('[data-action="load-sample"]');
+  await page.waitForSelector('.stop');
+  const stopCount = await page.locator('.stop').count();
+  record('Load Sample Route adds fictional stops', stopCount >= 7, String(stopCount) + ' stops');
+
+  await page.locator('.next-card [data-action="complete"]').click();
+  await page.waitForSelector('.product-row');
+  const rows = await page.locator('.product-row').count();
+  const dropdown = await page.locator('.product-select').count();
+  const stepper = await page.locator('.qty-stepper').count();
+  const addBtn = await page.locator('[data-action="add-product-row"]').count();
+  record('single-row product logger', rows === 1 && dropdown === 1 && stepper >= 1 && addBtn === 1);
+
+  const options = await page.locator('.product-select option').allTextContents();
+  const expected = ['5-Gallon Purified Water', '5-Gallon DI Water', '3-Gallon Purified Water', '1-Gallon DI Water', '50lb Salt', '40lb Salt'];
+  record('default product dropdown options', expected.every((name) => options.includes(name)), options.join(', '));
+
+  await page.selectOption('.product-select', 'it_5g_purified');
+  await page.click('[data-action="row-inc"]');
+  await page.click('[data-action="row-inc"]');
+  const autoReturns = await page.inputValue('#bottle-returns');
+  record('bottle returns auto-default for eligible water', autoReturns === '-2', autoReturns);
+
+  await page.click('[data-action="add-product-row"]');
+  await page.selectOption('.product-row:nth-child(2) .product-select', 'it_1g_di');
+  await page.click('.product-row:nth-child(2) [data-action="row-inc"]');
+  const afterGallon = await page.inputValue('#bottle-returns');
+  record('1-Gallon DI Water does not change auto bottle returns', afterGallon === '-2', afterGallon);
+
+  await page.fill('#bottle-returns', '-1');
+  await page.dispatchEvent('#bottle-returns', 'input');
+  await page.click('.product-row:nth-child(1) [data-action="row-inc"]');
+  const manual = await page.inputValue('#bottle-returns');
+  record('manual bottle returns edit is respected', manual === '-1', manual);
+
+  await page.fill('#c-note', 'closed');
+  await page.focus('#c-note');
+  await page.keyboard.press('Enter');
+  const noteVal = await page.inputValue('#c-note');
+  const stillOpen = await page.locator('[data-action="save-complete"]').count();
+  const activeId = await page.evaluate(() => document.activeElement && document.activeElement.id);
+  record('Notes Enter keeps text, blurs, does not complete', noteVal === 'closed' && stillOpen === 1 && activeId !== 'c-note', 'active=' + activeId);
+
+  await page.click('[data-action="close-sheet"]');
+  await page.locator('.next-card [data-action="attempted"]').click();
+  await page.waitForSelector('[data-action="save-attempted"]');
+  await page.fill('#c-note', 'closed');
+  await page.click('[data-action="save-attempted"]');
+  await page.waitForSelector('.badge.attempted');
+  const attemptedBadge = await page.locator('.badge.attempted').count();
+  const summaryAttempted = await page.locator('.stat span', { hasText: 'Attempted' }).count();
+  record('Attempted — Nothing Delivered status', attemptedBadge > 0 && summaryAttempted > 0);
+
+  await page.click('[data-tab="settings"]');
+  page.once('dialog', async (dialog) => { await dialog.accept('2468'); });
+  await page.click('[data-action="set-pin"]');
+  await page.waitForTimeout(300);
+  await page.click('[data-action="lock-now"]');
+  await page.waitForSelector('.lock-screen');
+  const lockCopy = await page.locator('.lock-screen').innerText();
+  record('PIN lock screen', lockCopy.includes('Enter your PIN to unlock route data.'));
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  const blurred = await page.evaluate(() => document.body.classList.contains('privacy-blur'));
+  record('privacy blur when backgrounded/locked', blurred);
+
+  for (const key of ['2', '4', '6', '8', 'OK']) {
+    await page.click(`.pin-key[data-key="${key}"]`);
+  }
+  await page.waitForSelector('.lock-screen', { state: 'detached', timeout: 8000 });
+  record('PIN unlock restores route data', (await page.locator('.lock-screen').count()) === 0);
+
+  await page.click('[data-tab="route"]');
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="take-manifest-photo"]');
+  const takePhoto = await page.locator('[data-action="take-manifest-photo"]').innerText();
+  const uploadPhoto = await page.locator('[data-action="upload-manifest-photo"]').innerText();
+  const uploadCapture = await page.getAttribute('#manifest-upload-input', 'capture');
+  const fallbackCapture = await page.getAttribute('#manifest-camera-fallback', 'capture');
+  const fallbackAccept = await page.getAttribute('#manifest-camera-fallback', 'accept');
+  record(
+    'Take Photo and Upload Photo are separate actions',
+    takePhoto.includes('Take Photo') && uploadPhoto.includes('Upload Photo') && uploadCapture == null && fallbackCapture === 'environment' && fallbackAccept === 'image/*'
+  );
+
+  await page.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 240;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, 320, 240);
+    const stream = canvas.captureStream(5);
+    window.__qaStream = stream;
+    navigator.mediaDevices.getUserMedia = async (constraints) => {
+      window.__qaConstraints = constraints;
+      return stream;
+    };
+  });
+  await page.click('[data-action="take-manifest-photo"]');
+  await page.waitForSelector('#manifest-camera-video');
+  const snapVisible = await page.locator('[data-action="snap-manifest-photo"]').count();
+  const constraints = await page.evaluate(() => window.__qaConstraints);
+  record(
+    'Take Photo opens in-app camera viewfinder',
+    snapVisible === 1 && constraints && constraints.audio === false && constraints.video && constraints.video.facingMode && constraints.video.facingMode.ideal === 'environment'
+  );
+  await page.click('[data-action="cancel-camera"]');
+  const tracksStopped = await page.evaluate(() => window.__qaStream.getTracks().every((t) => t.readyState === 'ended'));
+  record('Cancel stops camera tracks', tracksStopped);
+
+  await page.evaluate(() => {
+    navigator.mediaDevices.getUserMedia = async () => { throw new Error('denied'); };
+  });
+  const fallbackClicked = page.waitForEvent('filechooser', { timeout: 3000 }).then(() => true).catch(() => false);
+  await page.click('[data-action="take-manifest-photo"]');
+  record('Take Photo falls back to camera file input when getUserMedia fails', await fallbackClicked);
+
+  await page.click('[data-action="close-sheet"]');
+  await page.click('[data-tab="settings"]');
+  page.once('dialog', async (dialog) => { await dialog.accept(); });
+  await page.click('[data-action="wipe-all"]');
+  await page.waitForTimeout(400);
+  await page.click('[data-tab="route"]');
+  const wiped = await page.locator('text=No stops yet').count();
+  record('Wipe All Data returns to empty start', wiped > 0);
+
+  const rel = await page.evaluate(() => ({
+    manifest: document.querySelector('link[rel="manifest"]').getAttribute('href'),
+    css: document.querySelector('link[rel="stylesheet"]').getAttribute('href'),
+    script: document.querySelector('script[type="module"]').getAttribute('src')
+  }));
+  record('relative asset paths', rel.manifest.startsWith('./') && rel.css.startsWith('./') && rel.script.startsWith('./'));
+
+  const sw = await page.evaluate(async () => {
+    const reg = await navigator.serviceWorker.getRegistration();
+    return reg ? reg.active && reg.active.scriptURL : '';
+  });
+  record('service worker registered under subpath', String(sw).includes('/Route-Assistant/sw.js'), sw);
+
+  record('zero console errors', consoleErrors.length === 0, consoleErrors.join(' | '));
+  record('zero broken relative paths', failed.length === 0, failed.join(' | '));
+} catch (err) {
+  record('browser QA run', false, String(err && err.stack || err));
+} finally {
+  await browser.close();
+  server.close();
+}
+
+const failedChecks = results.filter((r) => !r.ok);
+console.log('\n' + (results.length - failedChecks.length) + '/' + results.length + ' browser checks passed');
+if (failedChecks.length) {
+  process.exitCode = 1;
+}
