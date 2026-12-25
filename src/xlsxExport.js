@@ -1,8 +1,9 @@
 // Zero-dependency offline client-side daily delivery spreadsheet (.xlsx & .csv) builder.
-// Generates a valid OOXML workbook with styled headers, SUM formulas, bottle returns,
-// and an optional generic shift & pay summary.
+// stopNumber is always written as an explicit text cell so Excel never coerces IDs to dates.
 
 import { STOP_STATUS_LABELS, sumDeliveredPieces, toNumOrNull } from './store.js';
+import { productLabel, stopNumberOf, customerNameOf, returnsEnabled } from './profile.js';
+import { computeDayEarnings } from './pay.js';
 
 function xmlEsc(v) {
   return String(v == null ? '' : v)
@@ -31,32 +32,33 @@ function fmtClock(iso) {
   return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
-function computeShiftSummary(day, settings) {
-  const pt = (day && day.phaseTimes) || {};
-  const startIso = pt.started || null;
-  const returnIso = pt.returned || null;
-  const endIso = pt.clockedout || null;
-  const pay = (settings && settings.pay) || {};
-  const dayLunch = day ? toNumOrNull(day.lunchMinutes) : null;
-  const defaultLunch = toNumOrNull(pay.defaultLunchMinutes);
-  const lunchMin = dayLunch != null
-    ? Math.max(0, Math.floor(dayLunch))
-    : (defaultLunch != null ? Math.max(0, Math.floor(defaultLunch)) : 0);
+function profileOf(state) {
+  return (state && state.profile) || {};
+}
 
-  let totalHours = null;
-  if (startIso && endIso) {
-    const ms = new Date(endIso).getTime() - new Date(startIso).getTime() - lunchMin * 60000;
-    if (Number.isFinite(ms) && ms > 0) totalHours = Math.round((ms / 3600000) * 100) / 100;
-  }
-  return {
-    startIso,
-    returnIso,
-    endIso,
-    lunchMin,
-    totalHours,
-    hourlyRate: toNumOrNull(pay.hourlyRate),
-    pieceRate: toNumOrNull(pay.pieceRate)
-  };
+function settingsOf(state) {
+  return (state && state.settings) || {};
+}
+
+function useProducts(state) {
+  const flag = profileOf(state).useProductSpecifics;
+  if (flag === false) return false;
+  if (flag === true) return true;
+  return Array.isArray(settingsOf(state).itemTypes) && settingsOf(state).itemTypes.length > 0;
+}
+
+function itemTypesOf(state) {
+  if (!useProducts(state)) return [];
+  return (settingsOf(state).itemTypes) || [];
+}
+
+function returnsItems(state) {
+  return itemTypesOf(state).filter((t) => t && (t.trackReturns === true || t.autoReturnBottle === true));
+}
+
+function clientTitle(state, dateLabel) {
+  const name = profileOf(state).clientName || 'Route Assistant';
+  return name + ' — Daily Delivery Log (' + dateLabel + ')';
 }
 
 // ---------------- Minimal STORE ZIP Builder (CRC-32) ----------------
@@ -93,7 +95,7 @@ function buildZip(entries) {
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0, true);
-    lv.setUint16(8, 0, true); // STORE
+    lv.setUint16(8, 0, true);
     lv.setUint16(10, 0, true);
     lv.setUint16(12, 0x5921, true);
     lv.setUint32(14, crc, true);
@@ -165,168 +167,8 @@ function cellFormula(ref, formula, cachedVal, style = 0) {
   return `<c r="${ref}"${sAttr}><f>${xmlEsc(formula)}</f><v>${Number(cachedVal) || 0}</v></c>`;
 }
 
-/**
- * Build a formatted daily delivery `.xlsx` workbook as a Uint8Array.
- * @param {object} day - Day object from Store.getDay(date)
- * @param {object} state - Full Store.get() state
- * @returns {Uint8Array}
- */
-export function buildDailyXlsxBytes(day, state) {
-  const itemTypes = (state && state.settings && state.settings.itemTypes) || [];
-  const stops = (day && Array.isArray(day.stops)) ? day.stops : [];
-  const dateLabel = (day && day.date) || 'Daily Log';
-
-  const headers = [
-    'Stop Code',
-    'Customer / Location',
-    'Address',
-    ...itemTypes.map((t) => t.name),
-    'Bottle Returns',
-    'Total Pieces',
-    'Clock Time',
-    'Status',
-    'Notes'
-  ];
-
-  const colWidths = [
-    12, 26, 32,
-    ...itemTypes.map((t) => Math.max(14, Math.min(24, t.name.length + 3))),
-    15, 14, 13, 28, 34
-  ];
-
-  const rowsXml = [];
-  // Row 1: Title
-  rowsXml.push(`<row r="1">${cellStr('A1', `Route Assistant — Daily Delivery Log (${dateLabel})`, 3)}</row>`);
-
-  // Row 3: Header
-  const headerCells = headers.map((h, i) => cellStr(`${colLetter(i)}3`, h, 1)).join('');
-  rowsXml.push(`<row r="3">${headerCells}</row>`);
-
-  const firstDataRow = 4;
-  const colSums = itemTypes.map(() => 0);
-  let totalReturns = 0;
-  let totalPiecesAll = 0;
-
-  stops.forEach((s, idx) => {
-    const r = firstDataRow + idx;
-    const cells = [];
-    cells.push(cellStr(`A${r}`, s.code || ''));
-    cells.push(cellStr(`B${r}`, s.name || ''));
-    cells.push(cellStr(`C${r}`, s.address || ''));
-
-    const counts = (s.counts && typeof s.counts === 'object') ? s.counts : {};
-    itemTypes.forEach((t, ti) => {
-      const qty = Math.max(0, Math.floor(Number(counts[t.id]) || 0));
-      colSums[ti] += qty;
-      cells.push(cellNum(`${colLetter(3 + ti)}${r}`, qty));
-    });
-
-    const retColIdx = 3 + itemTypes.length;
-    const pcsColIdx = retColIdx + 1;
-    const returnsNum = toNumOrNull(s.bottleReturns);
-    const returnsVal = returnsNum == null ? 0 : Math.trunc(returnsNum);
-    const pieces = sumDeliveredPieces(counts, itemTypes);
-    totalReturns += returnsVal;
-    totalPiecesAll += pieces;
-
-    cells.push(cellNum(`${colLetter(retColIdx)}${r}`, returnsVal));
-    cells.push(cellNum(`${colLetter(pcsColIdx)}${r}`, pieces));
-    cells.push(cellStr(`${colLetter(pcsColIdx + 1)}${r}`, fmtClock(s.statusAt)));
-    cells.push(cellStr(`${colLetter(pcsColIdx + 2)}${r}`, STOP_STATUS_LABELS[s.status] || s.status || 'Pending'));
-    const combinedNote = [s.logNote, s.notes].filter(Boolean).join(' | ');
-    cells.push(cellStr(`${colLetter(pcsColIdx + 3)}${r}`, combinedNote));
-
-    rowsXml.push(`<row r="${r}">${cells.join('')}</row>`);
-  });
-
-  // Totals row
-  const lastDataRow = firstDataRow + stops.length - 1;
-  const totalsRow = Math.max(firstDataRow, lastDataRow + 1);
-  const totCells = [
-    cellStr(`A${totalsRow}`, 'TOTALS', 2),
-    cellStr(`B${totalsRow}`, `${stops.length} stops`, 2),
-    cellStr(`C${totalsRow}`, '', 2)
-  ];
-  itemTypes.forEach((_, ti) => {
-    const col = colLetter(3 + ti);
-    const ref = `${col}${totalsRow}`;
-    if (stops.length > 0) {
-      totCells.push(cellFormula(ref, `SUM(${col}${firstDataRow}:${col}${lastDataRow})`, colSums[ti], 2));
-    } else {
-      totCells.push(cellNum(ref, 0, 2));
-    }
-  });
-  const retCol = colLetter(3 + itemTypes.length);
-  const pcsCol = colLetter(4 + itemTypes.length);
-  if (stops.length > 0) {
-    totCells.push(cellFormula(`${retCol}${totalsRow}`, `SUM(${retCol}${firstDataRow}:${retCol}${lastDataRow})`, totalReturns, 2));
-    totCells.push(cellFormula(`${pcsCol}${totalsRow}`, `SUM(${pcsCol}${firstDataRow}:${pcsCol}${lastDataRow})`, totalPiecesAll, 2));
-  } else {
-    totCells.push(cellNum(`${retCol}${totalsRow}`, 0, 2));
-    totCells.push(cellNum(`${pcsCol}${totalsRow}`, 0, 2));
-  }
-  const doneCount = stops.filter((s) => s.status === 'done').length;
-  const attCount = stops.filter((s) => s.status === 'attempted').length;
-  const skipCount = stops.filter((s) => s.status === 'skipped').length;
-  totCells.push(cellStr(`${colLetter(5 + itemTypes.length)}${totalsRow}`, '', 2));
-  totCells.push(cellStr(`${colLetter(6 + itemTypes.length)}${totalsRow}`, `${doneCount} delivered, ${attCount} attempted, ${skipCount} skipped`, 2));
-  totCells.push(cellStr(`${colLetter(7 + itemTypes.length)}${totalsRow}`, '', 2));
-  rowsXml.push(`<row r="${totalsRow}">${totCells.join('')}</row>`);
-
-  // Optional Shift & Pay Summary section
-  const shift = computeShiftSummary(day, state && state.settings);
-  const hasShift = !!(shift.startIso || shift.returnIso || shift.endIso || shift.hourlyRate != null || shift.pieceRate != null);
-  if (hasShift) {
-    let sr = totalsRow + 2;
-    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Shift & Pay Summary', 3)}</row>`);
-    sr++;
-    if (shift.startIso) {
-      rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Clock-In')}${cellStr(`B${sr}`, fmtClock(shift.startIso))}</row>`);
-      sr++;
-    }
-    if (shift.returnIso) {
-      rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Return / Unload')}${cellStr(`B${sr}`, fmtClock(shift.returnIso))}</row>`);
-      sr++;
-    }
-    if (shift.endIso) {
-      rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Clock-Out')}${cellStr(`B${sr}`, fmtClock(shift.endIso))}</row>`);
-      sr++;
-    }
-    if (shift.lunchMin > 0) {
-      rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Lunch (min)')}${cellNum(`B${sr}`, shift.lunchMin)}</row>`);
-      sr++;
-    }
-    if (shift.totalHours != null) {
-      rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Total Hours')}${cellNum(`B${sr}`, shift.totalHours)}</row>`);
-      sr++;
-    }
-    let estTotal = 0;
-    if (shift.hourlyRate != null && shift.totalHours != null) {
-      const hourlyPay = Math.round(shift.hourlyRate * shift.totalHours * 100) / 100;
-      estTotal += hourlyPay;
-      rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, `Hourly Pay ($${shift.hourlyRate.toFixed(2)}/hr)`)}${cellNum(`B${sr}`, hourlyPay, 4)}</row>`);
-      sr++;
-    }
-    if (shift.pieceRate != null) {
-      const piecePay = Math.round(shift.pieceRate * totalPiecesAll * 100) / 100;
-      estTotal += piecePay;
-      rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, `Piece Pay ($${shift.pieceRate.toFixed(2)}/pc)`)}${cellNum(`B${sr}`, piecePay, 4)}</row>`);
-      sr++;
-    }
-    if ((shift.hourlyRate != null && shift.totalHours != null) || shift.pieceRate != null) {
-      rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Estimated Total Pay', 2)}${cellNum(`B${sr}`, Math.round(estTotal * 100) / 100, 4)}</row>`);
-    }
-  }
-
-  const colsXml = `<cols>${colWidths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols>`;
-
-  const sheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  ${colsXml}
-  <sheetData>${rowsXml.join('')}</sheetData>
-</worksheet>`;
-
-  const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+function stylesXml() {
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <fonts count="2">
     <font><sz val="11"/><name val="Calibri"/></font>
@@ -353,6 +195,193 @@ export function buildDailyXlsxBytes(day, state) {
   </cellXfs>
   <numFmts count="1"><numFmt numFmtId="164" formatCode="$#,##0.00"/></numFmts>
 </styleSheet>`;
+}
+
+function sheetXml(rowsXml, colWidths) {
+  const colsXml = `<cols>${colWidths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols>`;
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  ${colsXml}
+  <sheetData>${rowsXml.join('')}</sheetData>
+</worksheet>`;
+}
+
+function buildLogSheet(day, state) {
+  const itemTypes = itemTypesOf(state);
+  const retItems = returnsItems(state);
+  const productsOn = useProducts(state);
+  const mode = profileOf(state).productDisplayMode || 'names';
+  const stops = (day && Array.isArray(day.stops)) ? day.stops : [];
+  const dateLabel = (day && day.date) || 'Daily Log';
+
+  const headers = [
+    'Stop Number',
+    'Customer Name',
+    'Address',
+    ...(productsOn ? itemTypes.map((t) => productLabel(t, mode)) : []),
+    ...(productsOn ? retItems.map((t) => productLabel(t, mode) + ' Returns') : []),
+    ...(productsOn && returnsEnabled(itemTypes) ? ['Bottle Returns'] : []),
+    ...(productsOn ? ['Total Pieces'] : []),
+    'Clock Time',
+    'Status',
+    'Notes'
+  ];
+
+  const colWidths = [
+    16, 26, 36,
+    ...(productsOn ? itemTypes.map((t) => Math.max(14, Math.min(28, productLabel(t, mode).length + 3))) : []),
+    ...(productsOn ? retItems.map(() => 16) : []),
+    ...(productsOn && returnsEnabled(itemTypes) ? [15] : []),
+    ...(productsOn ? [14] : []),
+    13, 28, 34
+  ];
+
+  const rowsXml = [];
+  rowsXml.push(`<row r="1">${cellStr('A1', clientTitle(state, dateLabel), 3)}</row>`);
+  const headerCells = headers.map((h, i) => cellStr(`${colLetter(i)}3`, h, 1)).join('');
+  rowsXml.push(`<row r="3">${headerCells}</row>`);
+
+  const firstDataRow = 4;
+  const colSums = itemTypes.map(() => 0);
+  const retSums = retItems.map(() => 0);
+  let totalReturns = 0;
+  let totalPiecesAll = 0;
+  const productStart = 3;
+  const retStart = productStart + itemTypes.length;
+  const bottleCol = retStart + retItems.length;
+  const piecesCol = bottleCol + (productsOn && returnsEnabled(itemTypes) ? 1 : 0);
+  const clockCol = productsOn ? piecesCol + 1 : 3;
+  const statusCol = clockCol + 1;
+  const notesCol = statusCol + 1;
+
+  stops.forEach((s, idx) => {
+    const r = firstDataRow + idx;
+    const cells = [];
+    cells.push(cellStr(`A${r}`, stopNumberOf(s)));
+    cells.push(cellStr(`B${r}`, customerNameOf(s)));
+    cells.push(cellStr(`C${r}`, s.address || ''));
+
+    const counts = (s.counts && typeof s.counts === 'object') ? s.counts : {};
+    if (productsOn) {
+      itemTypes.forEach((t, ti) => {
+        const qty = Math.max(0, Math.floor(Number(counts[t.id]) || 0));
+        colSums[ti] += qty;
+        cells.push(cellNum(`${colLetter(productStart + ti)}${r}`, qty));
+      });
+      retItems.forEach((t, ti) => {
+        const qty = Math.max(0, Math.floor(Number(counts[t.id]) || 0));
+        const retVal = (t.trackReturns || t.autoReturnBottle) && s.status === 'done' ? -qty : 0;
+        retSums[ti] += retVal;
+        cells.push(cellNum(`${colLetter(retStart + ti)}${r}`, retVal));
+      });
+      if (returnsEnabled(itemTypes)) {
+        const returnsNum = toNumOrNull(s.bottleReturns);
+        const returnsVal = returnsNum == null ? 0 : Math.trunc(returnsNum);
+        totalReturns += returnsVal;
+        cells.push(cellNum(`${colLetter(bottleCol)}${r}`, returnsVal));
+      }
+      const pieces = sumDeliveredPieces(counts, itemTypes);
+      totalPiecesAll += pieces;
+      cells.push(cellNum(`${colLetter(piecesCol)}${r}`, pieces));
+    }
+    cells.push(cellStr(`${colLetter(clockCol)}${r}`, fmtClock(s.statusAt)));
+    cells.push(cellStr(`${colLetter(statusCol)}${r}`, STOP_STATUS_LABELS[s.status] || s.status || 'Pending'));
+    const combinedNote = [s.logNote, s.notes].filter(Boolean).join(' | ');
+    cells.push(cellStr(`${colLetter(notesCol)}${r}`, combinedNote));
+    rowsXml.push(`<row r="${r}">${cells.join('')}</row>`);
+  });
+
+  const lastDataRow = firstDataRow + stops.length - 1;
+  const totalsRow = Math.max(firstDataRow, lastDataRow + 1);
+  const totCells = [
+    cellStr(`A${totalsRow}`, 'TOTALS', 2),
+    cellStr(`B${totalsRow}`, `${stops.length} stops`, 2),
+    cellStr(`C${totalsRow}`, '', 2)
+  ];
+  if (productsOn) {
+    itemTypes.forEach((_, ti) => {
+      const col = colLetter(productStart + ti);
+      const ref = `${col}${totalsRow}`;
+      if (stops.length > 0) totCells.push(cellFormula(ref, `SUM(${col}${firstDataRow}:${col}${lastDataRow})`, colSums[ti], 2));
+      else totCells.push(cellNum(ref, 0, 2));
+    });
+    retItems.forEach((_, ti) => {
+      const col = colLetter(retStart + ti);
+      const ref = `${col}${totalsRow}`;
+      if (stops.length > 0) totCells.push(cellFormula(ref, `SUM(${col}${firstDataRow}:${col}${lastDataRow})`, retSums[ti], 2));
+      else totCells.push(cellNum(ref, 0, 2));
+    });
+    if (returnsEnabled(itemTypes)) {
+      const col = colLetter(bottleCol);
+      if (stops.length > 0) totCells.push(cellFormula(`${col}${totalsRow}`, `SUM(${col}${firstDataRow}:${col}${lastDataRow})`, totalReturns, 2));
+      else totCells.push(cellNum(`${col}${totalsRow}`, 0, 2));
+    }
+    const col = colLetter(piecesCol);
+    if (stops.length > 0) totCells.push(cellFormula(`${col}${totalsRow}`, `SUM(${col}${firstDataRow}:${col}${lastDataRow})`, totalPiecesAll, 2));
+    else totCells.push(cellNum(`${col}${totalsRow}`, 0, 2));
+  }
+  const doneCount = stops.filter((s) => s.status === 'done').length;
+  const attCount = stops.filter((s) => s.status === 'attempted').length;
+  const skipCount = stops.filter((s) => s.status === 'skipped').length;
+  totCells.push(cellStr(`${colLetter(clockCol)}${totalsRow}`, '', 2));
+  totCells.push(cellStr(`${colLetter(statusCol)}${totalsRow}`, `${doneCount} delivered, ${attCount} attempted, ${skipCount} skipped`, 2));
+  totCells.push(cellStr(`${colLetter(notesCol)}${totalsRow}`, '', 2));
+  rowsXml.push(`<row r="${totalsRow}">${totCells.join('')}</row>`);
+
+  return { xml: sheetXml(rowsXml, colWidths), totalPiecesAll };
+}
+
+function buildPaySheet(day, state) {
+  const earnings = computeDayEarnings(day, state);
+  const rowsXml = [];
+  rowsXml.push(`<row r="1">${cellStr('A1', (profileOf(state).clientName || 'Route Assistant') + ' — Pay Summary', 3)}</row>`);
+  let sr = 3;
+  const pay = settingsOf(state).pay || {};
+  rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Pay period')}${cellStr(`B${sr}`, String(pay.frequency || 'weekly'))}</row>`);
+  sr++;
+  if (earnings.startIso) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Clock-In')}${cellStr(`B${sr}`, fmtClock(earnings.startIso))}</row>`);
+    sr++;
+  }
+  if (earnings.returnIso) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Return / Unload')}${cellStr(`B${sr}`, fmtClock(earnings.returnIso))}</row>`);
+    sr++;
+  }
+  if (earnings.endIso) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Clock-Out')}${cellStr(`B${sr}`, fmtClock(earnings.endIso))}</row>`);
+    sr++;
+  }
+  if (earnings.lunchMin > 0) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Lunch (min)')}${cellNum(`B${sr}`, earnings.lunchMin)}</row>`);
+    sr++;
+  }
+  if (earnings.totalHours != null) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Total Hours')}${cellNum(`B${sr}`, earnings.totalHours)}</row>`);
+    sr++;
+  }
+  rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Delivered stops')}${cellNum(`B${sr}`, earnings.doneStops)}</row>`);
+  sr++;
+  if (useProducts(state)) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Total pieces')}${cellNum(`B${sr}`, earnings.pieces)}</row>`);
+    sr++;
+  }
+  if (earnings.palletRate != null) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Pallets')}${cellNum(`B${sr}`, earnings.pallets)}</row>`);
+    sr++;
+  }
+  for (const line of earnings.lines) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, line.label)}${cellNum(`B${sr}`, line.amount, 4)}</row>`);
+    sr++;
+  }
+  if (earnings.hasPay) {
+    rowsXml.push(`<row r="${sr}">${cellStr(`A${sr}`, 'Estimated Total Pay', 2)}${cellNum(`B${sr}`, earnings.total, 4)}</row>`);
+  }
+  return sheetXml(rowsXml, [36, 22]);
+}
+
+export function buildDailyXlsxBytes(day, state) {
+  const log = buildLogSheet(day, state);
+  const payXml = buildPaySheet(day, state);
 
   const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -360,6 +389,7 @@ export function buildDailyXlsxBytes(day, state) {
   <Default Extension="xml" ContentType="application/xml"/>
   <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
   <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
   <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
 </Types>`;
 
@@ -370,13 +400,17 @@ export function buildDailyXlsxBytes(day, state) {
 
   const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets><sheet name="Daily Delivery Log" sheetId="1" r:id="rId1"/></sheets>
+  <sheets>
+    <sheet name="Daily Delivery Log" sheetId="1" r:id="rId1"/>
+    <sheet name="Pay Summary" sheetId="2" r:id="rId2"/>
+  </sheets>
 </workbook>`;
 
   const wbRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>`;
 
   return buildZip([
@@ -384,50 +418,72 @@ export function buildDailyXlsxBytes(day, state) {
     { name: '_rels/.rels', data: rootRelsXml },
     { name: 'xl/workbook.xml', data: workbookXml },
     { name: 'xl/_rels/workbook.xml.rels', data: wbRelsXml },
-    { name: 'xl/styles.xml', data: stylesXml },
-    { name: 'xl/worksheets/sheet1.xml', data: sheetXml }
+    { name: 'xl/styles.xml', data: stylesXml() },
+    { name: 'xl/worksheets/sheet1.xml', data: log.xml },
+    { name: 'xl/worksheets/sheet2.xml', data: payXml }
   ]);
 }
 
 function csvCell(v) {
-  const s = String(v == null ? '' : v);
-  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  let s = String(v == null ? '' : v);
+  if (/^[=+\-@]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g, '""') + '"';
 }
 
-/** Build a matching CSV export with all item types, bottle returns, and Attempted status. */
+function csvStopNumber(v) {
+  const s = String(v == null ? '' : v);
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
 export function buildDailyCsv(day, state) {
-  const itemTypes = (state && state.settings && state.settings.itemTypes) || [];
+  const itemTypes = itemTypesOf(state);
+  const retItems = returnsItems(state);
+  const productsOn = useProducts(state);
+  const mode = profileOf(state).productDisplayMode || 'names';
   const stops = (day && Array.isArray(day.stops)) ? day.stops : [];
   const header = [
-    'Date', 'Stop Code', 'Customer', 'Address',
-    ...itemTypes.map((t) => t.name),
-    'Bottle Returns', 'Total Pieces', 'Clock Time', 'Status', 'Notes'
+    'Date', 'Stop Number', 'Customer Name', 'Address',
+    ...(productsOn ? itemTypes.map((t) => productLabel(t, mode)) : []),
+    ...(productsOn ? retItems.map((t) => productLabel(t, mode) + ' Returns') : []),
+    ...(productsOn && returnsEnabled(itemTypes) ? ['Bottle Returns'] : []),
+    ...(productsOn ? ['Total Pieces'] : []),
+    'Clock Time', 'Status', 'Notes'
   ];
   const rows = [header.map(csvCell).join(',')];
   for (const s of stops) {
     const counts = s.counts || {};
     const pieces = sumDeliveredPieces(counts, itemTypes);
     const line = [
-      (day && day.date) || '',
-      s.code || '',
-      s.name || '',
-      s.address || '',
-      ...itemTypes.map((t) => Math.max(0, Math.floor(Number(counts[t.id]) || 0))),
-      (() => {
+      csvCell((day && day.date) || ''),
+      csvStopNumber(stopNumberOf(s)),
+      csvCell(customerNameOf(s)),
+      csvCell(s.address || ''),
+      ...(productsOn ? itemTypes.map((t) => csvCell(Math.max(0, Math.floor(Number(counts[t.id]) || 0)))) : []),
+      ...(productsOn ? retItems.map((t) => {
+        const qty = Math.max(0, Math.floor(Number(counts[t.id]) || 0));
+        return csvCell(s.status === 'done' ? -qty : 0);
+      }) : []),
+      ...(productsOn && returnsEnabled(itemTypes) ? [csvCell((() => {
         const n = toNumOrNull(s.bottleReturns);
         return n == null ? 0 : Math.trunc(n);
-      })(),
-      pieces,
-      fmtClock(s.statusAt),
-      STOP_STATUS_LABELS[s.status] || s.status || 'Pending',
-      [s.logNote, s.notes].filter(Boolean).join(' | ')
+      })())] : []),
+      ...(productsOn ? [csvCell(pieces)] : []),
+      csvCell(fmtClock(s.statusAt)),
+      csvCell(STOP_STATUS_LABELS[s.status] || s.status || 'Pending'),
+      csvCell([s.logNote, s.notes].filter(Boolean).join(' | '))
     ];
-    rows.push(line.map(csvCell).join(','));
+    rows.push(line.join(','));
+  }
+  const earnings = computeDayEarnings(day, state);
+  if (earnings.hasPay) {
+    rows.push('');
+    rows.push([csvCell('Pay Summary'), csvCell(profileOf(state).clientName || '')].join(','));
+    for (const line of earnings.lines) rows.push([csvCell(line.label), csvCell(line.amount)].join(','));
+    rows.push([csvCell('Estimated Total Pay'), csvCell(earnings.total)].join(','));
   }
   return rows.join('\r\n') + '\r\n';
 }
 
-/** Trigger browser download (or Web Share on mobile if supported) for the daily `.xlsx` file. */
 export function buildDailyXlsxBlob(day, state) {
   const bytes = buildDailyXlsxBytes(day, state);
   return new Blob([bytes], {

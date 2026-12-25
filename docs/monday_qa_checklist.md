@@ -28,11 +28,13 @@ Zero personal or employer data anywhere in code, defaults, sample files, or expo
 ## 5. Hardened Security Baseline
 - [ ] **At-rest encryption:** Inspect `localStorage` and `IndexedDB` in DevTools — zero plaintext customer names, addresses, notes, or delivery logs. All customer PII encrypted with AES-256-GCM (Web Crypto API).
 - [ ] **Lock & privacy:** PIN unlock gates customer data; configurable auto-lock timeout locks cleanly; privacy blur obscures content when backgrounded/switched.
-- [ ] **Wipe All Data:** One-tap confirmation destroys encryption keys and purges `localStorage`, `IndexedDB`, and Service Worker caches; reload shows a completely fresh state.
+- [ ] **Wipe Current Account Data:** One-tap confirmation wipes only the signed-in client's namespaced keys, geocache, and in-memory state. Other client profiles stay intact.
+- [ ] **Multi-client isolation:** Each account has its own PBKDF2 salt, AES-256-GCM key, and `ra_client_<profileId>_*` storage, including `ra_client_<profileId>_geocache`.
+- [ ] **Culligan (Test Profile):** Built-in preset and v1 migration are labeled as a testing profile, not an official corporate account.
 - [ ] **Proxy & client hardening:** `XAI_API_KEY` exists strictly server-side (grep client bundle for key/x.ai tokens = 0 hits); strict CSP header/meta; XSS payloads in imported CSV/manifest fields (`<img src=x onerror=alert(1)>`) render strictly as plain text.
 
 ## 6. Suggested Plain-English UI Microcopy
 - **Unconfigured AI fallback:** `Voice memo and manifest scan will turn on once the server key is added. Everything else works offline.`
 - **Bottle return auto-hint:** `Auto-matched to eligible water bottles — tap to adjust.`
-- **Wipe All Data prompt:** `Erase all stops, history, settings, and encryption keys from this device? This can't be undone.`
+- **Wipe Current Account Data prompt:** `Erase this client's stops, history, settings, geocache, and encryption data? Other client accounts on this device stay intact. This can't be undone.`
 - **Lock screen subtitle:** `Enter your PIN to unlock route data.`

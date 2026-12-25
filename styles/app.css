@@ -696,6 +696,27 @@ label { display: block; font-size: 0.82rem; font-weight: 650; margin: 10px 0 4px
   box-shadow: var(--shadow-md);
 }
 
+/* Sign-in / account setup */
+body.auth-open > header,
+body.auth-open > nav,
+body.auth-open > #voice-fab,
+body.auth-open > #reminder-banner {
+  display: none;
+}
+.auth-screen {
+  max-width: 680px;
+  margin: 0 auto;
+  padding: calc(20px + var(--safe-top)) 16px calc(24px + var(--safe-bottom));
+}
+.auth-screen h2 { margin: 0 0 8px; }
+.product-edit-row {
+  display: grid;
+  gap: 8px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+#logout-btn { color: #fff; background: rgba(255,255,255,0.16); }
+
 .empty { text-align: center; padding: 28px 14px; }
 .empty .big { font-size: 2.2rem; }
 .notice { padding: 10px 12px; border-radius: 10px; background: var(--surface-alt); font-size: 0.9rem; margin-top: 8px; }

@@ -69,9 +69,58 @@ function record(name, ok, detail = '') {
   console.log((ok ? 'ok  ' : 'FAIL  ') + name + (detail ? ' — ' + detail : ''));
 }
 
+async function createCulliganAccount(p, username = 'culliganqa') {
+  await p.waitForSelector('[data-action="auth-mode"]');
+  await p.click('[data-action="auth-mode"][data-mode="create"]');
+  await p.fill('#auth-username', username);
+  await p.fill('#auth-pass', '2468');
+  await p.fill('#auth-confirm', '2468');
+  await p.fill('#auth-client', 'Culligan (Test Profile)');
+  await p.click('[data-action="load-culligan-preset"]');
+  await p.click('[data-action="setup-next"]');
+  await p.waitForSelector('[data-action="setup-products"]');
+  await p.click('[data-action="setup-next"]');
+  await p.waitForSelector('[data-action="setup-finish"]');
+  await p.click('[data-action="setup-finish"]');
+  await p.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
+}
+
 try {
   await page.goto(base, { waitUntil: 'networkidle' });
-  await page.waitForSelector('#app-view');
+  await page.waitForSelector('#auth-root');
+  const signInVisible = await page.locator('text=Sign In').count();
+  record('launch shows Sign In / Create Account', signInVisible > 0);
+
+  await page.click('[data-action="auth-mode"][data-mode="create"]');
+  await page.fill('#auth-username', 'fedexqa');
+  await page.fill('#auth-pass', '1111');
+  await page.fill('#auth-confirm', '1111');
+  await page.fill('#auth-client', 'FedEx');
+  await page.click('[data-action="setup-next"]');
+  await page.click('[data-action="setup-products"][data-yes="0"]');
+  await page.click('[data-action="setup-next"]');
+  await page.fill('#setup-pay-stop', '1.25');
+  await page.fill('#setup-pay-flat', '40');
+  await page.click('[data-action="setup-finish"]');
+  await page.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
+  await page.click('[data-action="load-sample"]');
+  await page.waitForSelector('.stop');
+  const fedexLabel = await page.locator('.stop-name').first().innerText();
+  const productUi = await page.locator('.product-row, #bottle-returns').count();
+  record('FedEx account uses generic stop format and hides product UI', fedexLabel.includes('380-3026') && productUi === 0, fedexLabel);
+
+  await page.click('[data-action="logout"]');
+  await page.waitForSelector('[data-action="auth-signin"]');
+  await page.fill('#auth-username', 'fedexqa');
+  await page.fill('#auth-pass', 'wrong');
+  await page.click('[data-action="auth-signin"]');
+  await page.waitForSelector('.danger-text');
+  const badLogin = await page.locator('.danger-text').innerText();
+  record('wrong password/PIN is cleanly rejected', /did not match/i.test(badLogin), badLogin);
+
+  await createCulliganAccount(page);
+  const header = await page.locator('#topbar-app-name').innerText();
+  record('Culligan test profile label is shown', header.includes('Culligan (Test Profile)'), header);
 
   const empty = await page.locator('text=No stops yet').count();
   const sampleBtn = await page.locator('[data-action="load-sample"]').count();
@@ -289,7 +338,20 @@ try {
   await page.waitForTimeout(400);
   await page.click('[data-tab="route"]');
   const wiped = await page.locator('text=No stops yet').count();
-  record('Wipe All Data returns to empty start', wiped > 0);
+  record('Wipe Current Account Data returns to empty start', wiped > 0);
+
+  await page.click('[data-action="logout"]');
+  await page.waitForSelector('[data-action="auth-signin"]');
+  await page.fill('#auth-username', 'fedexqa');
+  await page.fill('#auth-pass', '1111');
+  await page.click('[data-action="auth-signin"]');
+  await page.waitForSelector('.stop', { timeout: 15000 });
+  const stillFedex = await page.locator('.stop-name').first().innerText();
+  const culliganLeak = await page.locator('text=Oak St Bakery').count();
+  record('logging back into FedEx shows only FedEx stops', stillFedex.includes('380-3026') && culliganLeak === 0, stillFedex);
+
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
+  record('zero horizontal overflow on 390x844 mobile', overflow);
 
   const rel = await page.evaluate(() => ({
     manifest: document.querySelector('link[rel="manifest"]').getAttribute('href'),
@@ -310,6 +372,7 @@ try {
   const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const desk = await desktop.newPage();
   await desk.goto(base, { waitUntil: 'networkidle' });
+  await createCulliganAccount(desk, 'culligandesk');
   await desk.click('[data-action="load-sample"]');
   await desk.click('.next-card [data-action="complete"]');
   await desk.waitForSelector('[data-row-qty="0"]');

@@ -14,6 +14,20 @@ import { buildDailyCsv, buildDailyXlsxBlob } from './xlsxExport.js';
 import { icon } from './icons.js';
 import { sanitizeText } from './crypto.js';
 import {
+  formatStopDisplay,
+  productLabel,
+  sampleStopsForProfile,
+  CULLIGAN_PRESET,
+  CULLIGAN_TEST_PRESET_LABEL,
+  CULLIGAN_TEST_CLIENT_NAME,
+  returnsEnabled,
+  WEEKDAY_LABELS,
+  PAY_FREQUENCIES,
+  normalizeProducts
+} from './profile.js';
+import { computeDayEarnings, formatMoney } from './pay.js';
+import { parseProductList, parseProductFile } from './productImport.js';
+import {
   abortAiRequest,
   aiErrorMessage,
   fetchAiHealth,
@@ -41,6 +55,12 @@ let voiceSession = null;
 let scanState = { busy: false, error: '', preview: '' };
 let cameraStream = null;
 let lastManifestFile = null;
+let authMode = 'signin'; // signin | create | migrate
+let authError = '';
+let setupStep = 1;
+let setupDraft = null;
+let productImportPreview = [];
+let productImportWarnings = [];
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const view = () => $('#app-view');
@@ -81,27 +101,27 @@ const state = () => Store.get();
 const day = (create = false) => Store.getDay(selectedDate, create);
 const stopsOf = () => (day() ? day().stops : []);
 const itemTypes = () => state().settings.itemTypes;
-const itemName = (id) => { const t = itemTypes().find((x) => x.id === id); return t ? t.name : id; };
+const profile = () => state().profile || {};
+const useProducts = () => profile().useProductSpecifics === true;
+const displayMode = () => profile().productDisplayMode || 'names';
+const itemName = (id) => {
+  const t = itemTypes().find((x) => x.id === id);
+  return t ? productLabel(t, displayMode()) : id;
+};
 const itemByName = (name) => {
   const key = String(name || '').trim().toLowerCase();
-  return itemTypes().find((t) => t.name.toLowerCase() === key) || null;
+  return itemTypes().find((t) => t.name.toLowerCase() === key || String(t.code || '').toLowerCase() === key) || null;
 };
 
-const SAMPLE_STOPS = [
-  { code: 'S1', name: 'Oak St Bakery', address: '120 Oak St', notes: 'Use side door before 9 AM', tags: ['5-Gallon Purified Water'], willCall: false },
-  { code: 'S2', name: 'Pine Dental Clinic', address: '410 Pine Ave, Suite 2', notes: 'Front desk signs for delivery', tags: ['5-Gallon Purified Water'], willCall: false },
-  { code: 'S3', name: 'Maple Street Library', address: '75 Maple St', notes: '', tags: ['50lb Salt'], willCall: false },
-  { code: 'S4', name: 'Sample Stop A', address: '28 Birch Ln', notes: 'Leave at garage door if nobody answers', tags: ['5-Gallon DI Water'], willCall: true },
-  { code: 'S5', name: 'Cedar Park Cafe', address: '902 Cedar Rd', notes: 'Deliveries through back entrance', tags: ['3-Gallon Purified Water', '40lb Salt'], willCall: false },
-  { code: 'S6', name: 'Sample Stop B', address: '144 Birch Ln', notes: '', tags: ['1-Gallon DI Water'], willCall: false },
-  { code: 'S7', name: 'Elm Street Gym', address: '330 Elm St', notes: 'Ask for manager', tags: ['5-Gallon Purified Water'], willCall: false }
-];
-
 function makeStop(p) {
+  const stopNumber = sanitizeText(String(p.stopNumber != null && p.stopNumber !== '' ? p.stopNumber : (p.code || '')), 48);
+  const customerName = sanitizeText(p.customerName || p.name || '', 160);
   return {
     id: makeUid('st'),
-    code: sanitizeText(p.code || '', 32),
-    name: sanitizeText(p.name || '', 160),
+    stopNumber,
+    code: stopNumber,
+    customerName,
+    name: customerName,
     address: sanitizeText(p.address || '', 240),
     notes: sanitizeText(p.notes || '', 500),
     tags: Array.isArray(p.tags) ? p.tags.map((t) => sanitizeText(t, 60)).filter(Boolean) : [],
@@ -114,6 +134,28 @@ function makeStop(p) {
     bottleReturns: 0,
     bottleReturnsManuallyEdited: false,
     logNote: ''
+  };
+}
+
+function defaultSetupDraft() {
+  return {
+    username: '',
+    passphrase: '',
+    confirm: '',
+    clientName: '',
+    useProductSpecifics: null,
+    productDisplayMode: 'names',
+    products: [],
+    pay: {
+      frequency: 'weekly',
+      weekStartDay: 0,
+      hourlyRate: '',
+      stopRate: '',
+      pieceRate: '',
+      palletRate: '',
+      flatDayRate: '',
+      defaultLunchMinutes: 0
+    }
   };
 }
 
@@ -182,11 +224,11 @@ function applyPrivacyBlur(on) {
 
 function renderLockScreen() {
   const root = $('#lock-root');
-  if (!Store.isLocked()) {
+  if (!Store.isLocked() || Store.needsLogin()) {
     root.innerHTML = '';
     document.body.classList.remove('app-locked');
     const lockBtn = $('#lock-now-btn');
-    if (lockBtn) lockBtn.hidden = !Store.hasPin();
+    if (lockBtn) lockBtn.hidden = Store.needsLogin() || !Store.hasPin();
     return;
   }
   document.body.classList.add('app-locked');
@@ -206,16 +248,126 @@ function renderLockScreen() {
     ).join('') + '</div></div>';
 }
 
+function setChromeVisible(on) {
+  const nav = document.querySelector('.bottom-nav');
+  const fab = $('#voice-fab');
+  const logoutBtn = $('#logout-btn');
+  if (nav) nav.hidden = !on;
+  if (fab) fab.hidden = !on || Store.isLocked();
+  if (logoutBtn) logoutBtn.hidden = !on;
+}
+
+function renderAuthScreen() {
+  const root = $('#auth-root');
+  document.body.classList.add('auth-open');
+  setChromeVisible(false);
+  view().innerHTML = '';
+  $('#reminder-banner').hidden = true;
+  const legacy = Store.hasLegacyV1Data();
+  if (!setupDraft) setupDraft = defaultSetupDraft();
+  let html = '<div class="auth-screen" role="dialog" aria-labelledby="auth-title">';
+  html += '<h2 id="auth-title">Route Assistant</h2>';
+  html += '<p class="muted">Sign in to a client account. Each client stays encrypted and isolated on this device.</p>';
+  if (legacy && authMode !== 'migrate') {
+    html += '<div class="notice">Existing route data from the previous version was found. You can migrate it into a <b>' + esc(CULLIGAN_TEST_CLIENT_NAME) + '</b> account so nothing is lost.</div>';
+    html += '<button class="btn block mt-8" data-action="auth-migrate">Migrate existing data</button>';
+  }
+  html += '<div class="grid-2 mt-10">' +
+    '<button class="btn ' + (authMode === 'signin' ? '' : 'ghost') + '" data-action="auth-mode" data-mode="signin">Sign In</button>' +
+    '<button class="btn ' + (authMode === 'create' || authMode === 'migrate' ? '' : 'ghost') + '" data-action="auth-mode" data-mode="create">Create Account</button>' +
+  '</div>';
+  if (authError) html += '<p class="danger-text mt-8">' + esc(authError) + '</p>';
+
+  if (authMode === 'signin') {
+    html += '<label for="auth-username">Username</label><input id="auth-username" autocomplete="username" />' +
+      '<label for="auth-pass">Passphrase / PIN</label><input id="auth-pass" type="password" autocomplete="current-password" />' +
+      '<button class="btn block mt-10" data-action="auth-signin">Sign In</button>';
+  } else if (authMode === 'migrate') {
+    html += '<p class="muted small mt-8">Create a ' + esc(CULLIGAN_TEST_CLIENT_NAME) + ' login. Your existing stops, history, and settings will move into that isolated account.</p>' +
+      '<label for="auth-username">Username</label><input id="auth-username" autocomplete="username" />' +
+      '<label for="auth-pass">Passphrase / PIN</label><input id="auth-pass" type="password" autocomplete="new-password" />' +
+      '<label for="auth-confirm">Confirm passphrase / PIN</label><input id="auth-confirm" type="password" autocomplete="new-password" />' +
+      (legacyNeedsPin() ? '<label for="auth-legacy-pin">Previous PIN</label><input id="auth-legacy-pin" type="password" inputmode="numeric" />' : '') +
+      '<button class="btn block mt-10" data-action="auth-migrate-save">Migrate into ' + esc(CULLIGAN_TEST_CLIENT_NAME) + '</button>';
+  } else {
+    html += renderSetupSteps();
+  }
+  html += '</div>';
+  root.innerHTML = html;
+}
+
+function legacyNeedsPin() {
+  try { return !!localStorage.getItem('route-assistant_pin_meta_v1'); } catch (_) { return false; }
+}
+
+function renderSetupSteps() {
+  const d = setupDraft;
+  let html = '<p class="muted small mt-8">Step ' + setupStep + ' of 3</p>';
+  if (setupStep === 1) {
+    html += '<label for="auth-username">Username</label><input id="auth-username" value="' + esc(d.username) + '" autocomplete="username" />' +
+      '<label for="auth-pass">Passphrase / PIN</label><input id="auth-pass" type="password" value="' + esc(d.passphrase) + '" autocomplete="new-password" />' +
+      '<label for="auth-confirm">Confirm passphrase / PIN</label><input id="auth-confirm" type="password" value="' + esc(d.confirm) + '" autocomplete="new-password" />' +
+      '<label for="auth-client">Client name</label><input id="auth-client" value="' + esc(d.clientName) + '" placeholder="e.g. FedEx" />' +
+      '<button class="btn outline block mt-8" data-action="load-culligan-preset">' + esc(CULLIGAN_TEST_PRESET_LABEL) + '</button>' +
+      '<p class="muted small">The Culligan preset is a testing profile with sample products and pay settings. It contains zero customer data.</p>' +
+      '<button class="btn block mt-10" data-action="setup-next">Continue</button>';
+  } else if (setupStep === 2) {
+    html += '<p><b>Track product specifics?</b></p>' +
+      '<div class="grid-2"><button class="btn ' + (d.useProductSpecifics === true ? '' : 'ghost') + '" data-action="setup-products" data-yes="1">Yes</button>' +
+      '<button class="btn ' + (d.useProductSpecifics === false ? '' : 'ghost') + '" data-action="setup-products" data-yes="0">No</button></div>';
+    if (d.useProductSpecifics === true) {
+      html += '<label for="setup-display">Product display mode</label><select id="setup-display">' +
+        ['names', 'codes', 'both'].map((m) => '<option value="' + m + '"' + (d.productDisplayMode === m ? ' selected' : '') + '>' + m + '</option>').join('') + '</select>';
+      html += '<div id="setup-product-list">';
+      (d.products || []).forEach((p, i) => {
+        html += '<div class="product-edit-row"><input data-setup-code="' + i + '" placeholder="Code" value="' + esc(p.code || '') + '" />' +
+          '<input data-setup-name="' + i + '" placeholder="Name" value="' + esc(p.name || '') + '" />' +
+          '<label class="check-row"><input type="checkbox" data-setup-returns="' + i + '"' + (p.trackReturns ? ' checked' : '') + ' /> Track returns (e.g. bottle returns)</label>' +
+          '<button class="btn ghost sm" data-action="setup-remove-product" data-idx="' + i + '">Remove</button></div>';
+      });
+      html += '</div><button class="btn ghost sm mt-8" data-action="setup-add-product">+ Add product</button>' +
+        '<button class="btn outline sm mt-8" data-action="load-culligan-preset">' + esc(CULLIGAN_TEST_PRESET_LABEL) + '</button>' +
+        '<label for="setup-paste">Paste product lines</label><textarea id="setup-paste" placeholder="code,name or one product per line"></textarea>' +
+        '<label class="btn ghost block mt-8">Upload CSV / TSV / .xlsx<input type="file" id="setup-product-file" accept=".csv,.tsv,.txt,.xlsx,text/*" hidden /></label>' +
+        '<button class="btn ghost sm mt-8" data-action="setup-preview-paste">Preview pasted products</button>';
+      if (productImportPreview.length) {
+        html += '<div class="notice mt-8"><b>Preview (' + productImportPreview.length + ')</b><ul>' +
+          productImportPreview.map((p) => '<li>' + esc((p.code ? p.code + ' — ' : '') + p.name) + (p.trackReturns ? ' · returns' : '') + '</li>').join('') +
+          '</ul>' + (productImportWarnings.length ? '<p class="muted small">' + esc(productImportWarnings.join(' ')) + '</p>' : '') +
+          '<button class="btn sm mt-8" data-action="setup-apply-preview">Save previewed products</button></div>';
+      }
+    }
+    html += '<div class="grid-2 mt-10"><button class="btn ghost" data-action="setup-back">Back</button><button class="btn" data-action="setup-next">Continue</button></div>';
+  } else {
+    html += payFieldsHtml(d.pay, 'setup-');
+    html += '<div class="grid-2 mt-10"><button class="btn ghost" data-action="setup-back">Back</button><button class="btn" data-action="setup-finish">Create account</button></div>';
+  }
+  return html;
+}
+
 function render() {
   paintStaticIcons();
   renderLockScreen();
+  if (Store.needsLogin()) {
+    $('#lock-root').innerHTML = '';
+    renderAuthScreen();
+    return;
+  }
+  document.body.classList.remove('auth-open');
+  const authRoot = $('#auth-root');
+  if (authRoot) authRoot.innerHTML = '';
   if (Store.isLocked()) {
     view().innerHTML = '';
     $('#reminder-banner').hidden = true;
+    setChromeVisible(false);
     return;
   }
+  setChromeVisible(true);
   document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === currentTab));
-  $('#topbar-sub').textContent = fmtDateLong(selectedDate);
+  const client = profile().clientName || 'Route Assistant';
+  const appName = $('#topbar-app-name');
+  if (appName) appName.textContent = client;
+  $('#topbar-sub').textContent = (profile().isTestProfile ? 'Testing profile · ' : '') + fmtDateLong(selectedDate);
   updateNetStatus();
   renderBanner();
   const v = view();
@@ -264,7 +416,9 @@ function stopCard(s, idx, isNext, total) {
   const tags = (s.tags || []).map((t) => '<span class="chip tag">' + esc(t) + '</span>').join('');
   let logged = '';
   if (s.status === 'done') {
-    const bits = [countsText(s.counts), s.bottleReturns ? ('Returns ' + s.bottleReturns) : '', s.logNote].filter(Boolean);
+    const bits = useProducts()
+      ? [countsText(s.counts), s.bottleReturns ? ('Returns ' + s.bottleReturns) : '', s.logNote].filter(Boolean)
+      : [s.logNote].filter(Boolean);
     if (bits.length) logged = '<div class="stop-meta">Logged: ' + esc(bits.join(' · ')) + '</div>';
   } else if (s.logNote) {
     logged = '<div class="stop-meta">Note: ' + esc(s.logNote) + '</div>';
@@ -279,7 +433,7 @@ function stopCard(s, idx, isNext, total) {
   return '<article class="' + cls + '" data-stop-id="' + s.id + '" draggable="false">' +
     '<div class="stop-num" aria-label="Stop ' + (idx + 1) + '">' + (idx + 1) + '</div>' +
     '<div class="stop-body">' +
-      '<div class="stop-name">' + (s.code ? '<span class="stop-code">' + esc(s.code) + '</span>' : '') + esc(s.name || s.address || 'Unnamed stop') +
+      '<div class="stop-name">' + esc(formatStopDisplay(s)) +
         (s.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (isNext ? '<span class="badge next">Next</span>' : '') + statusBadge(s) + '</div>' +
       '<div class="stop-address">' + maps + '</div>' +
       (s.notes ? '<div class="stop-notes">' + esc(s.notes) + '</div>' : '') +
@@ -302,24 +456,25 @@ function renderRoute() {
   const stops = d ? d.stops : [];
   const t = dayTotals(selectedDate);
   const nextIdx = stops.findIndex((s) => s.status === 'pending');
-  const chips = Object.entries(t.counts).map(([id, n]) => '<span class="chip">' + esc(itemName(id)) + ': <b>' + n + '</b></span>').join('');
+  const chips = useProducts() ? Object.entries(t.counts).map(([id, n]) => '<span class="chip">' + esc(itemName(id)) + ': <b>' + n + '</b></span>').join('') : '';
   const handled = t.done + t.attempted + t.skipped;
   const pct = t.total ? Math.round((handled / t.total) * 100) : 0;
+  const earnings = computeDayEarnings(d || { date: selectedDate, stops, phaseTimes: {} }, state());
 
   let html = '<div class="card">' +
     '<div class="row"><label for="route-date" class="m-0">Route date</label>' +
     '<input type="date" id="route-date" value="' + esc(selectedDate) + '" class="w-auto" /></div>' +
     '<div class="summary mt-10">' +
       '<div class="stat"><b>' + t.done + '/' + t.total + '</b><span>Delivered</span></div>' +
-      '<div class="stat"><b>' + t.pieces + '</b><span>Total pieces</span></div>' +
+      (useProducts() ? '<div class="stat"><b>' + t.pieces + '</b><span>Total pieces</span></div>' : '<div class="stat"><b>' + t.pending + '</b><span>Pending</span></div>') +
       '<div class="stat"><b>' + t.attempted + '</b><span>Attempted</span></div>' +
     '</div>' +
     '<div class="summary mt-8">' +
       '<div class="stat"><b>' + t.skipped + '</b><span>Skipped</span></div>' +
-      '<div class="stat"><b>' + t.bottleReturns + '</b><span>Bottle returns</span></div>' +
-      '<div class="stat"><b>' + t.pending + '</b><span>Pending</span></div>' +
+      (useProducts() ? '<div class="stat"><b>' + t.bottleReturns + '</b><span>Bottle returns</span></div>' : '<div class="stat"><b>' + handled + '</b><span>Handled</span></div>') +
+      (earnings.hasPay ? '<div class="stat"><b>' + esc(formatMoney(earnings.total)) + '</b><span>Est. pay</span></div>' : '<div class="stat"><b>' + t.pending + '</b><span>Pending</span></div>') +
     '</div>' +
-    (chips ? '<div class="chips">' + chips + (t.bottleReturns ? '<span class="chip returns">Bottle returns: <b>' + t.bottleReturns + '</b></span>' : '') + '</div>' : (t.bottleReturns ? '<div class="chips"><span class="chip returns">Bottle returns: <b>' + t.bottleReturns + '</b></span></div>' : '')) +
+    (chips ? '<div class="chips">' + chips + (t.bottleReturns ? '<span class="chip returns">Bottle returns: <b>' + t.bottleReturns + '</b></span>' : '') + '</div>' : (useProducts() && t.bottleReturns ? '<div class="chips"><span class="chip returns">Bottle returns: <b>' + t.bottleReturns + '</b></span></div>' : '')) +
     '<div class="progress" aria-hidden="true"><div data-progress="' + pct + '"></div></div>' +
   '</div>';
 
@@ -347,7 +502,7 @@ function renderRoute() {
   if (nextIdx >= 0) {
     const n = stops[nextIdx];
     html += '<div class="card next-card"><div class="muted small">NEXT STOP &middot; #' + (nextIdx + 1) + '</div>' +
-      '<div class="stop-name">' + (n.code ? '<span class="stop-code">' + esc(n.code) + '</span>' : '') + esc(n.name || n.address) + (n.willCall ? '<span class="badge willcall">Will Call</span>' : '') + '</div>' +
+      '<div class="stop-name">' + esc(formatStopDisplay(n)) + (n.willCall ? '<span class="badge willcall">Will Call</span>' : '') + '</div>' +
       '<div class="stop-address">' + esc(n.address) + '</div>' +
       (n.notes ? '<div class="stop-notes">' + esc(n.notes) + '</div>' : '') +
       '<div class="stop-actions mt-10"><button class="btn success" data-action="complete" data-id="' + n.id + '">Complete</button>' +
@@ -399,7 +554,7 @@ function renderHistory() {
 
   const entries = state().history
     .filter((h) => !historyDate || h.date === historyDate)
-    .filter((h) => !q || [h.name, h.code, h.address, h.notes, countsText(h.counts)].join(' ').toLowerCase().includes(q))
+    .filter((h) => !q || [h.name, h.customerName, h.code, h.stopNumber, h.address, h.notes, countsText(h.counts), formatStopDisplay(h)].join(' ').toLowerCase().includes(q))
     .sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || '')));
 
   if (!entries.length) {
@@ -413,13 +568,13 @@ function renderHistory() {
     }
     for (const list of groups.values()) {
       const first = list[0];
-      html += '<div class="card hist-group"><div class="stop-name">' + (first.code ? '<span class="stop-code">' + esc(first.code) + '</span>' : '') + esc(first.name || first.address) + '</div>' +
-        (first.address && first.name ? '<div class="muted small">' + esc(first.address) + '</div>' : '') +
+      html += '<div class="card hist-group"><div class="stop-name">' + esc(formatStopDisplay(first)) + '</div>' +
+        (first.address ? '<div class="muted small">' + esc(first.address) + '</div>' : '') +
         '<div class="muted small">' + list.length + ' visit' + (list.length > 1 ? 's' : '') + '</div>';
       for (const h of list) {
         const label = STOP_STATUS_LABELS[h.status] || h.status;
         const what = h.status === 'done'
-          ? (esc(countsText(h.counts)) || '<span class="muted">No counts</span>') + (h.bottleReturns ? ' · Returns ' + esc(h.bottleReturns) : '')
+          ? (useProducts() ? ((esc(countsText(h.counts)) || '<span class="muted">No counts</span>') + (h.bottleReturns ? ' · Returns ' + esc(h.bottleReturns) : '')) : '<span class="badge done">Delivered</span>')
           : '<span class="badge ' + (h.status === 'attempted' ? 'attempted' : 'skipped') + '">' + esc(label) + '</span>';
         html += '<div class="hist-entry"><div class="row"><span>' + esc(fmtDate(h.date)) + ' &middot; ' + esc(fmtTime(h.completedAt)) + '</span><span>' + what + '</span></div>' +
           (h.notes ? '<div class="stop-meta">' + esc(h.notes) + '</div>' : '') + '</div>';
@@ -444,6 +599,7 @@ function renderReminders() {
       '<button class="btn ' + (PHASE_ORDER[phase] >= 3 ? 'success' : 'outline') + '" data-action="phase" data-phase="clockedout">Clock Out' + (pt.clockedout ? '<br><span class="small">' + esc(fmtTime(pt.clockedout)) + '</span>' : '') + '</button>' +
     '</div>' +
     '<label for="lunch-min">Lunch minutes</label><input id="lunch-min" inputmode="numeric" value="' + esc(d && d.lunchMinutes != null ? d.lunchMinutes : '') + '" placeholder="Optional" />' +
+    (toNumOrNull(state().settings.pay && state().settings.pay.palletRate) != null ? '<label for="pallet-count">Pallets today</label><input id="pallet-count" type="text" inputmode="numeric" value="' + esc(qtyDisplayValue(d && d.palletCount)) + '" placeholder="0" />' : '') +
     (phase !== 'before' ? '<button class="btn ghost sm mt-8" data-action="phase-reset">Reset day progress</button>' : '') +
   '</div>';
 
@@ -472,15 +628,44 @@ function depotSummary(dp) {
     (hasCoords(dp) ? ' <span class="badge done">located</span>' : '');
 }
 
+function payFieldsHtml(pay, prefix) {
+  const p = prefix || '';
+  return '<label for="' + p + 'pay-frequency">Pay period frequency</label>' +
+    '<select id="' + p + 'pay-frequency">' + PAY_FREQUENCIES.map((f) => '<option value="' + f + '"' + ((pay.frequency || 'weekly') === f ? ' selected' : '') + '>' + f.replace('semimonthly', 'Semi-monthly').replace(/^\w/, (c) => c.toUpperCase()) + '</option>').join('') + '</select>' +
+    '<label for="' + p + 'pay-week-start">Pay week start day</label>' +
+    '<select id="' + p + 'pay-week-start">' + WEEKDAY_LABELS.map((d, i) => '<option value="' + i + '"' + (Number(pay.weekStartDay ?? 0) === i ? ' selected' : '') + '>' + d + '</option>').join('') + '</select>' +
+    '<label for="' + p + 'pay-hourly">Hourly ($/hr)</label><input id="' + p + 'pay-hourly" inputmode="decimal" value="' + esc(pay.hourlyRate ?? '') + '" placeholder="Leave blank if unused" />' +
+    '<label for="' + p + 'pay-stop">Per stop ($/stop)</label><input id="' + p + 'pay-stop" inputmode="decimal" value="' + esc(pay.stopRate ?? '') + '" placeholder="Leave blank if unused" />' +
+    '<label for="' + p + 'pay-piece">Per piece / package ($/piece)</label><input id="' + p + 'pay-piece" inputmode="decimal" value="' + esc(pay.pieceRate ?? '') + '" placeholder="Leave blank if unused" />' +
+    '<label for="' + p + 'pay-pallet">Per pallet ($/pallet)</label><input id="' + p + 'pay-pallet" inputmode="decimal" value="' + esc(pay.palletRate ?? '') + '" placeholder="Leave blank if unused" />' +
+    '<label for="' + p + 'pay-flat">Flat day rate ($/day)</label><input id="' + p + 'pay-flat" inputmode="decimal" value="' + esc(pay.flatDayRate ?? '') + '" placeholder="Leave blank if unused" />' +
+    '<label for="' + p + 'pay-lunch">Default lunch minutes</label><input id="' + p + 'pay-lunch" type="text" inputmode="numeric" value="' + esc(qtyDisplayValue(pay.defaultLunchMinutes)) + '" placeholder="0" />';
+}
+
 function renderSettings() {
   const s = state().settings;
-  let html = '<div class="card"><h2>Item types</h2><p class="muted small">These products appear in the single-row logger. Water items except 1-Gallon DI Water auto-fill bottle returns.</p>';
-  s.itemTypes.forEach((t) => {
-    html += '<div class="rem"><div class="rem-text">' + esc(t.name) + (t.countsPieces ? '' : ' <span class="muted small">(not counted in pieces)</span>') +
-      (t.autoReturnBottle ? ' <span class="muted small">· auto bottle return</span>' : '') + '</div>' +
-      '<button class="btn ghost sm icon" data-action="edit-item" data-id="' + t.id + '" aria-label="Edit ' + esc(t.name) + '">Edit</button></div>';
-  });
-  html += '<button class="btn ghost sm mt-8" data-action="add-item">+ Add item type</button></div>';
+  const p = profile();
+  let html = '<div class="card"><h2>Client profile</h2>' +
+    '<p class="muted small">Signed in as this client only. Other accounts on this device stay encrypted and hidden.</p>' +
+    '<label for="client-name">Client name</label><input id="client-name" value="' + esc(p.clientName || '') + '" />' +
+    (p.isTestProfile ? '<p class="notice">This is a testing profile for Monday route checks. It is not an official corporate account.</p>' : '') +
+    '<label class="check-row"><input type="checkbox" id="use-products"' + (p.useProductSpecifics ? ' checked' : '') + ' /> Track product specifics</label>' +
+    (p.useProductSpecifics ? '<label for="display-mode">Product display mode</label><select id="display-mode">' +
+      ['names', 'codes', 'both'].map((m) => '<option value="' + m + '"' + (p.productDisplayMode === m ? ' selected' : '') + '>' + m[0].toUpperCase() + m.slice(1) + '</option>').join('') +
+      '</select>' : '') +
+    '<button class="btn ghost sm mt-8" data-action="save-profile">Save profile</button></div>';
+
+  if (p.useProductSpecifics) {
+    html += '<div class="card"><h2>Products</h2><p class="muted small">These products appear in the single-row logger. Returns stay optional per product. Changing this list does not erase historical stops.</p>';
+    s.itemTypes.forEach((t) => {
+      html += '<div class="rem"><div class="rem-text">' + esc(productLabel(t, displayMode())) +
+        (t.trackReturns || t.autoReturnBottle ? ' <span class="muted small">· track returns</span>' : '') + '</div>' +
+        '<button class="btn ghost sm icon" data-action="edit-item" data-id="' + t.id + '" aria-label="Edit ' + esc(t.name) + '">Edit</button></div>';
+    });
+    html += '<div class="grid-2 mt-8"><button class="btn ghost sm" data-action="add-item">+ Add product</button>' +
+      '<button class="btn ghost sm" data-action="import-products">Import products</button></div>' +
+      '<button class="btn outline sm mt-8" data-action="load-culligan-preset">' + esc(CULLIGAN_TEST_PRESET_LABEL) + '</button></div>';
+  }
 
   html += '<div class="card"><h2>Start / End depot</h2>' +
     '<div class="rem"><div class="rem-text"><span class="muted small">Start</span><br>' + depotSummary(s.depotStart) + '</div></div>' +
@@ -489,15 +674,13 @@ function renderSettings() {
     '<p class="muted small">Optimize Order looks up addresses and driving times when online, then falls back to on-device ordering if the network is unavailable.</p>' +
   '</div>';
 
-  html += '<div class="card"><h2>Shift &amp; pay</h2>' +
-    '<p class="muted small">Optional. Used only on the daily spreadsheet if you fill these in.</p>' +
-    '<label for="pay-hourly">Hourly rate</label><input id="pay-hourly" inputmode="decimal" value="' + esc(s.pay.hourlyRate ?? '') + '" placeholder="Leave blank if unused" />' +
-    '<label for="pay-piece">Piece rate</label><input id="pay-piece" inputmode="decimal" value="' + esc(s.pay.pieceRate ?? '') + '" placeholder="Leave blank if unused" />' +
-    '<label for="pay-lunch">Default lunch minutes</label><input id="pay-lunch" type="text" inputmode="numeric" value="' + esc(qtyDisplayValue(s.pay.defaultLunchMinutes)) + '" placeholder="0" />' +
+  html += '<div class="card"><h2>Payment schedule</h2>' +
+    '<p class="muted small">Use one pay model or any combination. Live earnings appear on the route summary and the pay-summary export.</p>' +
+    payFieldsHtml(s.pay, '') +
     '<button class="btn ghost sm mt-8" data-action="save-pay">Save pay settings</button></div>';
 
   html += '<div class="card"><h2>Security</h2>' +
-    '<p class="muted small">Route data is encrypted on this device. Set a PIN to lock the app after inactivity.</p>' +
+    '<p class="muted small">This client\'s route data is encrypted with its own key. Set a PIN to lock the app after inactivity.</p>' +
     '<p class="muted small">' + (Store.hasPin() ? 'PIN lock is on.' : 'PIN lock is off.') + '</p>' +
     '<label for="auto-lock">Auto-lock after minutes (0 = off)</label>' +
     '<input id="auto-lock" inputmode="numeric" value="' + esc(s.security.autoLockMinutes) + '" />' +
@@ -506,17 +689,18 @@ function renderSettings() {
     (Store.hasPin() ? '<button class="btn ghost" data-action="remove-pin">Remove PIN</button>' : '<button class="btn ghost" data-action="save-security">Save security</button>') +
     '</div>' +
     (Store.hasPin() ? '<button class="btn ghost block mt-8" data-action="save-security">Save security</button>' : '') +
+    '<button class="btn ghost block mt-8" data-action="logout">Logout / Switch Account</button>' +
   '</div>';
 
   const dayCount = Object.keys(state().days).length;
   html += '<div class="card"><h2>Backup &amp; data</h2>' +
-    '<p class="muted small">' + dayCount + ' route day' + (dayCount === 1 ? '' : 's') + ', ' + state().history.length + ' history entries. Everything is stored only on this device.</p>' +
+    '<p class="muted small">' + dayCount + ' route day' + (dayCount === 1 ? '' : 's') + ', ' + state().history.length + ' history entries. Everything is stored only on this device for this client.</p>' +
     '<div class="grid-2"><button class="btn ghost" data-action="backup">Encrypted backup</button><button class="btn ghost" data-action="restore">Restore backup</button></div>' +
     '<input type="file" id="restore-file" accept="application/json,.json" hidden />' +
     '<div class="grid-2 mt-8"><button class="btn ghost" data-action="export-xlsx">Export daily .xlsx</button><button class="btn ghost" data-action="export-daily-csv">Export daily CSV</button></div>' +
     '<div class="grid-2 mt-8"><button class="btn ghost" data-action="export-csv">Export history CSV</button><button class="btn ghost" data-action="load-sample">Load Sample Route</button></div>' +
     '<hr class="sep" />' +
-    '<button class="btn danger block" data-action="wipe-all">Wipe All Data</button>' +
+    '<button class="btn danger block" data-action="wipe-all">Wipe Current Account Data</button>' +
   '</div>';
   html += '<p class="muted small ta-center">Route Assistant · works offline</p>';
   return html;
@@ -532,14 +716,58 @@ function closeSheet() {
   scanState.busy = false;
   $('#sheet-root').innerHTML = '';
 }
+
+function clearSessionBuffers() {
+  abortAiRequest();
+  stopVoiceSession();
+  stopCameraTracks();
+  voiceState = 'idle';
+  scanState = { busy: false, error: '', preview: '' };
+  lastManifestFile = null;
+  productRows = [];
+  bottleReturnsValue = 0;
+  bottleReturnsManual = false;
+  completeStopId = '';
+  optimizeStatus = '';
+  optimizeBusy = false;
+  pinBuffer = '';
+  pinError = '';
+  historyQuery = '';
+  historyDate = '';
+  try { if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel(); } catch (_) {}
+  closeSheet();
+  const lockRoot = $('#lock-root');
+  if (lockRoot) lockRoot.innerHTML = '';
+  const toastEl = $('#toast');
+  if (toastEl) { toastEl.hidden = true; toastEl.textContent = ''; }
+  const voiceBar = $('#voice-status-bar');
+  if (voiceBar) { voiceBar.hidden = true; voiceBar.textContent = ''; }
+  const cameraFallback = $('#manifest-camera-fallback');
+  const uploadInput = $('#manifest-upload-input');
+  if (cameraFallback) cameraFallback.value = '';
+  if (uploadInput) uploadInput.value = '';
+}
+
+function logoutNow() {
+  clearSessionBuffers();
+  Store.logout();
+  currentTab = 'route';
+  selectedDate = todayKey();
+  authMode = 'signin';
+  authError = '';
+  setupStep = 1;
+  setupDraft = defaultSetupDraft();
+  productImportPreview = [];
+  render();
+}
 function sheetOpen() { return !!$('#sheet-root').innerHTML; }
 
 function stopFormSheet(stop) {
   const s = stop || makeStop({});
   openSheet('<h2>' + (stop ? 'Edit stop' : 'Add stop') + '</h2>' +
-    '<div class="grid-2"><div><label for="f-code">Stop code / #</label><input id="f-code" value="' + esc(s.code) + '" /></div>' +
-    '<div><label for="f-tags">Items / tags</label><input id="f-tags" value="' + esc((s.tags || []).join(', ')) + '" placeholder="Water, Salt" /></div></div>' +
-    '<label for="f-name">Name</label><input id="f-name" value="' + esc(s.name) + '" />' +
+    '<div class="grid-2"><div><label for="f-code">Stop number</label><input id="f-code" value="' + esc(s.stopNumber || s.code) + '" /></div>' +
+    (useProducts() ? '<div><label for="f-tags">Items / tags</label><input id="f-tags" value="' + esc((s.tags || []).join(', ')) + '" placeholder="Water, Salt" /></div>' : '<div></div>') + '</div>' +
+    '<label for="f-name">Customer name</label><input id="f-name" value="' + esc(s.customerName || s.name) + '" />' +
     '<label for="f-address">Address</label><input id="f-address" value="' + esc(s.address) + '" />' +
     '<label for="f-notes">Access / delivery notes</label><textarea id="f-notes" enterkeyhint="done" class="notes-short">' + esc(s.notes) + '</textarea>' +
     '<label class="check-row"><input type="checkbox" id="f-willcall"' + (s.willCall ? ' checked' : '') + ' /> Will Call</label>' +
@@ -582,7 +810,7 @@ function syncAutoReturns() {
 }
 
 function productRowHtml(row, idx) {
-  const options = itemTypes().map((t) => '<option value="' + esc(t.id) + '"' + (t.id === row.itemId ? ' selected' : '') + '>' + esc(t.name) + '</option>').join('');
+  const options = itemTypes().map((t) => '<option value="' + esc(t.id) + '"' + (t.id === row.itemId ? ' selected' : '') + '>' + esc(productLabel(t, displayMode())) + '</option>').join('');
   const canRemove = productRows.length > 1;
   return '<div class="product-row' + (canRemove ? '' : ' no-remove') + '" data-row="' + idx + '">' +
     '<select class="product-select" data-action="product-select" data-row="' + idx + '" aria-label="Product">' + options + '</select>' +
@@ -622,6 +850,16 @@ function renderCompleteProducts() {
 
 function completeSheet(stop) {
   completeStopId = stop.id;
+  const last = Store.getLastDeliveryForStop(stop, { excludeDate: selectedDate });
+  if (!useProducts()) {
+    openSheet('<h2>' + (stop.status === 'done' ? 'Edit stop' : 'Complete stop') + '</h2>' +
+      '<div class="muted">' + esc(formatStopDisplay(stop)) + (stop.willCall ? ' <span class="badge willcall">Will Call</span>' : '') + '</div>' +
+      '<label for="c-note">Quick note (optional)</label>' +
+      '<input id="c-note" enterkeyhint="done" autocomplete="off" value="' + esc(stop.logNote || '') + '" />' +
+      '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Cancel</button>' +
+      '<button class="btn success" data-action="save-complete" data-id="' + stop.id + '">' + (stop.status === 'done' ? 'Save' : 'Complete') + '</button></div>');
+    return;
+  }
   const existing = stop.counts || {};
   const entries = Object.entries(existing).filter(([, n]) => Number(n) > 0);
   productRows = entries.length
@@ -629,13 +867,13 @@ function completeSheet(stop) {
     : [{ itemId: itemTypes()[0] ? itemTypes()[0].id : '', qty: 0 }];
   bottleReturnsManual = !!stop.bottleReturnsManuallyEdited;
   bottleReturnsValue = bottleReturnsManual ? (Number(stop.bottleReturns) || 0) : computeAutoBottleReturns(countsFromRows(), itemTypes());
-  const last = Store.getLastDeliveryForStop(stop, { excludeDate: selectedDate });
+  const showReturns = returnsEnabled(itemTypes());
   openSheet('<h2>' + (stop.status === 'done' ? 'Edit counts' : 'Complete stop') + '</h2>' +
-    '<div class="muted">' + (stop.code ? esc(stop.code) + ' · ' : '') + esc(stop.name || stop.address) + (stop.willCall ? ' <span class="badge willcall">Will Call</span>' : '') + '</div>' +
+    '<div class="muted">' + esc(formatStopDisplay(stop)) + (stop.willCall ? ' <span class="badge willcall">Will Call</span>' : '') + '</div>' +
     (last && last.summary ? '<p class="muted small">Last delivered: ' + esc(last.summary) + ' <button class="btn ghost sm" data-action="repeat-last" data-id="' + stop.id + '">Repeat last</button></p>' : '') +
     '<div id="product-rows" class="product-rows">' + productRows.map(productRowHtml).join('') + '</div>' +
     '<button type="button" class="add-product-btn" data-action="add-product-row">+ Add product</button>' +
-    '<div class="returns-row">' +
+    (showReturns ? '<div class="returns-row">' +
       '<div class="returns-label"><strong>' + icon('bottle', 16) + ' Bottle Returns</strong><span id="returns-hint">' +
         (bottleReturnsManual ? 'Manual bottle return count.' : 'Auto-matched to eligible water bottles — tap to adjust.') +
       '</span></div>' +
@@ -644,7 +882,7 @@ function completeSheet(stop) {
         '<input type="text" inputmode="decimal" autocomplete="off" id="bottle-returns" value="' + esc(qtyDisplayValue(bottleReturnsValue)) + '" placeholder="0" aria-label="Bottle returns" />' +
         '<button type="button" class="btn ghost" data-action="returns-inc" aria-label="More returns">+</button>' +
       '</div>' +
-    '</div>' +
+    '</div>' : '') +
     '<label for="c-note">Quick note (optional)</label>' +
     '<input id="c-note" enterkeyhint="done" autocomplete="off" value="' + esc(stop.logNote || '') + '" />' +
     '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Cancel</button>' +
@@ -654,7 +892,7 @@ function completeSheet(stop) {
 
 function attemptedSheet(stop) {
   openSheet('<h2>Attempted — Nothing Delivered</h2>' +
-    '<p class="muted">' + (stop.code ? esc(stop.code) + ' · ' : '') + esc(stop.name || stop.address) + '</p>' +
+    '<p class="muted">' + esc(formatStopDisplay(stop)) + '</p>' +
     '<p class="muted small">Use this when you reached the stop but delivered nothing, such as a locked door or product already on hand.</p>' +
     '<label for="c-note">Note (optional)</label>' +
     '<input id="c-note" enterkeyhint="done" autocomplete="off" value="' + esc(stop.logNote || '') + '" placeholder="e.g. closed" />' +
@@ -688,10 +926,11 @@ function reminderSheet(r, bucket) {
 }
 
 function itemSheet(t) {
-  openSheet('<h2>' + (t ? 'Edit item type' : 'Add item type') + '</h2>' +
+  openSheet('<h2>' + (t ? 'Edit product' : 'Add product') + '</h2>' +
     '<label for="i-name">Name</label><input id="i-name" value="' + esc(t ? t.name : '') + '" />' +
+    '<label for="i-code">Code (optional)</label><input id="i-code" value="' + esc(t ? (t.code || '') : '') + '" />' +
     '<label class="check-row"><input type="checkbox" id="i-pieces"' + (!t || t.countsPieces ? ' checked' : '') + ' /> Count toward Total pieces</label>' +
-    '<label class="check-row"><input type="checkbox" id="i-returns"' + (t && t.autoReturnBottle ? ' checked' : '') + ' /> Auto-fill bottle returns</label>' +
+    '<label class="check-row"><input type="checkbox" id="i-returns"' + (t && (t.autoReturnBottle || t.trackReturns) ? ' checked' : '') + ' /> Track returns (e.g. bottle returns)</label>' +
     '<div class="sheet-actions">' + (t && itemTypes().length > 1 ? '<button class="btn danger" data-action="delete-item" data-id="' + t.id + '">Delete</button>' : '') +
     '<button class="btn ghost" data-action="close-sheet">Cancel</button><button class="btn" data-action="save-item" data-id="' + (t ? t.id : '') + '">Save</button></div>');
 }
@@ -830,11 +1069,13 @@ const csvCell = (v) => { const s = String(v == null ? '' : v); return /[",\n\r]/
 
 function historyCsv() {
   const types = itemTypes();
-  const rows = [['Date', 'Time', 'Code', 'Name', 'Address', 'Status', 'Bottle Returns', 'Total Pieces'].concat(types.map((t) => t.name), ['Notes'])];
+  const rows = [['Date', 'Time', 'Stop Number', 'Customer Name', 'Address', 'Status'].concat(useProducts() ? ['Bottle Returns', 'Total Pieces'].concat(types.map((t) => productLabel(t, displayMode()))) : [], ['Notes'])];
   const sorted = state().history.slice().sort((a, b) => String(a.completedAt).localeCompare(String(b.completedAt)));
   for (const h of sorted) {
-    rows.push([h.date, fmtTime(h.completedAt), h.code, h.name, h.address, STOP_STATUS_LABELS[h.status] || h.status, h.bottleReturns || 0, h.pieces || 0]
-      .concat(types.map((t) => (h.counts && h.counts[t.id]) || 0), [h.notes || '']));
+    const base = [h.date, fmtTime(h.completedAt), h.stopNumber || h.code, h.customerName || h.name, h.address, STOP_STATUS_LABELS[h.status] || h.status];
+    rows.push(useProducts()
+      ? base.concat([h.bottleReturns || 0, h.pieces || 0], types.map((t) => (h.counts && h.counts[t.id]) || 0), [h.notes || ''])
+      : base.concat([h.notes || '']));
   }
   return rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
 }
@@ -959,7 +1200,7 @@ async function finishVoiceMemo(transcript) {
     }
     const parsed = await parseVoiceMemo({
       transcript: text,
-      currentStop: stop ? { code: stop.code, name: stop.name, address: stop.address, notes: stop.notes } : {},
+      currentStop: stop ? { stopNumber: stop.stopNumber || stop.code, code: stop.code, customerName: stop.customerName || stop.name, name: stop.name, address: stop.address, notes: stop.notes } : {},
       itemTypes: itemTypes().map((t) => ({ id: t.id, name: t.name }))
     });
     if (!stop) {
@@ -992,7 +1233,7 @@ async function finishVoiceMemo(transcript) {
     const next = nextPendingStop();
     const spoken = [
       parsed.speak || 'Stop logged.',
-      next ? ('Next stop: ' + (next.name || next.address) + (next.address && next.name ? ', ' + next.address : '') + '.') : 'That was the last pending stop.',
+      next ? ('Next stop: ' + formatStopDisplay(next) + '.') : 'That was the last pending stop.',
       next && next.notes ? ('Access notes: ' + next.notes) : ''
     ].filter(Boolean).join(' ');
     speak(spoken);
@@ -1143,7 +1384,11 @@ async function runManifestScan(file) {
     const dataUrl = await compressManifestImage(file);
     scanState.preview = dataUrl;
     scanSheet();
-    const result = await scanManifestPhoto(dataUrl);
+    const result = await scanManifestPhoto(dataUrl, {
+      useProductSpecifics: useProducts(),
+      productDisplayMode: displayMode(),
+      itemTypes: itemTypes().map((t) => ({ id: t.id, name: t.name, code: t.code || '' }))
+    });
     const stops = Array.isArray(result.stops) ? result.stops : [];
     if (!stops.length) throw new Error('No stops were found on that photo.');
     addStops(stops, false);
@@ -1173,7 +1418,7 @@ function bumpActivity() {
 function scheduleAutoLock() {
   clearInterval(autoLockTimer);
   autoLockTimer = setInterval(() => {
-    if (!Store.hasPin() || Store.isLocked()) return;
+    if (!Store.hasPin() || Store.isLocked() || Store.needsLogin()) return;
     const mins = Number(state().settings.security.autoLockMinutes) || 0;
     if (mins <= 0) return;
     if (Date.now() - lastActivity >= mins * 60000) {
@@ -1213,8 +1458,183 @@ async function handlePinKey(key) {
   }
 }
 
+function readSetupDraftFromDom() {
+  if (!setupDraft) setupDraft = defaultSetupDraft();
+  const user = $('#auth-username');
+  const pass = $('#auth-pass');
+  const confirm = $('#auth-confirm');
+  const client = $('#auth-client');
+  if (user) setupDraft.username = user.value;
+  if (pass) setupDraft.passphrase = pass.value;
+  if (confirm) setupDraft.confirm = confirm.value;
+  if (client) setupDraft.clientName = client.value;
+  const display = $('#setup-display');
+  if (display) setupDraft.productDisplayMode = display.value;
+  (setupDraft.products || []).forEach((p, i) => {
+    const code = document.querySelector('[data-setup-code="' + i + '"]');
+    const name = document.querySelector('[data-setup-name="' + i + '"]');
+    const ret = document.querySelector('[data-setup-returns="' + i + '"]');
+    if (code) p.code = code.value;
+    if (name) p.name = name.value;
+    if (ret) p.trackReturns = ret.checked;
+  });
+  const freq = $('#setup-pay-frequency');
+  if (freq) {
+    setupDraft.pay.frequency = freq.value;
+    setupDraft.pay.weekStartDay = Number($('#setup-pay-week-start').value);
+    setupDraft.pay.hourlyRate = $('#setup-pay-hourly').value;
+    setupDraft.pay.stopRate = $('#setup-pay-stop').value;
+    setupDraft.pay.pieceRate = $('#setup-pay-piece').value;
+    setupDraft.pay.palletRate = $('#setup-pay-pallet').value;
+    setupDraft.pay.flatDayRate = $('#setup-pay-flat').value;
+    setupDraft.pay.defaultLunchMinutes = parseQtyInput($('#setup-pay-lunch').value);
+  }
+}
+
+function applyCulliganPresetToDraft() {
+  if (!setupDraft) setupDraft = defaultSetupDraft();
+  setupDraft.clientName = CULLIGAN_TEST_CLIENT_NAME;
+  setupDraft.useProductSpecifics = true;
+  setupDraft.productDisplayMode = CULLIGAN_PRESET.productDisplayMode;
+  setupDraft.products = CULLIGAN_PRESET.products.map((p) => ({ ...p }));
+  setupDraft.pay = { ...CULLIGAN_PRESET.pay };
+}
+
+async function handleAuthAction(a, el) {
+  authError = '';
+  if (a === 'auth-mode') {
+    authMode = el.dataset.mode === 'create' ? 'create' : 'signin';
+    setupStep = 1;
+    render();
+    return true;
+  }
+  if (a === 'auth-migrate') { authMode = 'migrate'; render(); return true; }
+  if (a === 'auth-signin') {
+    try {
+      await Store.login($('#auth-username').value, $('#auth-pass').value);
+      render();
+    } catch (err) {
+      authError = err.message || 'That username or passphrase / PIN did not match.';
+      render();
+    }
+    return true;
+  }
+  if (a === 'auth-migrate-save') {
+    const pass = $('#auth-pass').value;
+    if (pass !== $('#auth-confirm').value) { authError = 'Passphrase / PIN confirmation does not match.'; render(); return true; }
+    try {
+      await Store.migrateLegacyToCulligan({
+        username: $('#auth-username').value,
+        passphrase: pass,
+        legacyPin: $('#auth-legacy-pin') ? $('#auth-legacy-pin').value : ''
+      });
+      render();
+      toast('Migrated into ' + CULLIGAN_TEST_CLIENT_NAME);
+    } catch (err) {
+      authError = err.message || 'Could not migrate existing data.';
+      render();
+    }
+    return true;
+  }
+  if (a === 'load-culligan-preset') {
+    if (Store.needsLogin()) {
+      readSetupDraftFromDom();
+      applyCulliganPresetToDraft();
+      render();
+    }
+    return true;
+  }
+  if (a === 'setup-products') {
+    readSetupDraftFromDom();
+    setupDraft.useProductSpecifics = el.dataset.yes === '1';
+    render();
+    return true;
+  }
+  if (a === 'setup-add-product') {
+    readSetupDraftFromDom();
+    setupDraft.products.push({ name: '', code: '', trackReturns: false });
+    render();
+    return true;
+  }
+  if (a === 'setup-remove-product') {
+    readSetupDraftFromDom();
+    setupDraft.products.splice(Number(el.dataset.idx), 1);
+    render();
+    return true;
+  }
+  if (a === 'setup-preview-paste') {
+    readSetupDraftFromDom();
+    const parsed = parseProductList($('#setup-paste') ? $('#setup-paste').value : '');
+    productImportPreview = parsed.products;
+    productImportWarnings = parsed.warnings || [];
+    render();
+    return true;
+  }
+  if (a === 'setup-apply-preview') {
+    readSetupDraftFromDom();
+    setupDraft.products = normalizeProducts(productImportPreview, true);
+    productImportPreview = [];
+    render();
+    return true;
+  }
+  if (a === 'setup-back') {
+    readSetupDraftFromDom();
+    setupStep = Math.max(1, setupStep - 1);
+    render();
+    return true;
+  }
+  if (a === 'setup-next') {
+    readSetupDraftFromDom();
+    if (setupStep === 1) {
+      if (!setupDraft.username.trim() || setupDraft.username.trim().length < 2) { authError = 'Username must be at least 2 characters.'; render(); return true; }
+      if (setupDraft.passphrase.length < 4) { authError = 'Passphrase / PIN must be at least 4 characters.'; render(); return true; }
+      if (setupDraft.passphrase !== setupDraft.confirm) { authError = 'Passphrase / PIN confirmation does not match.'; render(); return true; }
+      if (!setupDraft.clientName.trim()) { authError = 'Enter a client name.'; render(); return true; }
+    }
+    if (setupStep === 2 && setupDraft.useProductSpecifics == null) { authError = 'Choose Yes or No for product specifics.'; render(); return true; }
+    if (setupStep === 2 && setupDraft.useProductSpecifics === true && !(setupDraft.products || []).some((p) => p.name || p.code)) {
+      authError = 'Add at least one product, import a list, or load the Culligan test preset.';
+      render();
+      return true;
+    }
+    setupStep = Math.min(3, setupStep + 1);
+    render();
+    return true;
+  }
+  if (a === 'setup-finish') {
+    readSetupDraftFromDom();
+    try {
+      await Store.createAccount({
+        username: setupDraft.username,
+        passphrase: setupDraft.passphrase,
+        profile: {
+          clientName: setupDraft.clientName,
+          useProductSpecifics: setupDraft.useProductSpecifics === true,
+          productDisplayMode: setupDraft.productDisplayMode,
+          isTestProfile: setupDraft.clientName === CULLIGAN_TEST_CLIENT_NAME,
+          products: setupDraft.products,
+          pay: setupDraft.pay
+        }
+      });
+      setupDraft = defaultSetupDraft();
+      setupStep = 1;
+      render();
+    } catch (err) {
+      authError = err.message || 'Could not create that account.';
+      render();
+    }
+    return true;
+  }
+  return false;
+}
+
 document.addEventListener('click', async (e) => {
   bumpActivity();
+  if (Store.needsLogin()) {
+    const el = e.target.closest('[data-action]');
+    if (el) await handleAuthAction(el.dataset.action, el);
+    return;
+  }
   if (Store.isLocked()) {
     const pinBtn = e.target.closest('[data-action="pin-key"]');
     if (pinBtn) await handlePinKey(pinBtn.dataset.key);
@@ -1232,15 +1652,20 @@ document.addEventListener('click', async (e) => {
 
   if (a === 'sheet-backdrop') { if (e.target === el) closeSheet(); return; }
   if (a === 'close-sheet') { closeSheet(); return; }
-  if (a === 'lock-now') { Store.lock(); pinBuffer = ''; render(); return; }
+  if (a === 'lock-now') { clearSessionBuffers(); Store.lock(); pinBuffer = ''; render(); return; }
+  if (a === 'logout') { logoutNow(); return; }
   if (a === 'voice-memo') { startVoiceMemo(); return; }
 
   if (a === 'add-stop') { stopFormSheet(null); return; }
   if (a === 'edit-stop') { const s = findStop(id); if (s) stopFormSheet(s); return; }
   if (a === 'save-stop') {
     const p = {
-      code: $('#f-code').value, name: $('#f-name').value, address: $('#f-address').value, notes: $('#f-notes').value,
-      tags: $('#f-tags').value.split(/[,;]/).map((t) => t.trim()).filter(Boolean), willCall: $('#f-willcall').checked,
+      stopNumber: String($('#f-code').value || ''),
+      code: String($('#f-code').value || ''),
+      customerName: $('#f-name').value,
+      name: $('#f-name').value,
+      address: $('#f-address').value, notes: $('#f-notes').value,
+      tags: ($('#f-tags') ? $('#f-tags').value : '').split(/[,;]/).map((t) => t.trim()).filter(Boolean), willCall: $('#f-willcall').checked,
       lat: toNumOrNull($('#f-lat').value), lng: toNumOrNull($('#f-lng').value)
     };
     if (!p.name.trim() && !p.address.trim()) { toast('Enter a name or address.'); return; }
@@ -1249,8 +1674,10 @@ document.addEventListener('click', async (e) => {
         const s = findStop(id);
         if (!s) return;
         const addrChanged = s.address !== sanitizeText(p.address, 240);
-        s.code = sanitizeText(p.code, 32);
-        s.name = sanitizeText(p.name, 160);
+        s.stopNumber = sanitizeText(String(p.stopNumber || p.code || ''), 48);
+        s.code = s.stopNumber;
+        s.customerName = sanitizeText(p.customerName || p.name, 160);
+        s.name = s.customerName;
         s.address = sanitizeText(p.address, 240);
         s.notes = sanitizeText(p.notes, 500);
         s.tags = p.tags.map((t) => sanitizeText(t, 60)).filter(Boolean);
@@ -1286,7 +1713,7 @@ document.addEventListener('click', async (e) => {
   if (a === 'load-sample') {
     closeSheet();
     if (stopsOf().length && !confirm('Add the sample stops to this day?')) return;
-    addStops(SAMPLE_STOPS, false);
+    addStops(sampleStopsForProfile(profile()), false);
     currentTab = 'route';
     render(); toast('Sample route loaded (fictional stops)');
     return;
@@ -1345,13 +1772,13 @@ document.addEventListener('click', async (e) => {
   if (a === 'save-complete') {
     const s = findStop(id);
     if (!s) { closeSheet(); return; }
-    const counts = countsFromRows();
+    const counts = useProducts() ? countsFromRows() : {};
     const note = sanitizeText($('#c-note').value, 500);
     Store.logStopResult(selectedDate, id, {
       status: 'done',
       counts,
-      bottleReturns: bottleReturnsValue,
-      bottleReturnsManuallyEdited: bottleReturnsManual,
+      bottleReturns: useProducts() ? bottleReturnsValue : 0,
+      bottleReturnsManuallyEdited: useProducts() ? bottleReturnsManual : false,
       logNote: note
     });
     closeSheet(); render(); toast('Logged at ' + fmtTime(findStop(id) && findStop(id).statusAt));
@@ -1469,8 +1896,8 @@ document.addEventListener('click', async (e) => {
     const pieces = $('#i-pieces').checked;
     const returns = $('#i-returns').checked;
     Store.update((st) => {
-      if (id) { const t = st.settings.itemTypes.find((x) => x.id === id); if (t) { t.name = name; t.countsPieces = pieces; t.autoReturnBottle = returns; } }
-      else st.settings.itemTypes.push({ id: makeUid('it'), name, countsPieces: pieces, autoReturnBottle: returns });
+      if (id) { const t = st.settings.itemTypes.find((x) => x.id === id); if (t) { t.name = name; t.code = sanitizeText(($('#i-code') && $('#i-code').value) || '', 32); t.countsPieces = pieces; t.autoReturnBottle = returns; t.trackReturns = returns; } }
+      else st.settings.itemTypes.push({ id: makeUid('it'), name, code: sanitizeText(($('#i-code') && $('#i-code').value) || '', 32), countsPieces: pieces, autoReturnBottle: returns, trackReturns: returns });
     });
     closeSheet(); render();
     return;
@@ -1492,11 +1919,70 @@ document.addEventListener('click', async (e) => {
   }
   if (a === 'save-pay') {
     Store.update((st) => {
+      st.settings.pay.frequency = $('#pay-frequency').value;
+      st.settings.pay.weekStartDay = Number($('#pay-week-start').value);
       st.settings.pay.hourlyRate = toNumOrNull($('#pay-hourly').value);
+      st.settings.pay.stopRate = toNumOrNull($('#pay-stop').value);
       st.settings.pay.pieceRate = toNumOrNull($('#pay-piece').value);
+      st.settings.pay.palletRate = toNumOrNull($('#pay-pallet').value);
+      st.settings.pay.flatDayRate = toNumOrNull($('#pay-flat').value);
       st.settings.pay.defaultLunchMinutes = parseQtyInput($('#pay-lunch').value);
     });
     toast('Pay settings saved');
+    render();
+    return;
+  }
+  if (a === 'save-profile') {
+    Store.update((st) => {
+      st.profile.clientName = sanitizeText($('#client-name').value, 80) || st.profile.clientName;
+      st.profile.useProductSpecifics = $('#use-products').checked;
+      if ($('#display-mode')) st.profile.productDisplayMode = $('#display-mode').value;
+      if (!st.profile.useProductSpecifics) st.settings.itemTypes = [];
+      else if (!st.settings.itemTypes.length) st.settings.itemTypes = [];
+    });
+    toast('Profile saved');
+    render();
+    return;
+  }
+  if (a === 'load-culligan-preset') {
+    Store.update((st) => {
+      st.profile.clientName = CULLIGAN_TEST_CLIENT_NAME;
+      st.profile.useProductSpecifics = true;
+      st.profile.productDisplayMode = CULLIGAN_PRESET.productDisplayMode;
+      st.profile.isTestProfile = true;
+      st.settings.itemTypes = CULLIGAN_PRESET.products.map((p) => ({ ...p }));
+      st.settings.pay = { ...st.settings.pay, ...CULLIGAN_PRESET.pay };
+    });
+    toast('Culligan test preset loaded');
+    render();
+    return;
+  }
+  if (a === 'import-products') {
+    openSheet('<h2>Import products</h2>' +
+      '<p class="muted small">Paste lines or upload CSV, TSV, or .xlsx. A preview appears before saving.</p>' +
+      '<textarea id="product-import-text" placeholder="code,name"></textarea>' +
+      '<label class="btn ghost block mt-8">Choose a file<input type="file" id="product-import-file" accept=".csv,.tsv,.txt,.xlsx,text/*" hidden /></label>' +
+      '<div id="product-import-preview" class="notice" hidden></div>' +
+      '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Cancel</button>' +
+      '<button class="btn ghost" data-action="preview-products">Preview</button>' +
+      '<button class="btn" data-action="save-imported-products">Save products</button></div>');
+    return;
+  }
+  if (a === 'preview-products' || a === 'save-imported-products') {
+    const parsed = parseProductList($('#product-import-text').value);
+    const preview = $('#product-import-preview');
+    if (preview) {
+      preview.hidden = false;
+      preview.innerHTML = parsed.products.length
+        ? '<b>Preview (' + parsed.products.length + ')</b><ul>' + parsed.products.map((p) => '<li>' + esc((p.code ? p.code + ' — ' : '') + p.name) + '</li>').join('') + '</ul>'
+        : 'No products found.';
+    }
+    if (a === 'preview-products') return;
+    if (!parsed.products.length) { toast('No products found.'); return; }
+    Store.update((st) => {
+      st.settings.itemTypes = normalizeProducts([...(st.settings.itemTypes || []), ...parsed.products], true);
+    });
+    closeSheet(); render(); toast('Products imported');
     return;
   }
   if (a === 'save-security') {
@@ -1536,17 +2022,29 @@ document.addEventListener('click', async (e) => {
   if (a === 'export-daily-csv') { download('route-assistant-daily-' + exportDate() + '.csv', buildDailyCsv(dailyDay(), state()), 'text/csv'); return; }
   if (a === 'export-xlsx') { downloadBlob('route-assistant-daily-' + exportDate() + '.xlsx', buildDailyXlsxBlob(dailyDay(), state())); return; }
   if (a === 'wipe-all') {
-    if (!confirm("Erase all stops, history, settings, and encryption keys from this device? This can't be undone.")) return;
-    await Store.wipeAllData();
+    if (!confirm("Erase this client's stops, history, settings, geocache, and encryption data? Other client accounts on this device stay intact. This can't be undone.")) return;
+    clearSessionBuffers();
+    await Store.wipeCurrentAccount();
     selectedDate = todayKey();
     currentTab = 'route';
-    render(); toast('All data wiped');
+    render(); toast('Current account data wiped');
     return;
   }
 });
 
 document.addEventListener('change', (e) => {
   bumpActivity();
+  if (Store.needsLogin()) {
+    const el = e.target;
+    if (el.id === 'setup-product-file' && el.files && el.files[0]) {
+      parseProductFile(el.files[0]).then((parsed) => {
+        productImportPreview = parsed.products;
+        productImportWarnings = parsed.warnings || [];
+        render();
+      }).catch(() => { authError = 'Could not read that product file.'; render(); });
+    }
+    return;
+  }
   if (Store.isLocked()) return;
   const el = e.target;
   if (el.id === 'route-date' && el.value) { selectedDate = el.value; optimizeStatus = ''; render(); return; }
@@ -1557,6 +2055,33 @@ document.addEventListener('change', (e) => {
       if (!st.days[selectedDate]) Store.getDay(selectedDate, true);
       st.days[selectedDate].lunchMinutes = el.value === '' ? null : Math.max(0, Math.floor(Number(el.value) || 0));
     });
+    return;
+  }
+  if (el.id === 'pallet-count') {
+    Store.update((st) => {
+      if (!st.days[selectedDate]) Store.getDay(selectedDate, true);
+      st.days[selectedDate].palletCount = el.value === '' ? null : Math.max(0, Math.floor(Number(el.value) || 0));
+    });
+    return;
+  }
+  if (el.id === 'setup-product-file' && el.files && el.files[0]) {
+    parseProductFile(el.files[0]).then((parsed) => {
+      productImportPreview = parsed.products;
+      productImportWarnings = parsed.warnings || [];
+      render();
+    }).catch(() => { authError = 'Could not read that product file.'; render(); });
+    return;
+  }
+  if (el.id === 'product-import-file' && el.files && el.files[0]) {
+    parseProductFile(el.files[0]).then((parsed) => {
+      const ta = $('#product-import-text');
+      if (ta) ta.value = parsed.products.map((p) => [p.code, p.name].filter(Boolean).join(',')).join('\n');
+      const preview = $('#product-import-preview');
+      if (preview) {
+        preview.hidden = false;
+        preview.innerHTML = '<b>Preview (' + parsed.products.length + ')</b><ul>' + parsed.products.map((p) => '<li>' + esc((p.code ? p.code + ' — ' : '') + p.name) + '</li>').join('') + '</ul>';
+      }
+    }).catch(() => toast('Could not read that product file.'));
     return;
   }
   if (el.id === 'privacy-blur') {
@@ -1613,7 +2138,7 @@ document.addEventListener('change', (e) => {
 
 document.addEventListener('input', (e) => {
   bumpActivity();
-  if (Store.isLocked()) return;
+  if (Store.needsLogin() || Store.isLocked()) return;
   if (e.target.id === 'history-search') {
     historyQuery = e.target.value;
     const pos = e.target.selectionStart;
@@ -1730,14 +2255,11 @@ window.addEventListener('pagehide', () => applyPrivacyBlur(true));
 window.addEventListener('pageshow', () => { if (!Store.isLocked()) applyPrivacyBlur(false); });
 
 (async function init() {
-  const boot = await Store.initEncrypted();
+  await Store.initEncrypted();
   paintStaticIcons();
   scheduleAutoLock();
-  if (boot.locked) {
-    renderLockScreen();
-  } else {
-    render();
-  }
+  setupDraft = defaultSetupDraft();
+  render();
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
       if (reg && typeof reg.update === 'function') reg.update().catch(() => {});

@@ -17,7 +17,8 @@ AI proxy: [https://route-assistant.curtis-jesse22.workers.dev/](https://route-as
 - **Voice memo** — one tap, 2.0-second silence auto-stop, parse through the Worker, log the stop, and speak confirmation plus the next stop.
 - **Manifest scan** — **Take Photo** opens an in-app camera viewfinder with Snap Photo. **Upload Photo** picks an existing image. If the camera is unavailable, Take Photo falls back to the device camera picker.
 - **Reminders** — Start of Day, On Return / Unload, Clock-Out, and Custom.
-- **Security** — AES-256-GCM encrypted local storage, optional PIN lock, auto-lock, privacy blur, and Wipe All Data.
+- **Multi-client login** — Sign In / Create Account with strict per-client isolation (`ra_client_<profileId>_*`), including a namespaced geocache. The built-in **Culligan (Test Profile)** preset is labeled for testing.
+- **Security** — AES-256-GCM encrypted local storage, optional PIN lock, auto-lock, privacy blur, Logout / Switch Account, and Wipe Current Account Data.
 - **Offline** — service worker uses network-first caching with versioned caches so updates deploy reliably. Relative paths work at `/` and at `/Route-Assistant/`.
 
 ## Privacy

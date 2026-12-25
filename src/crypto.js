@@ -169,6 +169,71 @@ export function generateSaltB64() {
   return bytesToBase64(getRandomBytes(16));
 }
 
+/** SHA-256 hex digest used for hashed username lookup (never stores plaintext usernames). */
+export async function sha256Hex(text) {
+  const subtle = getSubtle();
+  const bytes = new TextEncoder().encode(String(text == null ? '' : text));
+  if (subtle) {
+    const digest = await subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  throw new Error('Web Crypto API unavailable');
+}
+
+export function normalizeUsername(username) {
+  return String(username || '').trim().toLowerCase();
+}
+
+export async function hashUsername(username) {
+  return sha256Hex(normalizeUsername(username));
+}
+
+/** Encrypt raw bytes with AES-256-GCM (used to wrap a client key under a PIN). */
+export async function encryptBytes(plainBytes, key) {
+  const subtle = getSubtle();
+  if (!subtle || !key) throw new Error('Encryption key unavailable');
+  const iv = getRandomBytes(12);
+  const cipherBuf = await subtle.encrypt({ name: 'AES-GCM', iv }, key, plainBytes);
+  return { iv: bytesToBase64(iv), ct: bytesToBase64(new Uint8Array(cipherBuf)) };
+}
+
+export async function decryptBytes(envelope, key) {
+  const subtle = getSubtle();
+  if (!subtle || !key) throw new Error('Decryption key unavailable');
+  if (!envelope || !envelope.iv || !envelope.ct) throw new Error('Invalid encrypted payload');
+  const iv = base64ToBytes(envelope.iv);
+  const ct = base64ToBytes(envelope.ct);
+  const plainBuf = await subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+  return new Uint8Array(plainBuf);
+}
+
+export async function exportRawKey(key) {
+  const subtle = getSubtle();
+  if (!subtle || !key) throw new Error('Encryption key unavailable');
+  return new Uint8Array(await subtle.exportKey('raw', key));
+}
+
+export async function importAesKey(rawBytes, extractable = false) {
+  const subtle = getSubtle();
+  if (!subtle) throw new Error('Web Crypto API unavailable');
+  return subtle.importKey('raw', rawBytes, { name: 'AES-GCM', length: 256 }, extractable, ['encrypt', 'decrypt']);
+}
+
+/** Derive an extractable AES-256-GCM key so it can be wrapped under an optional PIN. */
+export async function deriveExtractableKeyFromSecret(secret, saltBytes, iterations = PBKDF2_ITERATIONS) {
+  const subtle = getSubtle();
+  if (!subtle) throw new Error('Web Crypto API unavailable');
+  const enc = new TextEncoder();
+  const baseKey = await subtle.importKey('raw', enc.encode(String(secret)), 'PBKDF2', false, ['deriveKey']);
+  return subtle.deriveKey(
+    { name: 'PBKDF2', salt: saltBytes, iterations, hash: 'SHA-256' },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    true,
+    ['encrypt', 'decrypt']
+  );
+}
+
 /** Strip control chars and neutralize HTML/script injection vectors on imported text fields. */
 export function sanitizeText(v, maxLen = 500) {
   return String(v == null ? '' : v)
@@ -193,10 +258,58 @@ function deleteIdb(name) {
   });
 }
 
+function listStorageKeys(storage) {
+  const keys = [];
+  try {
+    if (!storage) return keys;
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i);
+      if (k) keys.push(k);
+    }
+  } catch (_) {}
+  return keys;
+}
+
+export function clientStoragePrefix(profileId) {
+  return 'ra_client_' + String(profileId || '') + '_';
+}
+
+export function clientGeocacheKey(profileId) {
+  return clientStoragePrefix(profileId) + 'geocache';
+}
+
+export function clientStateKey(profileId) {
+  return clientStoragePrefix(profileId) + 'state';
+}
+
+export function clientPinKey(profileId) {
+  return clientStoragePrefix(profileId) + 'pin';
+}
+
 /**
- * One-tap cryptographic Wipe All Data:
- * destroys encryption keys, deletes IndexedDB databases, clears localStorage/sessionStorage,
- * and purges Service Worker caches.
+ * Wipe only one client's namespaced localStorage / sessionStorage keys.
+ * Never touches the account registry or any other profile's partition.
+ */
+export function wipeClientStorageKeys(profileId) {
+  const prefix = clientStoragePrefix(profileId);
+  if (!profileId) return [];
+  const removed = [];
+  for (const storage of [
+    typeof localStorage !== 'undefined' ? localStorage : null,
+    typeof sessionStorage !== 'undefined' ? sessionStorage : null
+  ]) {
+    for (const key of listStorageKeys(storage)) {
+      if (key.startsWith(prefix)) {
+        try { storage.removeItem(key); removed.push(key); } catch (_) {}
+      }
+    }
+  }
+  return removed;
+}
+
+/**
+ * Full-device wipe used only by automated tests / recovery.
+ * Production UI must call wipeCurrentAccount instead so other clients stay intact.
  */
 export async function cryptographicWipeAll(dbNames = ['route-assistant-db']) {
   try { if (typeof localStorage !== 'undefined') localStorage.clear(); } catch (_) {}
