@@ -73,8 +73,8 @@ async function createCulliganAccount(p, username = 'culliganqa') {
   await p.waitForSelector('[data-action="auth-mode"]');
   await p.click('[data-action="auth-mode"][data-mode="create"]');
   await p.fill('#auth-username', username);
-  await p.fill('#auth-pass', '2468');
-  await p.fill('#auth-confirm', '2468');
+  await p.fill('#auth-pass', 'culligan-pass');
+  await p.fill('#auth-confirm', 'culligan-pass');
   await p.fill('#auth-client', 'Culligan (Test Profile)');
   await p.click('[data-action="load-culligan-preset"]');
   await p.click('[data-action="setup-next"]');
@@ -92,10 +92,22 @@ try {
   record('launch shows Sign In / Create Account', signInVisible > 0);
 
   await page.click('[data-action="auth-mode"][data-mode="create"]');
+  const createCopy = await page.locator('#auth-root').innerText();
+  record(
+    'create account copy requires 8+ password and 4+ digit PIN',
+    createCopy.includes('Password (8+ characters)') && createCopy.includes('4+ digits') && !/passphrase/i.test(createCopy)
+  );
+  record('create account keeps Culligan preset inside setup only', createCopy.includes('Load Culligan Test Preset'));
   await page.fill('#auth-username', 'fedexqa');
   await page.fill('#auth-pass', '1111');
   await page.fill('#auth-confirm', '1111');
   await page.fill('#auth-client', 'FedEx');
+  await page.click('[data-action="setup-next"]');
+  await page.waitForSelector('.danger-text');
+  const shortPass = await page.locator('.danger-text').innerText();
+  record('account creation rejects passwords under 8 characters', /at least 8 characters/i.test(shortPass), shortPass);
+  await page.fill('#auth-pass', 'fedex-qa-pass');
+  await page.fill('#auth-confirm', 'fedex-qa-pass');
   await page.click('[data-action="setup-next"]');
   await page.click('[data-action="setup-products"][data-yes="0"]');
   await page.click('[data-action="setup-next"]');
@@ -117,6 +129,22 @@ try {
   await page.waitForSelector('.danger-text');
   const badLogin = await page.locator('.danger-text').innerText();
   record('wrong password/PIN is cleanly rejected', /did not match/i.test(badLogin), badLogin);
+  await page.fill('#auth-pass', 'wrong');
+  await page.click('[data-action="auth-signin"]');
+  await page.waitForSelector('.danger-text');
+  await page.fill('#auth-pass', 'wrong');
+  await page.click('[data-action="auth-signin"]');
+  await page.waitForSelector('.danger-text');
+  const lockoutMsg = await page.locator('.danger-text').innerText();
+  record('repeated failed sign-in shows persisted lockout countdown', /Too many attempts/i.test(lockoutMsg), lockoutMsg);
+  await page.evaluate(() => {
+    const raw = localStorage.getItem('ra_auth_lockout_v1');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    parsed.device.until = 0;
+    Object.values(parsed.accounts || {}).forEach((rec) => { rec.until = 0; });
+    localStorage.setItem('ra_auth_lockout_v1', JSON.stringify(parsed));
+  });
 
   await createCulliganAccount(page);
   const header = await page.locator('#topbar-app-name').innerText();
@@ -130,6 +158,89 @@ try {
   await page.waitForSelector('.stop');
   const stopCount = await page.locator('.stop').count();
   record('Load Sample Route adds fictional stops', stopCount >= 7, String(stopCount) + ' stops');
+
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(100);
+  const briefBlur = await page.evaluate(() => document.body.classList.contains('privacy-blur'));
+  const briefLock = await page.locator('.lock-screen').count();
+  const briefStops = await page.locator('.stop').count();
+  record('brief backgrounding shows privacy blur without locking the driver out', briefBlur && briefLock === 0 && briefStops >= 7);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  const clearedBlur = await page.evaluate(() => document.body.classList.contains('privacy-blur'));
+  record('returning before the auto-lock timeout clears privacy blur and keeps route data', clearedBlur === false && (await page.locator('.stop').count()) >= 7);
+
+  await page.click('#lock-now-btn');
+  await page.waitForSelector('.lock-screen');
+  const hiddenDom = await page.locator('#app-view').innerText();
+  const lockCopyBg = await page.locator('.lock-screen').innerText();
+  record(
+    'Lock Now purges the session and hides route data',
+    hiddenDom.includes('Oak St Bakery') === false && /password|PIN/i.test(lockCopyBg) && !/passphrase/i.test(lockCopyBg),
+    lockCopyBg
+  );
+  const signOutVisible = await page.locator('[data-action="lock-sign-out"]').count();
+  record('lock screen offers Sign out', signOutVisible === 1 && /(^|\n)Sign out(\n|$)/.test(lockCopyBg) && !/Switch account/i.test(lockCopyBg));
+  await page.fill('#unlock-pass', 'wrong-pass');
+  await page.click('[data-action="unlock-passphrase"]');
+  await page.waitForSelector('#lock-root .danger-text');
+  await page.fill('#unlock-pass', 'wrong-pass');
+  await page.click('[data-action="unlock-passphrase"]');
+  await page.waitForFunction(() => /did not match|Too many attempts/i.test((document.querySelector('#lock-root .danger-text') || {}).textContent || ''));
+  await page.fill('#unlock-pass', 'wrong-pass');
+  await page.click('[data-action="unlock-passphrase"]');
+  await page.waitForFunction(() => /Too many attempts/i.test((document.querySelector('#lock-root .danger-text') || {}).textContent || ''));
+  const firstCountdown = await page.locator('#lock-root .danger-text').innerText();
+  await page.waitForTimeout(1200);
+  const laterCountdown = await page.locator('#lock-root .danger-text').innerText();
+  record(
+    'password lock screen shows a live lockout countdown',
+    /Too many attempts/i.test(firstCountdown) && /Too many attempts/i.test(laterCountdown),
+    firstCountdown + ' -> ' + laterCountdown
+  );
+  await page.evaluate(() => {
+    const raw = localStorage.getItem('ra_auth_lockout_v1');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    parsed.device.until = 0;
+    parsed.device.fails = 0;
+    Object.values(parsed.accounts || {}).forEach((rec) => { rec.until = 0; rec.fails = 0; });
+    localStorage.setItem('ra_auth_lockout_v1', JSON.stringify(parsed));
+  });
+  await page.waitForFunction(() => !/Too many attempts/i.test((document.querySelector('#lock-root .danger-text') || {}).textContent || ''));
+  await page.fill('#unlock-pass', 'culligan-pass');
+  await page.click('[data-action="unlock-passphrase"]');
+  await page.waitForSelector('.stop', { timeout: 15000 });
+  record('password unlock restores route after Lock Now', (await page.locator('.stop').count()) >= 7);
+
+  await page.evaluate(() => document.dispatchEvent(new Event('ra-qa-expire-autolock')));
+  await page.waitForSelector('.lock-screen');
+  record('exceeding the auto-lock timeout purges the in-memory key and locks the session', (await page.locator('.lock-screen').count()) === 1);
+  await page.fill('#unlock-pass', 'culligan-pass');
+  await page.click('[data-action="unlock-passphrase"]');
+  await page.waitForSelector('.stop', { timeout: 15000 });
+
+  await page.click('#lock-now-btn');
+  await page.waitForSelector('[data-action="lock-sign-out"]');
+  await page.click('[data-action="lock-sign-out"]');
+  await page.waitForSelector('[data-action="auth-signin"]');
+  const signedOutView = await page.locator('#app-view').innerText();
+  const signInCopy = await page.locator('#auth-root').innerText();
+  const blankUser = await page.inputValue('#auth-username');
+  const blankPass = await page.inputValue('#auth-pass');
+  record(
+    'lock screen Sign out returns to a blank Username + Password sign-in screen',
+    (await page.locator('[data-action="auth-signin"]').count()) === 1 && signedOutView.includes('Oak St Bakery') === false && blankUser === '' && blankPass === '' && !/passphrase/i.test(signInCopy) && !/Culligan|FedEx|culliganqa/i.test(signInCopy)
+  );
+  await page.fill('#auth-username', 'culliganqa');
+  await page.fill('#auth-pass', 'culligan-pass');
+  await page.click('[data-action="auth-signin"]');
+  await page.waitForSelector('.stop', { timeout: 15000 });
 
   await page.locator('.next-card [data-action="complete"]').click();
   await page.waitForSelector('.product-row');
@@ -264,10 +375,12 @@ try {
   record('Attempted — Nothing Delivered status', attemptedBadge > 0 && summaryAttempted > 0);
 
   await page.click('[data-tab="settings"]');
-  page.once('dialog', async (dialog) => { await dialog.accept('2468'); });
   await page.click('[data-action="set-pin"]');
+  await page.waitForSelector('#pin-sheet');
+  await page.fill('#pin-sheet', '2468');
+  await page.click('[data-action="save-pin"]');
   await page.waitForTimeout(300);
-  await page.click('[data-action="lock-now"]');
+  await page.click('#lock-now-btn');
   await page.waitForSelector('.lock-screen');
   const lockCopy = await page.locator('.lock-screen').innerText();
   record('PIN lock screen', lockCopy.includes('Enter your PIN to unlock route data.'));
@@ -278,6 +391,10 @@ try {
   });
   const blurred = await page.evaluate(() => document.body.classList.contains('privacy-blur'));
   record('privacy blur when backgrounded/locked', blurred);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
 
   for (const key of ['2', '4', '6', '8', 'OK']) {
     await page.click(`.pin-key[data-key="${key}"]`);
@@ -331,7 +448,81 @@ try {
   await page.click('[data-action="take-manifest-photo"]');
   record('Take Photo falls back to camera file input when getUserMedia fails', await fallbackClicked);
 
-  await page.click('[data-action="close-sheet"]');
+  await page.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 240;
+    canvas.getContext('2d').fillRect(0, 0, 320, 240);
+    const stream = canvas.captureStream(5);
+    navigator.mediaDevices.getUserMedia = async () => stream;
+  });
+  await page.click('[data-action="take-manifest-photo"]');
+  await page.waitForSelector('#manifest-camera-video');
+  await page.click('[data-action="cancel-camera"]');
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(100);
+  record(
+    'getUserMedia settle does not leave a stale picker bypass, and brief backgrounding does not lock',
+    (await page.evaluate(() => document.body.classList.contains('privacy-blur'))) && (await page.locator('.lock-screen').count()) === 0
+  );
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  if (await page.locator('[data-action="close-sheet"]').count()) {
+    await page.click('[data-action="close-sheet"]');
+  }
+
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const chooserPromise = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  const chooser = await chooserPromise;
+  await chooser.setFiles([]);
+  await page.waitForTimeout(50);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(100);
+  record(
+    'canceled file picker and window focus re-arm privacy blur without an instant lock',
+    (await page.evaluate(() => document.body.classList.contains('privacy-blur'))) && (await page.locator('.lock-screen').count()) === 0
+  );
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  if (await page.locator('[data-action="close-sheet"]').count()) {
+    await page.click('[data-action="close-sheet"]');
+  }
+
+  await page.click('[data-action="scan-manifest"]');
+  const failsafeChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await failsafeChooser;
+  await page.waitForTimeout(10100);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(100);
+  record(
+    '10s failsafe disarms a stale intentional picker without locking on a brief app switch',
+    (await page.evaluate(() => document.body.classList.contains('privacy-blur'))) && (await page.locator('.lock-screen').count()) === 0
+  );
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+
+  if (await page.locator('[data-action="close-sheet"]').count()) {
+    await page.click('[data-action="close-sheet"]');
+  }
   await page.click('[data-tab="settings"]');
   page.once('dialog', async (dialog) => { await dialog.accept(); });
   await page.click('[data-action="wipe-all"]');
@@ -343,12 +534,92 @@ try {
   await page.click('[data-action="logout"]');
   await page.waitForSelector('[data-action="auth-signin"]');
   await page.fill('#auth-username', 'fedexqa');
-  await page.fill('#auth-pass', '1111');
+  await page.fill('#auth-pass', 'fedex-qa-pass');
   await page.click('[data-action="auth-signin"]');
   await page.waitForSelector('.stop', { timeout: 15000 });
   const stillFedex = await page.locator('.stop-name').first().innerText();
   const culliganLeak = await page.locator('text=Oak St Bakery').count();
   record('logging back into FedEx shows only FedEx stops', stillFedex.includes('380-3026') && culliganLeak === 0, stillFedex);
+
+  await page.click('[data-tab="settings"]');
+  await page.waitForSelector('text=Team / Admins');
+  const teamCopy = await page.locator('text=Team / Admins').count();
+  record('admin settings show Team / Admins for the first client user', teamCopy > 0);
+  const fedexSettings = await page.locator('#app-view').innerText();
+  record(
+    'signed-in FedEx settings hide the Culligan preset and other clients',
+    !/Load Culligan Test Preset|Culligan|Switch Account|passphrase/i.test(fedexSettings) && fedexSettings.includes('Lock Now') && fedexSettings.includes('30 minutes')
+  );
+  await page.click('[data-action="team-toggle-role"][data-username="fedexqa"]');
+  await page.waitForSelector('#team-admin-pass');
+  const teamPassType = await page.getAttribute('#team-admin-pass', 'type');
+  record('team role change uses a masked password field', teamPassType === 'password');
+  await page.fill('#team-admin-pass', 'fedex-qa-pass');
+  await page.click('[data-action="team-action-confirm"]');
+  await page.waitForTimeout(400);
+  const lastAdminBlocked = await page.locator('#toast').innerText().catch(() => '');
+  record('demoting the last admin is blocked in the UI', /at least one admin/i.test(lastAdminBlocked), lastAdminBlocked);
+  if (await page.locator('[data-action="team-action-cancel"]').count()) {
+    await page.click('[data-action="team-action-cancel"]');
+  }
+  await page.waitForFunction(() => document.querySelector('#toast') && document.querySelector('#toast').hidden);
+
+  await page.waitForSelector('#team-username');
+  await page.fill('#team-username', 'fedex-driver');
+  await page.fill('#team-pass', 'fedex-driver-pass');
+  await page.selectOption('#team-role', 'driver');
+  await page.click('[data-action="team-add"]');
+  await page.waitForSelector('text=fedex-driver', { timeout: 15000 });
+  await page.click('[data-action="logout"]');
+  await page.waitForSelector('[data-action="auth-signin"]');
+  for (let i = 0; i < 3; i++) {
+    await page.fill('#auth-username', 'fedex-driver');
+    await page.fill('#auth-pass', 'wrong-driver');
+    await page.click('[data-action="auth-signin"]');
+    await page.waitForSelector('.danger-text');
+  }
+  await page.click('[data-action="admin-unlock-open"]');
+  await page.waitForSelector('#admin-unlock-form');
+  await page.fill('#admin-target', 'fedex-driver');
+  await page.fill('#admin-username', 'fedexqa');
+  await page.fill('#admin-pass', 'fedex-qa-pass');
+  await page.click('[data-action="admin-clear-lockout"]');
+  try {
+    await page.waitForFunction(() => /Lockout cleared/i.test((document.querySelector('#auth-root') || {}).innerText || ''), { timeout: 20000 });
+  } catch (err) {
+    throw new Error('admin clear UI: ' + (await page.locator('#auth-root').innerText()) + ' fields=' + JSON.stringify(await page.evaluate(() => ({
+      target: document.querySelector('#admin-target') && document.querySelector('#admin-target').value,
+      admin: document.querySelector('#admin-username') && document.querySelector('#admin-username').value,
+      passLen: document.querySelector('#admin-pass') && document.querySelector('#admin-pass').value.length
+    }))));
+  }
+  await page.fill('#auth-username', 'fedex-driver');
+  await page.fill('#auth-pass', 'fedex-driver-pass');
+  await page.click('[data-action="auth-signin"]');
+  await page.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
+  record('client admin can clear a driver lockout from the sign-in screen', (await page.locator('[data-action="load-sample"]').count()) > 0);
+
+  await page.click('[data-action="logout"]');
+  await page.click('[data-action="admin-unlock-open"]');
+  await page.fill('#admin-target', 'fedex-driver');
+  await page.fill('#admin-username', 'fedexqa');
+  await page.fill('#admin-pass', 'fedex-qa-pass');
+  await page.fill('#admin-temp-pass', 'temp-driver-pass');
+  await page.click('[data-action="admin-reset-pass"]');
+  await page.waitForTimeout(400);
+  await page.fill('#auth-username', 'fedex-driver');
+  await page.fill('#auth-pass', 'temp-driver-pass');
+  await page.click('[data-action="auth-signin"]');
+  await page.waitForSelector('[data-action="force-passphrase"]', { timeout: 15000 });
+  record('admin password reset forces a new password and keeps the driver session usable', true);
+  const tempPassType = await page.getAttribute('#temp-pass', 'type');
+  const forceCopy = await page.locator('#app-view').innerText();
+  record('forced password change uses masked password fields', tempPassType === 'password' && !/passphrase/i.test(forceCopy));
+  await page.fill('#temp-pass', 'temp-driver-pass');
+  await page.fill('#new-pass', 'driver-final-pass');
+  await page.fill('#new-pass-confirm', 'driver-final-pass');
+  await page.click('[data-action="force-passphrase"]');
+  await page.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
 
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
   record('zero horizontal overflow on 390x844 mobile', overflow);
@@ -366,13 +637,25 @@ try {
   });
   record('service worker registered under subpath', String(sw).includes('/Route-Assistant/sw.js'), sw);
 
+  const visiblePassphrase = await page.evaluate(() => /passphrase/i.test(document.body.innerText));
+  record('zero user-visible passphrase copy on the current screen', visiblePassphrase === false);
   record('zero console errors', consoleErrors.length === 0, consoleErrors.join(' | '));
   record('zero broken relative paths', failed.length === 0, failed.join(' | '));
 
   const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const desk = await desktop.newPage();
   await desk.goto(base, { waitUntil: 'networkidle' });
+  await desk.click('[data-action="auth-mode"][data-mode="create"]');
+  const deskCopy = await desk.locator('#auth-root').innerText();
+  record(
+    'desktop create account copy requires 8+ password',
+    deskCopy.includes('Password (8+ characters)') && deskCopy.includes('4+ digits') && !/passphrase/i.test(deskCopy)
+  );
   await createCulliganAccount(desk, 'culligandesk');
+  await desk.click('[data-tab="settings"]');
+  await desk.waitForSelector('text=Team / Admins');
+  record('desktop admin settings show Team / Admins', (await desk.locator('text=Team / Admins').count()) > 0);
+  await desk.click('[data-tab="route"]');
   await desk.click('[data-action="load-sample"]');
   await desk.click('.next-card [data-action="complete"]');
   await desk.waitForSelector('[data-row-qty="0"]');

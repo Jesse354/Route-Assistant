@@ -22,14 +22,46 @@ import {
   decryptBytes,
   exportRawKey,
   importAesKey,
-  hashUsername
+  hashUsername,
+  PBKDF2_ITERATIONS,
+  LEGACY_PBKDF2_ITERATIONS
 } from './crypto.js';
 import {
   registerAccount,
   authenticateAccount,
+  upgradeAccountKdf,
+  migrateAccountToEnvelope,
+  addClientUser,
+  changeAccountRole,
+  promoteUserToAdmin,
+  removeClientUser,
+  resetUserPassphrase,
+  changeOwnPassphrase,
+  listClientAccounts,
+  decryptAccountUsername,
+  countClientAdmins,
+  readClientAuditLog,
+  appendClientAuditEvent,
   registryHasAccounts,
-  findAccountByUsername
+  findAccountByUsername,
+  ROLE_ADMIN,
+  ROLE_DRIVER
 } from './accounts.js';
+import {
+  assertAuthNotLockedOut,
+  assertPinNotLockedOut,
+  recordAuthFailure,
+  recordPinFailure,
+  clearAuthLockout,
+  clearPinLockout,
+  authLockoutRemainingMs as readAuthLockoutRemainingMs,
+  pinLockoutRemainingMs as readPinLockoutRemainingMs,
+  assertAdminNotLockedOut,
+  recordAdminFailure,
+  clearAdminLockout,
+  clearAccountLockout,
+  adminLockoutRemainingMs as readAdminLockoutRemainingMs
+} from './lockout.js';
 import {
   cloneCulliganProducts,
   defaultPaySettings,
@@ -54,6 +86,23 @@ export const STOP_STATUS_LABELS = {
 };
 
 export const DEFAULT_ITEM_TYPES = cloneCulliganProducts();
+export const AUTO_LOCK_OPTIONS = [0, 15, 30, 60, 240];
+export const DEFAULT_AUTO_LOCK_MINUTES = 30;
+
+export function normalizeAutoLockMinutes(value) {
+  const n = Math.floor(Number(value));
+  if (AUTO_LOCK_OPTIONS.includes(n)) return n;
+  return DEFAULT_AUTO_LOCK_MINUTES;
+}
+
+export function autoLockDue({ now = Date.now(), lastActivity = now, backgroundedAt = 0, minutes = DEFAULT_AUTO_LOCK_MINUTES } = {}) {
+  const mins = normalizeAutoLockMinutes(minutes);
+  if (mins <= 0) return false;
+  const timeout = mins * 60000;
+  if (now - lastActivity >= timeout) return true;
+  if (backgroundedAt && now - backgroundedAt >= timeout) return true;
+  return false;
+}
 
 export const REMINDER_BUCKETS = [
   ['start', 'Start of Day'],
@@ -130,7 +179,7 @@ export function createDefaultState(profile = {}) {
       depotStart: { label: '', address: '', lat: null, lng: null },
       depotEnd: { label: '', address: '', lat: null, lng: null, sameAsStart: true },
       pay: defaultPaySettings(profile.pay || {}),
-      security: { autoLockMinutes: 5, privacyBlur: true }
+      security: { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, privacyBlur: true }
     },
     days: {},
     history: [],
@@ -247,7 +296,7 @@ export function normalizeState(st, profileHint = {}) {
     defaultLunchMinutes: s.pay.defaultLunchMinutes
   });
   if (!s.security || typeof s.security !== 'object') s.security = def.settings.security;
-  s.security.autoLockMinutes = Math.max(0, Math.floor(Number(s.security.autoLockMinutes ?? 5)));
+  s.security.autoLockMinutes = normalizeAutoLockMinutes(s.security.autoLockMinutes ?? DEFAULT_AUTO_LOCK_MINUTES);
   s.security.privacyBlur = s.security.privacyBlur !== false;
 
   if (!st.days || typeof st.days !== 'object' || Array.isArray(st.days)) st.days = {};
@@ -391,8 +440,13 @@ function hasLegacyV1Data() {
 
 let state = createDefaultState();
 let activeCryptoKey = null;
+let activeAdminKey = null;
 let activeProfileId = null;
 let activeUsernameHash = null;
+let activeUsername = null;
+let activeClientId = null;
+let activeRole = null;
+let mustChangePassphrase = false;
 let signedIn = false;
 let locked = true;
 let persistQueue = Promise.resolve();
@@ -405,6 +459,7 @@ function notify() {
 
 function clearMemorySecrets() {
   activeCryptoKey = null;
+  activeAdminKey = null;
   state = createDefaultState();
   optimizeSnapshots.clear();
 }
@@ -419,13 +474,15 @@ function snapshotForPersist() {
 function persist() {
   if (locked || !signedIn || !activeProfileId) return;
   const { snapshot, geocodeCache } = snapshotForPersist();
-  if (isCryptoAvailable() && activeCryptoKey) {
+  const key = activeCryptoKey;
+  const profileId = activeProfileId;
+  if (isCryptoAvailable() && key) {
     persistQueue = persistQueue
       .then(async () => {
-        const env = await encryptJson(snapshot, activeCryptoKey, { mode: 'client', profileId: activeProfileId });
-        const geoEnv = await encryptJson(geocodeCache, activeCryptoKey, { mode: 'geocache', profileId: activeProfileId });
-        const stateKey = clientStateKey(activeProfileId);
-        const geoKey = clientGeocacheKey(activeProfileId);
+        const env = await encryptJson(snapshot, key, { mode: 'client', profileId });
+        const geoEnv = await encryptJson(geocodeCache, key, { mode: 'geocache', profileId });
+        const stateKey = clientStateKey(profileId);
+        const geoKey = clientGeocacheKey(profileId);
         try {
           if (typeof localStorage !== 'undefined') {
             localStorage.setItem(stateKey, JSON.stringify(env));
@@ -470,7 +527,7 @@ async function decryptLegacyV1(legacyPin) {
   const pinMeta = readJsonKey(PIN_META_KEY);
   if (pinMeta && pinMeta.salt) {
     if (!legacyPin) throw new Error('Enter the previous PIN to migrate existing route data.');
-    const key = await deriveKeyFromSecret(String(legacyPin).trim(), base64ToBytes(pinMeta.salt), pinMeta.iter || 250000);
+    const key = await deriveKeyFromSecret(String(legacyPin).trim(), base64ToBytes(pinMeta.salt), pinMeta.iter || LEGACY_PBKDF2_ITERATIONS);
     let env = readJsonKey(ENC_STORAGE_KEY) || await readIdbMirror(ENC_STORAGE_KEY);
     if (env && env.ct) return normalizeState(await decryptJson(env, key));
     return createDefaultState({ ...CULLIGAN_PRESET, clientName: CULLIGAN_TEST_CLIENT_NAME });
@@ -518,6 +575,25 @@ export const Store = {
   needsLogin() { return !signedIn; },
   hasPin() { return !!readPinMeta(); },
   activeProfileId() { return activeProfileId; },
+  activeUsername() { return activeUsername; },
+  activeClientId() { return activeClientId; },
+  activeRole() { return activeRole; },
+  isAdmin() { return activeRole === ROLE_ADMIN; },
+  mustChangePassphrase() { return mustChangePassphrase === true; },
+  async authLockoutRemainingMs(username) {
+    const accountKey = username
+      ? await hashUsername(username)
+      : (activeUsernameHash || await hashUsername(activeUsername || ''));
+    return readAuthLockoutRemainingMs(accountKey);
+  },
+  pinLockoutRemainingMs() {
+    return readPinLockoutRemainingMs(activeProfileId);
+  },
+  async lockScreenLockoutRemainingMs() {
+    if (readPinMeta()) return readPinLockoutRemainingMs(activeProfileId);
+    const accountKey = activeUsernameHash || await hashUsername(activeUsername || '');
+    return readAuthLockoutRemainingMs(accountKey);
+  },
   hasLegacyV1Data,
   hasAccounts() { return registryHasAccounts(); },
 
@@ -526,6 +602,10 @@ export const Store = {
     locked = true;
     activeProfileId = null;
     activeUsernameHash = null;
+    activeUsername = null;
+    activeClientId = null;
+    activeRole = null;
+    mustChangePassphrase = false;
     clearMemorySecrets();
     return {
       locked: true,
@@ -540,26 +620,77 @@ export const Store = {
     const created = await registerAccount({ username, passphrase });
     activeProfileId = created.profileId;
     activeUsernameHash = created.hash;
+    activeUsername = String(username || '').trim().toLowerCase();
+    activeClientId = created.clientId;
+    activeRole = created.role;
     activeCryptoKey = created.key;
+    activeAdminKey = created.adminKey;
+    mustChangePassphrase = false;
     signedIn = true;
     locked = false;
+    clearAuthLockout(created.hash);
     const preset = profile || {};
     state = createDefaultState({ ...preset, profileId: created.profileId });
     persist();
     await persistQueue;
     notify();
-    return { profileId: created.profileId };
+    return { profileId: created.profileId, clientId: created.clientId, role: created.role };
   },
 
   async login(username, passphrase) {
-    const auth = await authenticateAccount(username, passphrase);
-    const next = await loadClientPartition(auth.profileId, auth.key);
+    const lookup = await findAccountByUsername(username);
+    const accountKey = (lookup && lookup.hash) || await hashUsername(username);
+    assertAuthNotLockedOut(accountKey);
+    let auth;
+    try {
+      auth = await authenticateAccount(username, passphrase);
+    } catch (err) {
+      recordAuthFailure(accountKey);
+      const remaining = readAuthLockoutRemainingMs(accountKey);
+      if (remaining > 0) throw new Error('Too many attempts. Try again in ' + Math.ceil(remaining / 1000) + 's.');
+      throw err;
+    }
+    let vaultKey = auth.key;
+    let next;
+    try {
+      next = await loadClientPartition(auth.profileId, vaultKey);
+    } catch (err) {
+      if (auth.legacyVaultKey) next = await loadClientPartition(auth.profileId, auth.legacyVaultKey);
+      else throw err;
+    }
     activeProfileId = auth.profileId;
     activeUsernameHash = auth.hash;
-    activeCryptoKey = auth.key;
+    activeUsername = String(username || '').trim().toLowerCase();
+    activeClientId = auth.clientId || null;
+    activeRole = auth.role || ROLE_ADMIN;
+    activeCryptoKey = vaultKey;
+    activeAdminKey = auth.adminKey || null;
+    mustChangePassphrase = auth.mustChangePassphrase === true;
     state = next;
     signedIn = true;
     locked = false;
+    if ((auth.iter || LEGACY_PBKDF2_ITERATIONS) < PBKDF2_ITERATIONS) {
+      await upgradeAccountKdf(username, passphrase);
+      writePinMeta(null);
+    }
+    if (!auth.envelope) {
+      const migrated = await migrateAccountToEnvelope({
+        username,
+        passphrase,
+        vaultKey: auth.legacyVaultKey || auth.key
+      });
+      activeCryptoKey = migrated.key;
+      activeAdminKey = migrated.adminKey || activeAdminKey;
+      activeClientId = migrated.clientId;
+      activeRole = migrated.role;
+      persist();
+      await persistQueue;
+      writePinMeta(null);
+    } else if (activeRole === ROLE_ADMIN && !activeAdminKey) {
+      const refreshed = await authenticateAccount(username, passphrase);
+      activeAdminKey = refreshed.adminKey || null;
+    }
+    clearAuthLockout(auth.hash);
     notify();
     return true;
   },
@@ -569,7 +700,12 @@ export const Store = {
     const created = await registerAccount({ username, passphrase });
     activeProfileId = created.profileId;
     activeUsernameHash = created.hash;
+    activeUsername = String(username || '').trim().toLowerCase();
+    activeClientId = created.clientId;
+    activeRole = created.role;
     activeCryptoKey = created.key;
+    activeAdminKey = created.adminKey;
+    mustChangePassphrase = false;
     signedIn = true;
     locked = false;
     migrated.schemaVersion = 3;
@@ -606,6 +742,10 @@ export const Store = {
     locked = true;
     activeProfileId = null;
     activeUsernameHash = null;
+    activeUsername = null;
+    activeClientId = null;
+    activeRole = null;
+    mustChangePassphrase = false;
     clearMemorySecrets();
     notify();
     return true;
@@ -614,12 +754,16 @@ export const Store = {
   async setPin(pin) {
     if (!signedIn || locked) throw new Error('Sign in before setting a PIN');
     const clean = String(pin || '').trim();
-    if (clean.length < 4) throw new Error('PIN must be at least 4 characters');
+    if (!/^\d{4,}$/.test(clean)) throw new Error('PIN must be at least 4 digits');
     const saltB64 = generateSaltB64();
-    const pinKey = await deriveKeyFromSecret(clean, base64ToBytes(saltB64));
+    const pinKey = await deriveKeyFromSecret(clean, base64ToBytes(saltB64), PBKDF2_ITERATIONS);
     const raw = await exportRawKey(activeCryptoKey);
-    const wrapped = await encryptBytes(raw, pinKey);
-    writePinMeta({ v: 2, salt: saltB64, iter: 250000, wrapped });
+    try {
+      const wrapped = await encryptBytes(raw, pinKey);
+      writePinMeta({ v: 2, salt: saltB64, iter: PBKDF2_ITERATIONS, wrapped });
+    } finally {
+      raw.fill(0);
+    }
     notify();
     return true;
   },
@@ -630,32 +774,94 @@ export const Store = {
     if (!activeProfileId && signedIn === false && meta.wrapped) {
       throw new Error('Sign in first');
     }
-    const pinKey = await deriveKeyFromSecret(String(pin || '').trim(), base64ToBytes(meta.salt), meta.iter || 250000);
-    if (meta.wrapped) {
-      const raw = await decryptBytes(meta.wrapped, pinKey);
-      const key = await importAesKey(raw, true);
-      const profileId = activeProfileId || (state.profile && state.profile.profileId);
-      if (!profileId) throw new Error('No active profile');
-      state = await loadClientPartition(profileId, key);
-      activeCryptoKey = key;
-      activeProfileId = profileId;
-      signedIn = true;
-      locked = false;
-      notify();
-      return true;
+    assertPinNotLockedOut(activeProfileId);
+    const clean = String(pin || '').trim();
+    try {
+      const pinKey = await deriveKeyFromSecret(clean, base64ToBytes(meta.salt), meta.iter || LEGACY_PBKDF2_ITERATIONS);
+      if (meta.wrapped) {
+        const raw = await decryptBytes(meta.wrapped, pinKey);
+        try {
+          const key = await importAesKey(raw, true);
+          const profileId = activeProfileId || (state.profile && state.profile.profileId);
+          if (!profileId) throw new Error('No active profile');
+          state = await loadClientPartition(profileId, key);
+          activeCryptoKey = key;
+          activeProfileId = profileId;
+          signedIn = true;
+          locked = false;
+          if ((meta.iter || LEGACY_PBKDF2_ITERATIONS) < PBKDF2_ITERATIONS) {
+            const saltB64 = generateSaltB64();
+            const upgradedPinKey = await deriveKeyFromSecret(clean, base64ToBytes(saltB64), PBKDF2_ITERATIONS);
+            const rawUpgrade = await exportRawKey(key);
+            try {
+              writePinMeta({ v: 2, salt: saltB64, iter: PBKDF2_ITERATIONS, wrapped: await encryptBytes(rawUpgrade, upgradedPinKey) });
+            } finally {
+              rawUpgrade.fill(0);
+            }
+          }
+          clearPinLockout(profileId);
+          notify();
+          return true;
+        } finally {
+          raw.fill(0);
+        }
+      }
+      throw new Error('That PIN did not match. Try again.');
+    } catch (err) {
+      if (/Too many attempts/.test(err && err.message)) throw err;
+      recordPinFailure(activeProfileId);
+      const remaining = readPinLockoutRemainingMs(activeProfileId);
+      if (remaining > 0) throw new Error('Too many attempts. Try again in ' + Math.ceil(remaining / 1000) + 's.');
+      throw new Error('That PIN did not match. Try again.');
     }
-    throw new Error('That PIN did not match. Try again.');
+  },
+
+  async unlockWithPassphrase(passphrase) {
+    if (!activeUsername) throw new Error('Sign in first');
+    return Store.login(activeUsername, passphrase);
   },
 
   lock() {
-    if (!signedIn || !readPinMeta()) return false;
+    if (!signedIn) return false;
+    if (!readPinMeta()) return Store.lockSession();
+    persist();
     locked = true;
     activeCryptoKey = null;
+    activeAdminKey = null;
     const profileId = activeProfileId;
     const usernameHash = activeUsernameHash;
+    const username = activeUsername;
+    const clientId = activeClientId;
+    const role = activeRole;
     state = createDefaultState({ profileId });
     activeProfileId = profileId;
     activeUsernameHash = usernameHash;
+    activeUsername = username;
+    activeClientId = clientId;
+    activeRole = role;
+    optimizeSnapshots.clear();
+    notify();
+    return true;
+  },
+
+  /** Purge the in-memory AES key and lock, even when no PIN is set. */
+  lockSession() {
+    if (!signedIn) return false;
+    persist();
+    locked = true;
+    activeCryptoKey = null;
+    activeAdminKey = null;
+    const profileId = activeProfileId;
+    const usernameHash = activeUsernameHash;
+    const username = activeUsername;
+    const clientId = activeClientId;
+    const role = activeRole;
+    state = createDefaultState({ profileId });
+    activeProfileId = profileId;
+    activeUsernameHash = usernameHash;
+    activeUsername = username;
+    activeClientId = clientId;
+    activeRole = role;
     optimizeSnapshots.clear();
     notify();
     return true;
@@ -696,8 +902,13 @@ export const Store = {
   /** Full wipe for automated tests. Production UI uses wipeCurrentAccount. */
   async wipeAllData() {
     activeCryptoKey = null;
+    activeAdminKey = null;
     activeProfileId = null;
     activeUsernameHash = null;
+    activeUsername = null;
+    activeClientId = null;
+    activeRole = null;
+    mustChangePassphrase = false;
     signedIn = false;
     locked = true;
     optimizeSnapshots.clear();
@@ -752,7 +963,7 @@ export const Store = {
 
   async exportEncryptedBackup(passphrase) {
     if (!passphrase || String(passphrase).length < 6) {
-      throw new Error('Passphrase must be at least 6 characters');
+      throw new Error('Password must be at least 6 characters');
     }
     const env = await encryptBackup({ app: 'Route Assistant', state }, passphrase);
     return JSON.stringify(env, null, 2);
@@ -993,6 +1204,197 @@ export const Store = {
     persist();
     notify();
     return true;
+  },
+
+  async listTeam() {
+    if (!signedIn || locked || activeRole !== ROLE_ADMIN || !activeClientId || !activeAdminKey) return [];
+    const rows = [];
+    for (const rec of listClientAccounts(activeClientId)) {
+      rows.push({
+        hash: rec.hash,
+        username: await decryptAccountUsername(rec, activeAdminKey),
+        role: rec.role || ROLE_DRIVER,
+        profileId: rec.profileId,
+        mustChangePassphrase: rec.mustChangePassphrase === true
+      });
+    }
+    return rows;
+  },
+
+  async addTeamUser({ username, passphrase, role }) {
+    if (!signedIn || locked || activeRole !== ROLE_ADMIN || !activeAdminKey) {
+      throw new Error('Only a client admin can add users');
+    }
+    const created = await registerAccount({
+      username,
+      passphrase,
+      clientId: activeClientId,
+      role: role === ROLE_ADMIN ? ROLE_ADMIN : ROLE_DRIVER,
+      adminKey: activeAdminKey
+    });
+    const empty = createDefaultState({ profileId: created.profileId, clientName: state.profile && state.profile.clientName });
+    const env = await encryptJson(empty, created.key, { mode: 'client', profileId: created.profileId });
+    const geoEnv = await encryptJson({}, created.key, { mode: 'geocache', profileId: created.profileId });
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(clientStateKey(created.profileId), JSON.stringify(env));
+        localStorage.setItem(clientGeocacheKey(created.profileId), JSON.stringify(geoEnv));
+      }
+    } catch (_) {}
+    await appendClientAuditEvent(activeClientId, activeAdminKey, {
+      type: 'add_user',
+      actor: activeUsername,
+      target: username
+    });
+    notify();
+    return created;
+  },
+
+  async changeTeamRoleWithPassphrases({ adminPassphrase, username, role, targetPassphrase }) {
+    if (!signedIn || locked || activeRole !== ROLE_ADMIN) throw new Error('Only a client admin can change roles');
+    if (role === ROLE_ADMIN) {
+      await promoteUserToAdmin({
+        actorUsername: activeUsername,
+        actorPassphrase: adminPassphrase,
+        targetUsername: username,
+        targetPassphrase
+      });
+    } else {
+      const target = await findAccountByUsername(username);
+      if (target && target.role === ROLE_ADMIN && countClientAdmins(activeClientId) <= 1) {
+        throw new Error('Each client must keep at least one admin');
+      }
+      await changeAccountRole({
+        actorUsername: activeUsername,
+        actorPassphrase: adminPassphrase,
+        targetUsername: username,
+        role: ROLE_DRIVER
+      });
+    }
+    await appendClientAuditEvent(activeClientId, activeAdminKey, {
+      type: 'role_change',
+      actor: activeUsername,
+      target: username
+    });
+    const selfDemoted = String(username || '').trim().toLowerCase() === activeUsername && role !== ROLE_ADMIN;
+    if (selfDemoted) {
+      activeRole = ROLE_DRIVER;
+      activeAdminKey = null;
+    }
+    notify();
+    return { ok: true, selfDemoted };
+  },
+
+  async removeTeamUser({ adminPassphrase, username }) {
+    if (!signedIn || locked || activeRole !== ROLE_ADMIN) throw new Error('Only a client admin can remove users');
+    const target = await findAccountByUsername(username);
+    if (!target || target.clientId !== activeClientId) throw new Error('That admin action is not allowed');
+    if (target.role === ROLE_ADMIN && countClientAdmins(activeClientId) <= 1) {
+      throw new Error('Each client must keep at least one admin');
+    }
+    await removeClientUser({
+      actorUsername: activeUsername,
+      actorPassphrase: adminPassphrase,
+      targetUsername: username
+    });
+    wipeClientStorageKeys(target.profileId);
+    await appendClientAuditEvent(activeClientId, activeAdminKey, {
+      type: 'remove_user',
+      actor: activeUsername,
+      target: username
+    });
+    if (target.hash === activeUsernameHash) {
+      Store.logout();
+      return { ok: true, loggedOut: true };
+    }
+    notify();
+    return { ok: true, loggedOut: false };
+  },
+
+  async readAuditLog() {
+    if (!signedIn || locked || activeRole !== ROLE_ADMIN || !activeAdminKey) return [];
+    return readClientAuditLog(activeClientId, activeAdminKey);
+  },
+
+  async changePassphrase({ currentPassphrase, nextPassphrase }) {
+    if (!signedIn || locked || !activeUsername) throw new Error('Sign in before changing password');
+    const changed = await changeOwnPassphrase({
+      username: activeUsername,
+      currentPassphrase,
+      nextPassphrase
+    });
+    activeCryptoKey = changed.key;
+    activeAdminKey = changed.adminKey || activeAdminKey;
+    mustChangePassphrase = false;
+    notify();
+    return true;
+  },
+
+  async adminClearLockout({ targetUsername, adminUsername, adminPassphrase }) {
+    const adminKeyName = await hashUsername('admin-unlock:' + String(adminUsername || ''));
+    assertAdminNotLockedOut(adminKeyName);
+    try {
+      const admin = await authenticateAccount(adminUsername, adminPassphrase);
+      const target = await findAccountByUsername(targetUsername);
+      if (!target || admin.role !== ROLE_ADMIN || admin.clientId !== target.clientId || !admin.adminKey) {
+        throw new Error('That admin unlock did not match');
+      }
+      clearAccountLockout(target.hash, target.profileId);
+      if (admin.adminKey) {
+        await appendClientAuditEvent(admin.clientId, admin.adminKey, {
+          type: 'clear_lockout',
+          actor: adminUsername,
+          target: targetUsername
+        });
+      }
+      clearAdminLockout(adminKeyName);
+      return true;
+    } catch (err) {
+      if (/Too many attempts/.test(err && err.message)) throw err;
+      recordAdminFailure(adminKeyName);
+      const remaining = readAdminLockoutRemainingMs(adminKeyName);
+      if (remaining > 0) throw new Error('Too many attempts. Try again in ' + Math.ceil(remaining / 1000) + 's.');
+      throw new Error('That admin unlock did not match');
+    }
+  },
+
+  async adminResetPassphrase({ targetUsername, adminUsername, adminPassphrase, temporaryPassphrase }) {
+    const adminKeyName = await hashUsername('admin-unlock:' + String(adminUsername || ''));
+    assertAdminNotLockedOut(adminKeyName);
+    try {
+      const reset = await resetUserPassphrase({
+        adminUsername,
+        adminPassphrase,
+        targetUsername,
+        temporaryPassphrase
+      });
+      const target = await findAccountByUsername(targetUsername);
+      clearAccountLockout(reset.hash, reset.profileId);
+      try {
+        if (typeof localStorage !== 'undefined') localStorage.removeItem(clientPinKey(reset.profileId));
+      } catch (_) {}
+      const admin = await authenticateAccount(adminUsername, adminPassphrase);
+      if (admin.adminKey) {
+        await appendClientAuditEvent(admin.clientId, admin.adminKey, {
+          type: 'reset_passphrase',
+          actor: adminUsername,
+          target: targetUsername
+        });
+      }
+      clearAdminLockout(adminKeyName);
+      return true;
+    } catch (err) {
+      if (/at least 8 characters/.test(err && err.message)) throw err;
+      if (/Too many attempts/.test(err && err.message)) throw err;
+      recordAdminFailure(adminKeyName);
+      const remaining = readAdminLockoutRemainingMs(adminKeyName);
+      if (remaining > 0) throw new Error('Too many attempts. Try again in ' + Math.ceil(remaining / 1000) + 's.');
+      throw new Error('That admin unlock did not match');
+    }
+  },
+
+  async adminLockoutRemainingMs(adminUsername) {
+    return readAdminLockoutRemainingMs(await hashUsername('admin-unlock:' + String(adminUsername || '')));
   }
 };
 

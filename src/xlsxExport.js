@@ -424,15 +424,14 @@ export function buildDailyXlsxBytes(day, state) {
   ]);
 }
 
-function csvCell(v) {
+export function csvCell(v) {
   let s = String(v == null ? '' : v);
-  if (/^[=+\-@]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) s = "'" + s;
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
   return '"' + s.replace(/"/g, '""') + '"';
 }
 
 function csvStopNumber(v) {
-  const s = String(v == null ? '' : v);
-  return '"' + s.replace(/"/g, '""') + '"';
+  return csvCell(v);
 }
 
 export function buildDailyCsv(day, state) {

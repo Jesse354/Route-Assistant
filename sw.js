@@ -1,4 +1,4 @@
-const CACHE_NAME = 'route-assistant-app-v2.1.0';
+const CACHE_NAME = 'route-assistant-app-v2.4.0';
 const APP_SHELL = [
   './',
   './index.html',
@@ -18,6 +18,7 @@ const APP_SHELL = [
   './src/aiClient.js',
   './src/qtyInput.js',
   './src/accounts.js',
+  './src/lockout.js',
   './src/profile.js',
   './src/pay.js',
   './src/productImport.js'
@@ -39,6 +40,21 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function appShellPath(url) {
+  const scope = new URL(self.registration.scope);
+  let path = url.pathname;
+  if (path.startsWith(scope.pathname)) path = path.slice(scope.pathname.length - (scope.pathname.endsWith('/') ? 1 : 0));
+  if (!path.startsWith('/')) path = '/' + path;
+  if (path === '/' || path === '') return './';
+  return '.' + path;
+}
+
+function isStaticAppShellRequest(url) {
+  if (url.search) return false;
+  const rel = appShellPath(url);
+  return APP_SHELL.includes(rel) || APP_SHELL.includes(rel.replace(/\/$/, '/index.html'));
+}
+
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
 
@@ -49,6 +65,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   if (url.origin !== self.location.origin) return;
+  if (!isStaticAppShellRequest(url)) return;
 
   event.respondWith(
     fetch(event.request, { cache: 'no-cache' })

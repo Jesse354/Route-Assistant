@@ -4,7 +4,8 @@
 const KEY_DB_NAME = 'route-assistant-keys';
 const KEY_STORE = 'keys';
 const DEVICE_KEY_ID = 'device_aes_gcm_v1';
-const PBKDF2_ITERATIONS = 250000;
+export const PBKDF2_ITERATIONS = 600000;
+export const LEGACY_PBKDF2_ITERATIONS = 250000;
 
 function getSubtle() {
   if (typeof globalThis !== 'undefined' && globalThis.crypto && globalThis.crypto.subtle) {
@@ -17,10 +18,18 @@ function getRandomBytes(len) {
   const buf = new Uint8Array(len);
   if (typeof globalThis !== 'undefined' && globalThis.crypto && globalThis.crypto.getRandomValues) {
     globalThis.crypto.getRandomValues(buf);
-  } else {
-    for (let i = 0; i < len; i++) buf[i] = Math.floor(Math.random() * 256);
+    return buf;
   }
-  return buf;
+  throw new Error('Secure random number generator unavailable');
+}
+
+function bytesToHex(bytes) {
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Cryptographically random hex string (default 128-bit). */
+export function randomHex(byteLen = 16) {
+  return bytesToHex(getRandomBytes(byteLen));
 }
 
 export function bytesToBase64(bytes) {
@@ -169,13 +178,13 @@ export function generateSaltB64() {
   return bytesToBase64(getRandomBytes(16));
 }
 
-/** SHA-256 hex digest used for hashed username lookup (never stores plaintext usernames). */
+/** SHA-256 hex digest. Used only for legacy unsalted username registry fallback. */
 export async function sha256Hex(text) {
   const subtle = getSubtle();
   const bytes = new TextEncoder().encode(String(text == null ? '' : text));
   if (subtle) {
     const digest = await subtle.digest('SHA-256', bytes);
-    return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    return bytesToHex(new Uint8Array(digest));
   }
   throw new Error('Web Crypto API unavailable');
 }
@@ -184,8 +193,98 @@ export function normalizeUsername(username) {
   return String(username || '').trim().toLowerCase();
 }
 
-export async function hashUsername(username) {
+export const DEVICE_USERNAME_HMAC_STORAGE_KEY = 'ra_device_username_hmac_v1';
+const DEVICE_USERNAME_HMAC_IDB_ID = 'device_username_hmac_v1';
+let deviceUsernameHmacSecretPromise = null;
+
+function readLocalDeviceHmacSecret() {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(DEVICE_USERNAME_HMAC_STORAGE_KEY);
+    if (!raw) return null;
+    const bytes = base64ToBytes(raw);
+    return bytes && bytes.length === 32 ? bytes : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeLocalDeviceHmacSecret(bytes) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(DEVICE_USERNAME_HMAC_STORAGE_KEY, bytesToBase64(bytes));
+  } catch (_) {}
+}
+
+function coerceHmacSecretBytes(value) {
+  if (!value) return null;
+  if (value instanceof Uint8Array && value.length === 32) return value;
+  if (value instanceof ArrayBuffer && value.byteLength === 32) return new Uint8Array(value);
+  if (typeof value === 'string') {
+    try {
+      const bytes = base64ToBytes(value);
+      return bytes && bytes.length === 32 ? bytes : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Drop the in-memory HMAC secret cache after a full-device wipe. */
+export function resetDeviceUsernameHmacSecretCache() {
+  deviceUsernameHmacSecretPromise = null;
+}
+
+/**
+ * Persist a random 256-bit per-device secret used to HMAC username registry keys.
+ * Stored in IndexedDB when available, with a dedicated localStorage fallback.
+ */
+export async function getOrCreateDeviceUsernameHmacSecret() {
+  if (!deviceUsernameHmacSecretPromise) {
+    deviceUsernameHmacSecretPromise = (async () => {
+      const fromIdb = coerceHmacSecretBytes(await idbGetKey(DEVICE_USERNAME_HMAC_IDB_ID));
+      const fromLocal = readLocalDeviceHmacSecret();
+      let secret = fromIdb || fromLocal;
+      if (!secret) secret = getRandomBytes(32);
+      writeLocalDeviceHmacSecret(secret);
+      await idbPutKey(DEVICE_USERNAME_HMAC_IDB_ID, secret);
+      return secret;
+    })().catch((err) => {
+      deviceUsernameHmacSecretPromise = null;
+      throw err;
+    });
+  }
+  return deviceUsernameHmacSecretPromise;
+}
+
+export async function hmacSha256Hex(keyBytes, message) {
+  const subtle = getSubtle();
+  if (!subtle) throw new Error('Web Crypto API unavailable');
+  const cryptoKey = await subtle.importKey(
+    'raw',
+    keyBytes,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await subtle.sign(
+    'HMAC',
+    cryptoKey,
+    new TextEncoder().encode(String(message == null ? '' : message))
+  );
+  return bytesToHex(new Uint8Array(sig));
+}
+
+/** Legacy unsalted SHA-256(username) registry key used before per-device HMAC. */
+export async function legacyHashUsername(username) {
   return sha256Hex(normalizeUsername(username));
+}
+
+/** Per-device HMAC-SHA-256 registry key. Never stores plaintext usernames. */
+export async function hashUsername(username) {
+  const secret = await getOrCreateDeviceUsernameHmacSecret();
+  return hmacSha256Hex(secret, normalizeUsername(username));
 }
 
 /** Encrypt raw bytes with AES-256-GCM (used to wrap a client key under a PIN). */
@@ -217,6 +316,33 @@ export async function importAesKey(rawBytes, extractable = false) {
   const subtle = getSubtle();
   if (!subtle) throw new Error('Web Crypto API unavailable');
   return subtle.importKey('raw', rawBytes, { name: 'AES-GCM', length: 256 }, extractable, ['encrypt', 'decrypt']);
+}
+
+/** Generate a random extractable AES-256-GCM key for DEK / Client Admin Key use. */
+export async function generateAesKey(extractable = true) {
+  const subtle = getSubtle();
+  if (!subtle) throw new Error('Web Crypto API unavailable');
+  return subtle.generateKey({ name: 'AES-GCM', length: 256 }, extractable, ['encrypt', 'decrypt']);
+}
+
+/** Wrap an AES key under another AES key. Temporary raw bytes are always zeroed. */
+export async function wrapAesKey(targetKey, wrappingKey) {
+  const raw = await exportRawKey(targetKey);
+  try {
+    return await encryptBytes(raw, wrappingKey);
+  } finally {
+    raw.fill(0);
+  }
+}
+
+/** Unwrap an AES key. Temporary raw bytes are always zeroed. */
+export async function unwrapAesKey(envelope, wrappingKey, extractable = true) {
+  const raw = await decryptBytes(envelope, wrappingKey);
+  try {
+    return await importAesKey(raw, extractable);
+  } finally {
+    raw.fill(0);
+  }
 }
 
 /** Derive an extractable AES-256-GCM key so it can be wrapped under an optional PIN. */
@@ -312,6 +438,7 @@ export function wipeClientStorageKeys(profileId) {
  * Production UI must call wipeCurrentAccount instead so other clients stay intact.
  */
 export async function cryptographicWipeAll(dbNames = ['route-assistant-db']) {
+  resetDeviceUsernameHmacSecretCache();
   try { if (typeof localStorage !== 'undefined') localStorage.clear(); } catch (_) {}
   try { if (typeof sessionStorage !== 'undefined') sessionStorage.clear(); } catch (_) {}
   await Promise.all([KEY_DB_NAME, ...dbNames].map((n) => deleteIdb(n)));
