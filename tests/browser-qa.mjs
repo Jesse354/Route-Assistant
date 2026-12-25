@@ -49,7 +49,8 @@ const browser = await chromium.launch({
 const context = await browser.newContext({
   viewport: { width: 390, height: 844 },
   isMobile: true,
-  hasTouch: true
+  hasTouch: true,
+  acceptDownloads: true
 });
 const page = await context.newPage();
 const consoleErrors = [];
@@ -81,6 +82,7 @@ async function createCulliganAccount(p, username = 'culliganqa') {
   await p.waitForSelector('[data-action="setup-products"]');
   await p.click('[data-action="setup-next"]');
   await p.waitForSelector('[data-action="setup-finish"]');
+  await p.waitForSelector('[data-action="setup-billing-cadence"]');
   await p.click('[data-action="setup-finish"]');
   await p.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
 }
@@ -111,8 +113,46 @@ try {
   await page.click('[data-action="setup-next"]');
   await page.click('[data-action="setup-products"][data-yes="0"]');
   await page.click('[data-action="setup-next"]');
-  await page.fill('#setup-pay-stop', '1.25');
-  await page.fill('#setup-pay-flat', '40');
+  await page.waitForSelector('[data-action="setup-billing-cadence"]');
+  const step3Copy = await page.locator('#auth-root').innerText();
+  const paymentInputs = await page.locator('#auth-root input').evaluateAll((els) => els.map((el) => ({
+    id: el.id, name: el.name, type: el.type, autocomplete: el.autocomplete, placeholder: el.placeholder
+  })));
+  record(
+    'Step 3 shows Client Billing Schedule with cadence, tiers, and cancel note',
+    step3Copy.includes('Client Billing Schedule') &&
+      step3Copy.includes('Monthly') &&
+      step3Copy.includes('6-Month') &&
+      step3Copy.includes('5% off up-front') &&
+      step3Copy.includes('Annual') &&
+      step3Copy.includes('10% off up-front') &&
+      step3Copy.includes('Cancel anytime — access continues through the end of your billing cycle. No payment details are collected inside the app.') &&
+      step3Copy.includes('Tier 1 — Text-Only') &&
+      step3Copy.includes('$4.99/mo') &&
+      step3Copy.includes('Tier 2 — Push-to-Talk Voice AI') &&
+      step3Copy.includes('$7.99/mo') &&
+      step3Copy.includes('Tier 3 — Live Voice AI (Capped + unlimited PTT)') &&
+      step3Copy.includes('Tier 3 Light — 2 hrs/mo Live Voice + unlimited PTT') &&
+      step3Copy.includes('Tier 4 — Full-Shift Live Voice (10 hrs/wk + unlimited PTT)') &&
+      step3Copy.includes('Tier 4 Full-Shift Direct B2B — 10 hrs/wk Live Voice + unlimited PTT') &&
+      step3Copy.includes('Tier 4 Full-Shift App Store — 10 hrs/wk Live Voice + unlimited PTT') &&
+      step3Copy.includes('Live Voice Top-Up: $6.99/hr') &&
+      !/Tier 3 Full-Shift/i.test(step3Copy) &&
+      !/Hourly|Per stop|Pay period|Payment schedule|Est\. pay/i.test(step3Copy)
+  );
+  record(
+    'Step 3 has zero card, CVV, bank, routing, or ACH inputs',
+    paymentInputs.every((el) => !/card|cvv|cvc|routing|iban|ach|bank|account.?number/i.test([el.id, el.name, el.autocomplete, el.placeholder].join(' '))) &&
+      (await page.locator('#auth-root input[autocomplete*="cc-"], #auth-root input[name*="card" i], #auth-root input[name*="cvv" i]').count()) === 0,
+    JSON.stringify(paymentInputs)
+  );
+  await page.click('[data-action="setup-billing-cadence"][data-cadence="annual"]');
+  const annualCopy = await page.locator('#auth-root').innerText();
+  record('annual cadence shows approved yearly tier prices', annualCopy.includes('$53.89 / yr') && annualCopy.includes('$86.29 / yr') && annualCopy.includes('$3,563.89 / yr'));
+  await page.click('[data-action="setup-billing-tier"][data-tier="tier3_light"]');
+  await page.screenshot({ path: '/opt/cursor/artifacts/mobile_step3_client_billing_schedule.png', fullPage: true });
+  await page.click('[data-action="setup-billing-cadence"][data-cadence="monthly"]');
+  await page.click('[data-action="setup-billing-tier"][data-tier="tier2_ptt"]');
   await page.click('[data-action="setup-finish"]');
   await page.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
   await page.click('[data-action="load-sample"]');
@@ -373,6 +413,8 @@ try {
   const attemptedBadge = await page.locator('.badge.attempted').count();
   const summaryAttempted = await page.locator('.stat span', { hasText: 'Attempted' }).count();
   record('Attempted — Nothing Delivered status', attemptedBadge > 0 && summaryAttempted > 0);
+  const routeCopy = await page.locator('#app-view').innerText();
+  record('route summary keeps stop totals and hides employee pay', /Delivered/.test(routeCopy) && /Attempted/.test(routeCopy) && !/Est\. pay|Hourly Pay|Payment schedule/i.test(routeCopy));
 
   await page.click('[data-tab="settings"]');
   await page.click('[data-action="set-pin"]');
@@ -550,6 +592,52 @@ try {
     'signed-in FedEx settings hide the Culligan preset and other clients',
     !/Load Culligan Test Preset|Culligan|Switch Account|passphrase/i.test(fedexSettings) && fedexSettings.includes('Lock Now') && fedexSettings.includes('30 minutes')
   );
+  record(
+    'Settings Billing Schedule shows saved plan without payroll fields',
+    fedexSettings.includes('Billing Schedule') &&
+      fedexSettings.includes('Tier 2 — Push-to-Talk Voice AI') &&
+      fedexSettings.includes('$7.99/mo') &&
+      fedexSettings.includes('Cancel anytime — access continues through the end of your billing cycle. No payment details are collected inside the app.') &&
+      !/Hourly \(\$\/hr\)|Per stop|Pay period frequency|Payment schedule|Est\. pay/i.test(fedexSettings)
+  );
+  const settingsInputs = await page.locator('#app-view input').evaluateAll((els) => els.map((el) => ({
+    id: el.id, name: el.name, type: el.type, autocomplete: el.autocomplete, placeholder: el.placeholder
+  })));
+  record(
+    'Settings has zero card, CVV, bank, routing, or ACH inputs',
+    settingsInputs.every((el) => !/card|cvv|cvc|routing|iban|ach|bank|account.?number/i.test([el.id, el.name, el.autocomplete, el.placeholder].join(' '))),
+    JSON.stringify(settingsInputs)
+  );
+  await page.locator('#billing-schedule').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: '/opt/cursor/artifacts/mobile_settings_billing_schedule.png', fullPage: true });
+  await page.click('[data-action="billing-cadence"][data-cadence="biannual"]');
+  await page.click('[data-action="billing-tier"][data-tier="tier1_text"]');
+  await page.click('[data-action="save-billing"]');
+  await page.waitForFunction(() => /Billing plan saved/i.test((document.querySelector('#toast') || {}).textContent || ''));
+  const savedBilling = await page.locator('#billing-schedule').innerText();
+  record('admin can edit and save the Settings billing plan', savedBilling.includes('Tier 1 — Text-Only') && savedBilling.includes('$28.44 / 6 mo'));
+
+  const csvDownload = page.waitForEvent('download');
+  await page.click('[data-action="export-daily-csv"]');
+  const csvFile = await csvDownload;
+  const csvPath = await csvFile.path();
+  const csvText = await (await import('node:fs/promises')).readFile(csvPath, 'utf8');
+  record(
+    'CSV export keeps delivery totals and omits employee pay rows',
+    csvText.includes('380-3026') && csvText.includes('Shift Summary') && csvText.includes('Delivered stops') &&
+      !/Hourly Pay|Stop Pay|Piece Pay|Pallet Pay|Flat Day Rate|Estimated Total Pay|Pay Summary/.test(csvText)
+  );
+  const xlsxDownload = page.waitForEvent('download');
+  await page.click('[data-action="export-xlsx"]');
+  const xlsxFile = await xlsxDownload;
+  const xlsxPath = await xlsxFile.path();
+  const xlsxBytes = await (await import('node:fs/promises')).readFile(xlsxPath);
+  const xlsxText = new TextDecoder().decode(xlsxBytes);
+  record(
+    'xlsx export keeps text stop numbers and omits employee pay rows',
+    xlsxText.includes('t="inlineStr"') && xlsxText.includes('380-3026') && xlsxText.includes('Shift Summary') &&
+      !/Hourly Pay|Stop Pay|Piece Pay|Pallet Pay|Flat Day Rate|Estimated Total Pay|Pay Summary/.test(xlsxText)
+  );
   await page.click('[data-action="team-toggle-role"][data-username="fedexqa"]');
   await page.waitForSelector('#team-admin-pass');
   const teamPassType = await page.getAttribute('#team-admin-pass', 'type');
@@ -642,7 +730,7 @@ try {
   record('zero console errors', consoleErrors.length === 0, consoleErrors.join(' | '));
   record('zero broken relative paths', failed.length === 0, failed.join(' | '));
 
-  const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
   const desk = await desktop.newPage();
   await desk.goto(base, { waitUntil: 'networkidle' });
   await desk.click('[data-action="auth-mode"][data-mode="create"]');
@@ -655,6 +743,12 @@ try {
   await desk.click('[data-tab="settings"]');
   await desk.waitForSelector('text=Team / Admins');
   record('desktop admin settings show Team / Admins', (await desk.locator('text=Team / Admins').count()) > 0);
+  const deskBilling = await desk.locator('#billing-schedule').innerText();
+  record(
+    'desktop Settings Billing Schedule shows plan and cadence without payment inputs',
+    deskBilling.includes('Billing Schedule') && deskBilling.includes('Monthly') && deskBilling.includes('Tier 2 — Push-to-Talk Voice AI') &&
+      (await desk.locator('#app-view input[autocomplete*="cc-"]').count()) === 0
+  );
   await desk.click('[data-tab="route"]');
   await desk.click('[data-action="load-sample"]');
   await desk.click('.next-card [data-action="complete"]');

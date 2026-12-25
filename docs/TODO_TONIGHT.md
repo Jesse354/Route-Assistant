@@ -22,7 +22,7 @@ Core product work for the offline-first PWA and zero-retention AI proxy.
 - One-tap voice button, 2.0 seconds of silence auto-stop, parse through the proxy, log the stop, and speak confirmation plus the next stop and access comments.
 
 ## Daily Delivery Spreadsheet Export (.xlsx)
-- Client-side daily `.xlsx` and CSV with stop code, location, address, item columns, bottle returns, total pieces, clock time, status, notes, totals row, and optional generic shift/pay summary.
+- Client-side daily `.xlsx` and CSV with stop code, location, address, item columns, bottle returns, total pieces, clock time, status, notes, totals row, and optional shift timestamps. Employee pay rows are omitted.
 
 ## Product Logging UI
 - Single row: product dropdown plus quantity steppers, with a `+` button to add more product rows.

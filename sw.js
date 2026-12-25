@@ -1,4 +1,4 @@
-const CACHE_NAME = 'route-assistant-app-v2.4.0';
+const CACHE_NAME = 'route-assistant-app-v2.5.1';
 const APP_SHELL = [
   './',
   './index.html',

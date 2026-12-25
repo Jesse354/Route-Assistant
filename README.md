@@ -13,7 +13,8 @@ AI proxy: [https://route-assistant.curtis-jesse22.workers.dev/](https://route-as
 - **Single-row product logger** — product dropdown plus quantity steppers on one row, with `+` to add more products. Defaults: 5-Gallon Purified Water, 5-Gallon DI Water, 3-Gallon Purified Water, 1-Gallon DI Water, 50lb Salt, 40lb Salt.
 - **Bottle returns** — tracked separately from delivered pieces. Eligible water except 1-Gallon DI Water auto-fills a negative return count; a manual edit on that stop is kept.
 - **Stop statuses** — Delivered, Attempted — Nothing Delivered, and Skipped, each counted in the daily summary and exports.
-- **Daily `.xlsx` and CSV export** — client-side, offline, with item columns, bottle returns, totals, and optional generic shift/pay fields from Settings.
+- **Daily `.xlsx` and CSV export** — client-side, offline, with item columns, bottle returns, totals, and optional shift start/end timestamps. Employee pay rows are not exported.
+- **Client Billing Schedule** — Account Setup Step 3 and Settings capture only a Curtis Labs plan ID and billing cadence. No card, bank, or ACH details are collected in the app.
 - **Voice memo** — one tap, 2.0-second silence auto-stop, parse through the Worker, log the stop, and speak confirmation plus the next stop.
 - **Manifest scan** — **Take Photo** opens an in-app camera viewfinder with Snap Photo. **Upload Photo** picks an existing image. If the camera is unavailable, Take Photo falls back to the device camera picker.
 - **Reminders** — Start of Day, On Return / Unload, Clock-Out, and Custom.
