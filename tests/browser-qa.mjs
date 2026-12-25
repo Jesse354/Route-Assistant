@@ -94,6 +94,53 @@ try {
   const expected = ['5-Gallon Purified Water', '5-Gallon DI Water', '3-Gallon Purified Water', '1-Gallon DI Water', '50lb Salt', '40lb Salt'];
   record('default product dropdown options', expected.every((name) => options.includes(name)), options.join(', '));
 
+  const qtyInput = page.locator('[data-row-qty="0"]');
+  const qtyValue = await qtyInput.inputValue();
+  const qtyPlaceholder = await qtyInput.getAttribute('placeholder');
+  record('quantity input uses empty value and placeholder 0', qtyValue === '' && qtyPlaceholder === '0', 'value=' + JSON.stringify(qtyValue) + ' placeholder=' + JSON.stringify(qtyPlaceholder));
+
+  await qtyInput.click();
+  await page.keyboard.type('5');
+  const typedQty = await qtyInput.inputValue();
+  record('typing 5 into quantity yields 5, not 05 or 50', typedQty === '5', typedQty);
+
+  await page.selectOption('.product-select', 'it_5g_purified');
+  const typedReturns = await page.inputValue('#bottle-returns');
+  record('typed eligible water quantity auto-fills bottle returns -5', typedReturns === '-5', typedReturns);
+
+  await page.click('[data-action="add-product-row"]');
+  await page.selectOption('.product-row:nth-child(2) .product-select', 'it_1g_di');
+  const gallonQty = page.locator('.product-row:nth-child(2) [data-row-qty]');
+  await gallonQty.click();
+  await page.keyboard.type('3');
+  const afterTypedGallon = await page.inputValue('#bottle-returns');
+  record('typed 1-Gallon DI Water does not change auto bottle returns', afterTypedGallon === '-5', afterTypedGallon);
+
+  await qtyInput.fill('');
+  await qtyInput.blur();
+  const clearedValue = await qtyInput.inputValue();
+  const clearedPlaceholder = await qtyInput.getAttribute('placeholder');
+  record('clearing and blurring quantity keeps empty placeholder 0', clearedValue === '' && clearedPlaceholder === '0', 'value=' + JSON.stringify(clearedValue));
+
+  await page.click('.product-row:nth-child(1) [data-action="row-inc"]');
+  const afterPlus = await page.locator('[data-row-qty="0"]').inputValue();
+  record('plus stepper from empty placeholder goes to 1', afterPlus === '1', afterPlus);
+  await page.click('.product-row:nth-child(1) [data-action="row-dec"]');
+  const afterMinus = await page.locator('[data-row-qty="0"]').inputValue();
+  const afterMinusPlaceholder = await page.locator('[data-row-qty="0"]').getAttribute('placeholder');
+  record('minus stepper from 1 back to 0 shows empty placeholder, not 0', afterMinus === '' && afterMinusPlaceholder === '0', 'value=' + JSON.stringify(afterMinus));
+
+  await page.click('[data-action="returns-dec"]');
+  const returnsMinus = await page.inputValue('#bottle-returns');
+  record('bottle returns minus from empty goes to -1', returnsMinus === '-1', returnsMinus);
+  await page.click('[data-action="returns-inc"]');
+  const returnsZero = await page.inputValue('#bottle-returns');
+  const returnsPlaceholder = await page.locator('#bottle-returns').getAttribute('placeholder');
+  record('bottle returns stepper back to 0 shows empty placeholder, not 0', returnsZero === '' && returnsPlaceholder === '0', 'value=' + JSON.stringify(returnsZero));
+
+  await page.click('[data-action="close-sheet"]');
+  await page.locator('.next-card [data-action="complete"]').click();
+  await page.waitForSelector('.product-row');
   await page.selectOption('.product-select', 'it_5g_purified');
   await page.click('[data-action="row-inc"]');
   await page.click('[data-action="row-inc"]');

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'route-assistant-app-v2.0.0';
+const CACHE_NAME = 'route-assistant-app-v2.0.1';
 const APP_SHELL = [
   './',
   './index.html',
@@ -15,7 +15,8 @@ const APP_SHELL = [
   './src/importParser.js',
   './src/optimize.js',
   './src/xlsxExport.js',
-  './src/aiClient.js'
+  './src/aiClient.js',
+  './src/qtyInput.js'
 ];
 
 self.addEventListener('install', (event) => {

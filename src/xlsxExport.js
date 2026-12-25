@@ -2,7 +2,7 @@
 // Generates a valid OOXML workbook with styled headers, SUM formulas, bottle returns,
 // and an optional generic shift & pay summary.
 
-import { STOP_STATUS_LABELS, sumDeliveredPieces } from './store.js';
+import { STOP_STATUS_LABELS, sumDeliveredPieces, toNumOrNull } from './store.js';
 
 function xmlEsc(v) {
   return String(v == null ? '' : v)
@@ -37,10 +37,11 @@ function computeShiftSummary(day, settings) {
   const returnIso = pt.returned || null;
   const endIso = pt.clockedout || null;
   const pay = (settings && settings.pay) || {};
-  const hasDayLunch = day && day.lunchMinutes !== null && day.lunchMinutes !== undefined && day.lunchMinutes !== '' && Number.isFinite(Number(day.lunchMinutes));
-  const lunchMin = hasDayLunch
-    ? Math.max(0, Math.floor(Number(day.lunchMinutes)))
-    : Math.max(0, Math.floor(Number(pay.defaultLunchMinutes) || 0));
+  const dayLunch = day ? toNumOrNull(day.lunchMinutes) : null;
+  const defaultLunch = toNumOrNull(pay.defaultLunchMinutes);
+  const lunchMin = dayLunch != null
+    ? Math.max(0, Math.floor(dayLunch))
+    : (defaultLunch != null ? Math.max(0, Math.floor(defaultLunch)) : 0);
 
   let totalHours = null;
   if (startIso && endIso) {
@@ -53,8 +54,8 @@ function computeShiftSummary(day, settings) {
     endIso,
     lunchMin,
     totalHours,
-    hourlyRate: pay.hourlyRate !== null && pay.hourlyRate !== undefined && pay.hourlyRate !== '' && Number.isFinite(Number(pay.hourlyRate)) ? Number(pay.hourlyRate) : null,
-    pieceRate: pay.pieceRate !== null && pay.pieceRate !== undefined && pay.pieceRate !== '' && Number.isFinite(Number(pay.pieceRate)) ? Number(pay.pieceRate) : null
+    hourlyRate: toNumOrNull(pay.hourlyRate),
+    pieceRate: toNumOrNull(pay.pieceRate)
   };
 }
 
@@ -222,7 +223,8 @@ export function buildDailyXlsxBytes(day, state) {
 
     const retColIdx = 3 + itemTypes.length;
     const pcsColIdx = retColIdx + 1;
-    const returnsVal = Number.isFinite(Number(s.bottleReturns)) ? Math.trunc(Number(s.bottleReturns)) : 0;
+    const returnsNum = toNumOrNull(s.bottleReturns);
+    const returnsVal = returnsNum == null ? 0 : Math.trunc(returnsNum);
     const pieces = sumDeliveredPieces(counts, itemTypes);
     totalReturns += returnsVal;
     totalPiecesAll += pieces;
@@ -411,7 +413,10 @@ export function buildDailyCsv(day, state) {
       s.name || '',
       s.address || '',
       ...itemTypes.map((t) => Math.max(0, Math.floor(Number(counts[t.id]) || 0))),
-      Number.isFinite(Number(s.bottleReturns)) ? Math.trunc(Number(s.bottleReturns)) : 0,
+      (() => {
+        const n = toNumOrNull(s.bottleReturns);
+        return n == null ? 0 : Math.trunc(n);
+      })(),
       pieces,
       fmtClock(s.statusAt),
       STOP_STATUS_LABELS[s.status] || s.status || 'Pending',
