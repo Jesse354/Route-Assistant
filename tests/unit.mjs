@@ -63,7 +63,8 @@ const {
   buildNavigationUrl,
   canNavigateStop,
   isSafeNavigationUrl,
-  sanitizeNavAddress
+  sanitizeNavAddress,
+  encodeNavComponent
 } = await import('../src/navigation.js');
 
 async function signInCulligan(username = 'culligan-test') {
@@ -1905,6 +1906,38 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
   assert.match(sw, /route-assistant-app-v2\.7\.0/);
   assert.match(sw, /src\/navigation\.js/);
+});
+
+await check('apostrophe addresses encode as %27 and keep Navigate URLs safe', () => {
+  const address = "123 O'Brien Rd, Coeur d'Alene, ID";
+  assert.equal(encodeURIComponent(address).includes("'"), true);
+  assert.equal(encodeNavComponent(address).includes("'"), false);
+  assert.equal(encodeNavComponent(address).includes('%27'), true);
+  assert.equal(isSafeNavigationUrl("https://www.google.com/maps/dir/?api=1&destination=123 O'Brien"), false);
+
+  const stop = {
+    address,
+    customerName: "O'Brien Clinic",
+    notes: "Gate code 12'34",
+    stopNumber: "T9"
+  };
+  for (const id of NAV_APP_IDS) {
+    const url = buildNavigationUrl(stop, id, 'web');
+    assert.equal(typeof url, 'string', id + ' should build a URL for an apostrophe address');
+    assert.equal(isSafeNavigationUrl(url), true, id + ' ' + url);
+    assert.equal(url.includes('%27'), true, id + ' missing %27 in ' + url);
+    assert.equal(url.includes("'"), false, id + ' leaked a raw apostrophe in ' + url);
+    assert.equal(url.includes("O'Brien Clinic"), false, id);
+    assert.equal(url.includes('12\'34'), false, id);
+  }
+
+  const androidDefault = buildNavigationUrl(stop, 'default', 'android');
+  assert.match(androidDefault, /^geo:0,0\?q=/);
+  assert.equal(androidDefault.includes('%27'), true);
+  assert.equal(androidDefault.includes("'"), false);
+  const iosDefault = buildNavigationUrl(stop, 'default', 'ios');
+  assert.match(iosDefault, /^https:\/\/maps\.apple\.com\/\?daddr=/);
+  assert.equal(iosDefault.includes('%27'), true);
 });
 
 console.log('\n' + passed + ' unit checks passed');

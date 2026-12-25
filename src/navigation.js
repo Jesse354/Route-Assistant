@@ -55,6 +55,11 @@ export function sanitizeNavAddress(address) {
   return stripControlChars(address).trim();
 }
 
+/** Encode a navigation query value, including apostrophes that encodeURIComponent leaves raw. */
+export function encodeNavComponent(value) {
+  return encodeURIComponent(String(value == null ? '' : value)).replace(/'/g, '%27');
+}
+
 export function validNavCoords(stop) {
   if (!stop || typeof stop !== 'object') return null;
   if (stop.lat == null || stop.lng == null || stop.lat === '' || stop.lng === '') return null;
@@ -67,7 +72,7 @@ export function validNavCoords(stop) {
 
 function encodedAddress(stop) {
   const clean = sanitizeNavAddress(stop && stop.address);
-  return clean ? encodeURIComponent(clean) : '';
+  return clean ? encodeNavComponent(clean) : '';
 }
 
 function destinationToken(stop) {
@@ -91,7 +96,7 @@ function geoUrl(stop) {
   const coords = validNavCoords(stop);
   const encoded = encodedAddress(stop);
   if (coords) {
-    const query = encoded || encodeURIComponent(coords.lat + ',' + coords.lng);
+    const query = encoded || encodeNavComponent(coords.lat + ',' + coords.lng);
     return 'geo:' + coords.lat + ',' + coords.lng + '?q=' + query;
   }
   if (encoded) return 'geo:0,0?q=' + encoded;
@@ -120,7 +125,7 @@ function copilotUrl(stop) {
   }
   const address = sanitizeNavAddress(stop && stop.address).replace(/[|=&]/g, ' ').replace(/\s+/g, ' ').trim();
   if (!address) return null;
-  return 'copilot://options?type=STOPS&stop=' + origin + '&stop=End|' + encodeURIComponent(address) + '||||||';
+  return 'copilot://options?type=STOPS&stop=' + origin + '&stop=End|' + encodeNavComponent(address) + '||||||';
 }
 
 function hammerUrl(stop) {

@@ -320,6 +320,29 @@ try {
   page.once('dialog', (dialog) => dialog.accept());
   await page.click('[data-action="delete-stop"]');
   await page.waitForSelector('[data-action="delete-stop"]', { state: 'detached' });
+  await page.click('[data-action="add-stop"]');
+  await page.waitForSelector('#f-address');
+  await page.fill('#f-name', "O'Brien Clinic");
+  await page.fill('#f-address', "123 O'Brien Rd, Coeur d'Alene, ID");
+  await page.click('[data-action="save-stop"]');
+  await page.waitForSelector('.stop');
+  const apostropheCard = page.locator('.stop', { hasText: "123 O'Brien Rd" });
+  const apostropheNav = apostropheCard.locator('.stop-navigate');
+  const apostropheHref = await apostropheNav.getAttribute('href');
+  record(
+    'mobile Navigate renders for an apostrophe address',
+    (await apostropheCard.count()) === 1 &&
+      (await apostropheNav.count()) === 1 &&
+      (apostropheHref || '').includes('%27') &&
+      !(apostropheHref || '').includes("'") &&
+      !(apostropheHref || '').includes("O'Brien Clinic"),
+    apostropheHref
+  );
+  await apostropheCard.locator('[data-action="edit-stop"]').click();
+  await page.waitForSelector('[data-action="delete-stop"]');
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.click('[data-action="delete-stop"]');
+  await page.waitForSelector('[data-action="delete-stop"]', { state: 'detached' });
   await page.screenshot({ path: '/opt/cursor/artifacts/mobile_stop_navigate.png', fullPage: true });
 
   await enableLiveVoiceTier(page, 'tier3_light');
@@ -1105,6 +1128,29 @@ try {
     (await deskNoAddr.count()) === 1 && (await deskNoAddr.locator('.stop-navigate').count()) === 0
   );
   await deskNoAddr.locator('[data-action="edit-stop"]').click();
+  await desk.waitForSelector('[data-action="delete-stop"]');
+  desk.once('dialog', (dialog) => dialog.accept());
+  await desk.click('[data-action="delete-stop"]');
+  await desk.waitForSelector('[data-action="delete-stop"]', { state: 'detached' });
+  await desk.click('[data-action="add-stop"]');
+  await desk.waitForSelector('#f-address');
+  await desk.fill('#f-name', "O'Brien Clinic");
+  await desk.fill('#f-address', "123 O'Brien Rd, Coeur d'Alene, ID");
+  await desk.click('[data-action="save-stop"]');
+  await desk.waitForSelector('.stop');
+  const deskApostropheCard = desk.locator('.stop', { hasText: "123 O'Brien Rd" });
+  const deskApostropheNav = deskApostropheCard.locator('.stop-navigate');
+  const deskApostropheHref = await deskApostropheNav.getAttribute('href');
+  record(
+    'desktop Navigate renders for an apostrophe address',
+    (await deskApostropheCard.count()) === 1 &&
+      (await deskApostropheNav.count()) === 1 &&
+      (deskApostropheHref || '').includes('%27') &&
+      !(deskApostropheHref || '').includes("'") &&
+      !(deskApostropheHref || '').includes("O'Brien Clinic"),
+    deskApostropheHref
+  );
+  await deskApostropheCard.locator('[data-action="edit-stop"]').click();
   await desk.waitForSelector('[data-action="delete-stop"]');
   desk.once('dialog', (dialog) => dialog.accept());
   await desk.click('[data-action="delete-stop"]');
