@@ -620,7 +620,8 @@ export function claimHandledCallId(runtime, callId) {
 
 async function handleToolCall(runtime, name, args, callId) {
   if (!claimHandledCallId(runtime, callId)) return;
-  emitUi(runtime, runtime.toolCtx.quietMode ? 'quiet' : 'updating');
+  const wasQuiet = runtime.toolCtx.quietMode === true;
+  emitUi(runtime, wasQuiet ? 'quiet' : 'updating');
   const result = dispatchLiveVoiceTool(name, args, runtime.toolCtx);
   if (runtime.onToolResult) runtime.onToolResult(name, result);
   sendJson(runtime, {
@@ -631,7 +632,43 @@ async function handleToolCall(runtime, name, args, callId) {
       output: JSON.stringify(result)
     }
   });
+  const resumed = result && result.ok === true && result.quietMode === false;
+  if (wasQuiet && !resumed) return;
   sendJson(runtime, { type: 'response.create' });
+}
+
+function startupCancelled(runtime, store) {
+  return !runtime || !runtime.active || sessionRuntime !== runtime || lockedOrSignedOut(store);
+}
+
+async function releaseRuntimeLease(runtime) {
+  if (!runtime || !runtime.leaseId || !runtime.entitlementToken || !runtime.proxyBase) return;
+  try {
+    const transport = getLiveVoiceTransport() || defaultTransport();
+    const fetchImpl = transport.fetchImpl || fetch;
+    await fetchImpl(runtime.proxyBase + '/voice/session/end', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Live-Voice-Entitlement': runtime.entitlementToken
+      },
+      body: JSON.stringify({ leaseId: runtime.leaseId })
+    });
+  } catch (_) {}
+}
+
+async function abortCancelledStartup(runtime) {
+  if (!runtime) return;
+  stopTracks(runtime);
+  await closeAudio(runtime);
+  if (sessionRuntime === runtime) {
+    await teardownLiveVoice({ notifyEnd: false, fetchEnd: true });
+    return;
+  }
+  releaseWakeLock(runtime);
+  setMediaSession(false);
+  wipeRuntimeBuffers(runtime);
+  await releaseRuntimeLease(runtime);
 }
 
 async function startMic(runtime, transport) {
@@ -761,6 +798,10 @@ export async function startLiveVoiceSession(options = {}) {
       sessionInfo.ok = resp.ok;
     }
   } catch (err) {
+    if (startupCancelled(runtime, store)) {
+      await abortCancelledStartup(runtime);
+      return { ok: false, code: 'LOCKED', cancelled: true };
+    }
     await teardownLiveVoice({ fetchEnd: false });
     if (options.onFallback) options.onFallback({ code: 'OFFLINE', error: 'Live Voice dropped. Switched to Push-to-Talk.' });
     return { ok: false, code: 'OFFLINE', fallback: true };
@@ -781,12 +822,26 @@ export async function startLiveVoiceSession(options = {}) {
   runtime.remainingSec = sessionInfo.remainingSec;
   runtime.capSec = sessionInfo.capSec;
 
+  if (startupCancelled(runtime, store)) {
+    await abortCancelledStartup(runtime);
+    return { ok: false, code: 'LOCKED', cancelled: true };
+  }
+
   try {
     if (!transport.skipMic) await startMic(runtime, transport);
   } catch (_) {
+    if (startupCancelled(runtime, store)) {
+      await abortCancelledStartup(runtime);
+      return { ok: false, code: 'LOCKED', cancelled: true };
+    }
     await teardownLiveVoice();
     if (options.onFallback) options.onFallback({ code: 'MIC', error: 'Microphone access is needed for Live Voice. Switched to Push-to-Talk.' });
     return { ok: false, code: 'MIC', fallback: true };
+  }
+
+  if (startupCancelled(runtime, store)) {
+    await abortCancelledStartup(runtime);
+    return { ok: false, code: 'LOCKED', cancelled: true };
   }
 
   const hostname = typeof location !== 'undefined' ? location.hostname : '';

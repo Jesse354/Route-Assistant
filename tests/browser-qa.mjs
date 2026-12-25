@@ -381,7 +381,18 @@ try {
   }, firstStopId);
   await page.waitForTimeout(80);
   const stillPending = await page.locator('.stop').first().innerText();
+  const quietSent = await page.evaluate(() => window.__qaLiveVoice.ws.sent || []);
+  const quietOutputs = quietSent.filter((row) => row.includes('call_qa_quiet'));
+  const responseCreatesAfterQuiet = quietSent.filter((row, idx) => {
+    const outputIdx = quietSent.findIndex((item) => item.includes('call_qa_quiet') && item.includes('function_call_output'));
+    return outputIdx >= 0 && idx > outputIdx && row.includes('"type":"response.create"');
+  });
   record('Quiet Mode hard-blocks voice stop mutations', !/Skipped/.test(stillPending), stillPending);
+  record(
+    'Quiet Mode blocked tool calls do not send response.create',
+    quietOutputs.some((row) => row.includes('function_call_output')) && responseCreatesAfterQuiet.length === 0,
+    JSON.stringify({ quietOutputs, responseCreatesAfterQuiet })
+  );
 
   await page.evaluate(() => { window.__qaLiveVoice.ws.close(); });
   await page.waitForFunction(() => /Push-to-Talk Fallback|Reconnecting/.test((document.querySelector('#live-voice-bar') || {}).innerText || ''));

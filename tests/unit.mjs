@@ -1640,6 +1640,135 @@ await check('duplicate Live Voice tool events with the same call_id mutate a sto
   setLiveVoiceTransport(null);
 });
 
+await check('Live Voice startup aborts if the session is locked during mint or mic setup', async () => {
+  await seedLiveVoiceRoute();
+  let resolveMint;
+  let openedSocket = 0;
+  const ended = [];
+  setLiveVoiceTransport({
+    skipMic: true,
+    fetchImpl: async (url, opts) => {
+      ended.push({ url: String(url), body: opts && opts.body });
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    mintSession: () => new Promise((resolve) => { resolveMint = resolve; }),
+    createWebSocket: () => {
+      openedSocket += 1;
+      return { readyState: 1, send() {}, close() {} };
+    }
+  });
+  const pending = startLiveVoiceSession({
+    store: Store,
+    date: todayKey(),
+    billingPlan: { tierId: 'tier3_light' },
+    proxyBase: 'https://example.test',
+    entitlementToken: 'tok'
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  Store.lockSession();
+  await teardownLiveVoice({ fetchEnd: false });
+  resolveMint({ ok: true, clientSecret: 's', leaseId: 'lease-race', remainingSec: 10, capSec: 20, leaseDurationSec: 600 });
+  const cancelled = await pending;
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(openedSocket, 0);
+  assert.equal(ended.some((row) => row.url.includes('/voice/session/end') && String(row.body).includes('lease-race')), true);
+
+  await seedLiveVoiceRoute();
+  let resolveMic;
+  let tracksStopped = false;
+  openedSocket = 0;
+  setLiveVoiceTransport({
+    skipMic: false,
+    disableWorklet: true,
+    mintSession: async () => ({ ok: true, clientSecret: 's', leaseId: 'lease-mic', remainingSec: 10, capSec: 20, leaseDurationSec: 600 }),
+    getUserMedia: () => new Promise((resolve) => { resolveMic = resolve; }),
+    AudioContextImpl: class {
+      constructor() { this.sampleRate = 24000; this.destination = {}; }
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createScriptProcessor() { return { connect() {}, disconnect() {} }; }
+      close() {}
+    },
+    createWebSocket: () => {
+      openedSocket += 1;
+      return { readyState: 1, send() {}, close() {} };
+    },
+    fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true }) })
+  });
+  const micPending = startLiveVoiceSession({
+    store: Store,
+    date: todayKey(),
+    billingPlan: { tierId: 'tier3_light' },
+    proxyBase: 'https://example.test',
+    entitlementToken: 'tok'
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  Store.lockSession();
+  await teardownLiveVoice({ fetchEnd: false });
+  resolveMic({
+    getTracks: () => [{ stop() { tracksStopped = true; } }]
+  });
+  const micCancelled = await micPending;
+  assert.equal(micCancelled.cancelled, true);
+  assert.equal(openedSocket, 0);
+  assert.equal(tracksStopped, true);
+  await teardownLiveVoice({ fetchEnd: false });
+  setLiveVoiceTransport(null);
+});
+
+await check('Quiet Mode blocked tool calls do not send response.create', async () => {
+  await seedLiveVoiceRoute();
+  let socket;
+  setLiveVoiceTransport({
+    skipMic: true,
+    mintSession: async () => ({ ok: true, clientSecret: 's', leaseId: 'lease-quiet', remainingSec: 10, capSec: 20, leaseDurationSec: 600 }),
+    createWebSocket: () => {
+      socket = {
+        readyState: 1,
+        sent: [],
+        send(data) { this.sent.push(String(data)); },
+        close() { this.readyState = 3; }
+      };
+      queueMicrotask(() => socket.onmessage && socket.onmessage({ data: JSON.stringify({ type: 'session.created' }) }));
+      return socket;
+    }
+  });
+  const started = await startLiveVoiceSession({
+    store: Store,
+    date: todayKey(),
+    billingPlan: { tierId: 'tier3_light' },
+    proxyBase: 'https://example.test'
+  });
+  assert.equal(started.ok, true);
+  setLiveVoiceQuietMode(true);
+  socket.sent.length = 0;
+  socket.onmessage({
+    data: JSON.stringify({
+      type: 'response.function_call_arguments.done',
+      name: 'mark_stop_status',
+      call_id: 'quiet_block',
+      arguments: JSON.stringify({ stopId: 'st_live_1', status: 'skipped' })
+    })
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(Store.getDay(todayKey()).stops[0].status, 'pending');
+  assert.equal(socket.sent.some((row) => row.includes('function_call_output')), true);
+  assert.equal(socket.sent.some((row) => row.includes('response.create')), false);
+  socket.sent.length = 0;
+  socket.onmessage({
+    data: JSON.stringify({
+      type: 'response.function_call_arguments.done',
+      name: 'set_quiet_mode',
+      call_id: 'quiet_resume',
+      arguments: JSON.stringify({ enabled: false })
+    })
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getLiveVoiceQuietMode(), false);
+  assert.equal(socket.sent.some((row) => row.includes('response.create')), true);
+  await teardownLiveVoice({ fetchEnd: false });
+  setLiveVoiceTransport(null);
+});
+
 await check('app source resets Live Voice quota on session clear and skips local first-call TTS', async () => {
   const fs = await import('node:fs');
   const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');

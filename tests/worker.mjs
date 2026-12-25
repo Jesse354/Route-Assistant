@@ -257,6 +257,42 @@ await check('voice session mints a short-lived secret after upfront lease deduct
   }
 });
 
+await check('VoiceQuotaDO keys cannot collide when clientId or accountId contain colons', async () => {
+  const { pair, pem } = await makeEntitlementPair();
+  const names = [];
+  const inner = createMemoryVoiceQuotaNamespace();
+  const quota = {
+    idFromName(name) {
+      names.push(String(name));
+      return inner.idFromName(name);
+    },
+    get(id) { return inner.get(id); }
+  };
+  const env = voiceEnv(pem, { VOICE_QUOTA: quota });
+  const tokenA = await signEntitlement(pair.privateKey, {
+    clientId: 'cli:shared', accountId: 'acct', tierId: 'tier3_light', exp: Math.floor(Date.now() / 1000) + 600
+  });
+  const tokenB = await signEntitlement(pair.privateKey, {
+    clientId: 'cli', accountId: 'shared:acct', tierId: 'tier3_light', exp: Math.floor(Date.now() / 1000) + 600
+  });
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({ value: 'xai-realtime-client-secret-test', expires_at: Math.floor(Date.now() / 1000) + 60 })
+  });
+  try {
+    const first = await worker.fetch(voiceReq('/voice/session', tokenA), env);
+    const second = await worker.fetch(voiceReq('/voice/session', tokenB), env);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.equal(names.includes(JSON.stringify(['cli:shared', 'acct'])), true);
+    assert.equal(names.includes(JSON.stringify(['cli', 'shared:acct'])), true);
+    assert.equal(names.includes('cli:shared:acct'), false);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 await check('voice session returns QUOTA_EXHAUSTED when remaining time is gone', async () => {
   const { pair, pem } = await makeEntitlementPair();
   const quota = createMemoryVoiceQuotaNamespace();

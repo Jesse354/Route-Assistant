@@ -178,7 +178,7 @@ function entitlementTokenFrom(request) {
 
 function quotaStub(env, clientId, accountId) {
   if (!env || !env.VOICE_QUOTA || typeof env.VOICE_QUOTA.idFromName !== 'function') return null;
-  const id = env.VOICE_QUOTA.idFromName(String(clientId) + ':' + String(accountId));
+  const id = env.VOICE_QUOTA.idFromName(JSON.stringify([String(clientId), String(accountId)]));
   return env.VOICE_QUOTA.get(id);
 }
 
