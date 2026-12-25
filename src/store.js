@@ -86,6 +86,23 @@ export const STOP_STATUS_LABELS = {
 };
 
 export const DEFAULT_ITEM_TYPES = cloneCulliganProducts();
+export const AUTO_LOCK_OPTIONS = [0, 15, 30, 60, 240];
+export const DEFAULT_AUTO_LOCK_MINUTES = 30;
+
+export function normalizeAutoLockMinutes(value) {
+  const n = Math.floor(Number(value));
+  if (AUTO_LOCK_OPTIONS.includes(n)) return n;
+  return DEFAULT_AUTO_LOCK_MINUTES;
+}
+
+export function autoLockDue({ now = Date.now(), lastActivity = now, backgroundedAt = 0, minutes = DEFAULT_AUTO_LOCK_MINUTES } = {}) {
+  const mins = normalizeAutoLockMinutes(minutes);
+  if (mins <= 0) return false;
+  const timeout = mins * 60000;
+  if (now - lastActivity >= timeout) return true;
+  if (backgroundedAt && now - backgroundedAt >= timeout) return true;
+  return false;
+}
 
 export const REMINDER_BUCKETS = [
   ['start', 'Start of Day'],
@@ -162,7 +179,7 @@ export function createDefaultState(profile = {}) {
       depotStart: { label: '', address: '', lat: null, lng: null },
       depotEnd: { label: '', address: '', lat: null, lng: null, sameAsStart: true },
       pay: defaultPaySettings(profile.pay || {}),
-      security: { autoLockMinutes: 5, privacyBlur: true }
+      security: { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, privacyBlur: true }
     },
     days: {},
     history: [],
@@ -279,7 +296,7 @@ export function normalizeState(st, profileHint = {}) {
     defaultLunchMinutes: s.pay.defaultLunchMinutes
   });
   if (!s.security || typeof s.security !== 'object') s.security = def.settings.security;
-  s.security.autoLockMinutes = Math.max(0, Math.floor(Number(s.security.autoLockMinutes ?? 5)));
+  s.security.autoLockMinutes = normalizeAutoLockMinutes(s.security.autoLockMinutes ?? DEFAULT_AUTO_LOCK_MINUTES);
   s.security.privacyBlur = s.security.privacyBlur !== false;
 
   if (!st.days || typeof st.days !== 'object' || Array.isArray(st.days)) st.days = {};
@@ -946,7 +963,7 @@ export const Store = {
 
   async exportEncryptedBackup(passphrase) {
     if (!passphrase || String(passphrase).length < 6) {
-      throw new Error('Passphrase must be at least 6 characters');
+      throw new Error('Password must be at least 6 characters');
     }
     const env = await encryptBackup({ app: 'Route Assistant', state }, passphrase);
     return JSON.stringify(env, null, 2);
@@ -1233,25 +1250,6 @@ export const Store = {
     return created;
   },
 
-  async setTeamRole({ username, role, targetPassphrase }) {
-    if (!signedIn || locked || activeRole !== ROLE_ADMIN) throw new Error('Only a client admin can change roles');
-    if (role === ROLE_ADMIN) {
-      await promoteUserToAdmin({
-        actorUsername: activeUsername,
-        actorPassphrase: targetPassphrase ? undefined : undefined,
-        targetUsername: username,
-        targetPassphrase
-      });
-    } else {
-      await changeAccountRole({
-        actorUsername: activeUsername,
-        actorPassphrase: '',
-        targetUsername: username,
-        role: ROLE_DRIVER
-      });
-    }
-  },
-
   async changeTeamRoleWithPassphrases({ adminPassphrase, username, role, targetPassphrase }) {
     if (!signedIn || locked || activeRole !== ROLE_ADMIN) throw new Error('Only a client admin can change roles');
     if (role === ROLE_ADMIN) {
@@ -1278,8 +1276,13 @@ export const Store = {
       actor: activeUsername,
       target: username
     });
+    const selfDemoted = String(username || '').trim().toLowerCase() === activeUsername && role !== ROLE_ADMIN;
+    if (selfDemoted) {
+      activeRole = ROLE_DRIVER;
+      activeAdminKey = null;
+    }
     notify();
-    return true;
+    return { ok: true, selfDemoted };
   },
 
   async removeTeamUser({ adminPassphrase, username }) {
@@ -1300,8 +1303,12 @@ export const Store = {
       actor: activeUsername,
       target: username
     });
+    if (target.hash === activeUsernameHash) {
+      Store.logout();
+      return { ok: true, loggedOut: true };
+    }
     notify();
-    return true;
+    return { ok: true, loggedOut: false };
   },
 
   async readAuditLog() {
@@ -1310,7 +1317,7 @@ export const Store = {
   },
 
   async changePassphrase({ currentPassphrase, nextPassphrase }) {
-    if (!signedIn || locked || !activeUsername) throw new Error('Sign in before changing passphrase');
+    if (!signedIn || locked || !activeUsername) throw new Error('Sign in before changing password');
     const changed = await changeOwnPassphrase({
       username: activeUsername,
       currentPassphrase,
@@ -1329,7 +1336,7 @@ export const Store = {
     try {
       const admin = await authenticateAccount(adminUsername, adminPassphrase);
       const target = await findAccountByUsername(targetUsername);
-      if (!target || admin.role !== ROLE_ADMIN || admin.clientId !== target.clientId) {
+      if (!target || admin.role !== ROLE_ADMIN || admin.clientId !== target.clientId || !admin.adminKey) {
         throw new Error('That admin unlock did not match');
       }
       clearAccountLockout(target.hash, target.profileId);

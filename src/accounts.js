@@ -119,7 +119,7 @@ export function getClientRecord(clientId) {
 
 function assertPassphrase(secret) {
   if (String(secret || '').length < MIN_ACCOUNT_PASSPHRASE_LENGTH) {
-    throw new Error('Passphrase must be at least 8 characters');
+    throw new Error('Password must be at least 8 characters');
   }
 }
 
@@ -209,7 +209,7 @@ export async function registerAccount({ username, passphrase, profileId, clientI
 
 export async function authenticateAccount(username, passphrase) {
   const rec = await findAccountByUsername(username);
-  if (!rec) throw new Error('That username or passphrase did not match.');
+  if (!rec) throw new Error('That username or password did not match.');
   const passKey = await deriveExtractableKeyFromSecret(
     String(passphrase || ''),
     base64ToBytes(rec.salt),
@@ -221,7 +221,7 @@ export async function authenticateAccount(username, passphrase) {
       throw new Error('mismatch');
     }
   } catch (_) {
-    throw new Error('That username or passphrase did not match.');
+    throw new Error('That username or password did not match.');
   }
 
   let vaultKey = passKey;
@@ -253,7 +253,7 @@ export async function authenticateAccount(username, passphrase) {
 
 export async function upgradeAccountKdf(username, passphrase) {
   const rec = await findAccountByUsername(username);
-  if (!rec) throw new Error('That username or passphrase did not match.');
+  if (!rec) throw new Error('That username or password did not match.');
   if (accountIterations(rec) >= PBKDF2_ITERATIONS) {
     return { upgraded: false, profileId: rec.profileId, hash: rec.hash, salt: rec.salt, iter: accountIterations(rec) };
   }
@@ -293,7 +293,7 @@ export async function upgradeAccountKdf(username, passphrase) {
 /** Promote a legacy single-key account to envelope encryption without changing vault contents yet. */
 export async function migrateAccountToEnvelope({ username, passphrase, vaultKey, clientId, role }) {
   const rec = await findAccountByUsername(username);
-  if (!rec) throw new Error('That username or passphrase did not match.');
+  if (!rec) throw new Error('That username or password did not match.');
   if (rec.envelope && rec.dekUser && rec.clientId && rec.role) {
     const auth = await authenticateAccount(username, passphrase);
     return { migrated: false, ...auth };

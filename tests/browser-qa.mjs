@@ -94,9 +94,10 @@ try {
   await page.click('[data-action="auth-mode"][data-mode="create"]');
   const createCopy = await page.locator('#auth-root').innerText();
   record(
-    'create account copy requires 8+ passphrase and 4+ digit PIN',
-    createCopy.includes('Passphrases require at least 8 characters') && createCopy.includes('4+ digits')
+    'create account copy requires 8+ password and 4+ digit PIN',
+    createCopy.includes('Password (8+ characters)') && createCopy.includes('4+ digits') && !/passphrase/i.test(createCopy)
   );
+  record('create account keeps Culligan preset inside setup only', createCopy.includes('Load Culligan Test Preset'));
   await page.fill('#auth-username', 'fedexqa');
   await page.fill('#auth-pass', '1111');
   await page.fill('#auth-confirm', '1111');
@@ -104,7 +105,7 @@ try {
   await page.click('[data-action="setup-next"]');
   await page.waitForSelector('.danger-text');
   const shortPass = await page.locator('.danger-text').innerText();
-  record('account creation rejects passphrases under 8 characters', /at least 8 characters/i.test(shortPass), shortPass);
+  record('account creation rejects passwords under 8 characters', /at least 8 characters/i.test(shortPass), shortPass);
   await page.fill('#auth-pass', 'fedex-qa-pass');
   await page.fill('#auth-confirm', 'fedex-qa-pass');
   await page.click('[data-action="setup-next"]');
@@ -162,20 +163,29 @@ try {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  await page.waitForSelector('.lock-screen');
-  const hiddenDom = await page.locator('#app-view').innerText();
-  const lockCopyBg = await page.locator('.lock-screen').innerText();
-  record(
-    'backgrounding locks and hides route data',
-    hiddenDom.includes('Oak St Bakery') === false && /passphrase|PIN/i.test(lockCopyBg),
-    lockCopyBg
-  );
-  const signOutVisible = await page.locator('[data-action="lock-sign-out"]').count();
-  record('lock screen offers Sign out / Switch account', signOutVisible === 1 && /Sign out \/ Switch account/.test(lockCopyBg));
+  await page.waitForTimeout(100);
+  const briefBlur = await page.evaluate(() => document.body.classList.contains('privacy-blur'));
+  const briefLock = await page.locator('.lock-screen').count();
+  const briefStops = await page.locator('.stop').count();
+  record('brief backgrounding shows privacy blur without locking the driver out', briefBlur && briefLock === 0 && briefStops >= 7);
   await page.evaluate(() => {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
     document.dispatchEvent(new Event('visibilitychange'));
   });
+  const clearedBlur = await page.evaluate(() => document.body.classList.contains('privacy-blur'));
+  record('returning before the auto-lock timeout clears privacy blur and keeps route data', clearedBlur === false && (await page.locator('.stop').count()) >= 7);
+
+  await page.click('#lock-now-btn');
+  await page.waitForSelector('.lock-screen');
+  const hiddenDom = await page.locator('#app-view').innerText();
+  const lockCopyBg = await page.locator('.lock-screen').innerText();
+  record(
+    'Lock Now purges the session and hides route data',
+    hiddenDom.includes('Oak St Bakery') === false && /password|PIN/i.test(lockCopyBg) && !/passphrase/i.test(lockCopyBg),
+    lockCopyBg
+  );
+  const signOutVisible = await page.locator('[data-action="lock-sign-out"]').count();
+  record('lock screen offers Sign out', signOutVisible === 1 && /(^|\n)Sign out(\n|$)/.test(lockCopyBg) && !/Switch account/i.test(lockCopyBg));
   await page.fill('#unlock-pass', 'wrong-pass');
   await page.click('[data-action="unlock-passphrase"]');
   await page.waitForSelector('#lock-root .danger-text');
@@ -189,7 +199,7 @@ try {
   await page.waitForTimeout(1200);
   const laterCountdown = await page.locator('#lock-root .danger-text').innerText();
   record(
-    'passphrase lock screen shows a live lockout countdown',
+    'password lock screen shows a live lockout countdown',
     /Too many attempts/i.test(firstCountdown) && /Too many attempts/i.test(laterCountdown),
     firstCountdown + ' -> ' + laterCountdown
   );
@@ -206,23 +216,26 @@ try {
   await page.fill('#unlock-pass', 'culligan-pass');
   await page.click('[data-action="unlock-passphrase"]');
   await page.waitForSelector('.stop', { timeout: 15000 });
-  record('passphrase unlock restores route after background lock', (await page.locator('.stop').count()) >= 7);
+  record('password unlock restores route after Lock Now', (await page.locator('.stop').count()) >= 7);
 
-  await page.evaluate(() => {
-    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
-    document.dispatchEvent(new Event('visibilitychange'));
-  });
+  await page.evaluate(() => document.dispatchEvent(new Event('ra-qa-expire-autolock')));
+  await page.waitForSelector('.lock-screen');
+  record('exceeding the auto-lock timeout purges the in-memory key and locks the session', (await page.locator('.lock-screen').count()) === 1);
+  await page.fill('#unlock-pass', 'culligan-pass');
+  await page.click('[data-action="unlock-passphrase"]');
+  await page.waitForSelector('.stop', { timeout: 15000 });
+
+  await page.click('#lock-now-btn');
   await page.waitForSelector('[data-action="lock-sign-out"]');
-  await page.evaluate(() => {
-    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
-    document.dispatchEvent(new Event('visibilitychange'));
-  });
   await page.click('[data-action="lock-sign-out"]');
   await page.waitForSelector('[data-action="auth-signin"]');
   const signedOutView = await page.locator('#app-view').innerText();
+  const signInCopy = await page.locator('#auth-root').innerText();
+  const blankUser = await page.inputValue('#auth-username');
+  const blankPass = await page.inputValue('#auth-pass');
   record(
-    'lock screen Sign out / Switch account returns to sign-in',
-    (await page.locator('[data-action="auth-signin"]').count()) === 1 && signedOutView.includes('Oak St Bakery') === false
+    'lock screen Sign out returns to a blank Username + Password sign-in screen',
+    (await page.locator('[data-action="auth-signin"]').count()) === 1 && signedOutView.includes('Oak St Bakery') === false && blankUser === '' && blankPass === '' && !/passphrase/i.test(signInCopy) && !/Culligan|FedEx|culliganqa/i.test(signInCopy)
   );
   await page.fill('#auth-username', 'culliganqa');
   await page.fill('#auth-pass', 'culligan-pass');
@@ -362,10 +375,12 @@ try {
   record('Attempted — Nothing Delivered status', attemptedBadge > 0 && summaryAttempted > 0);
 
   await page.click('[data-tab="settings"]');
-  page.once('dialog', async (dialog) => { await dialog.accept('2468'); });
   await page.click('[data-action="set-pin"]');
+  await page.waitForSelector('#pin-sheet');
+  await page.fill('#pin-sheet', '2468');
+  await page.click('[data-action="save-pin"]');
   await page.waitForTimeout(300);
-  await page.click('[data-action="lock-now"]');
+  await page.click('#lock-now-btn');
   await page.waitForSelector('.lock-screen');
   const lockCopy = await page.locator('.lock-screen').innerText();
   record('PIN lock screen', lockCopy.includes('Enter your PIN to unlock route data.'));
@@ -448,16 +463,18 @@ try {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  await page.waitForSelector('.lock-screen');
-  record('getUserMedia settle does not leave a stale picker bypass', (await page.locator('.lock-screen').count()) === 1);
+  await page.waitForTimeout(100);
+  record(
+    'getUserMedia settle does not leave a stale picker bypass, and brief backgrounding does not lock',
+    (await page.evaluate(() => document.body.classList.contains('privacy-blur'))) && (await page.locator('.lock-screen').count()) === 0
+  );
   await page.evaluate(() => {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  for (const key of ['2', '4', '6', '8', 'OK']) {
-    await page.click(`.pin-key[data-key="${key}"]`);
+  if (await page.locator('[data-action="close-sheet"]').count()) {
+    await page.click('[data-action="close-sheet"]');
   }
-  await page.waitForSelector('.lock-screen', { state: 'detached', timeout: 8000 });
 
   await page.click('[data-action="scan-manifest"]');
   await page.waitForSelector('[data-action="upload-manifest-photo"]');
@@ -471,16 +488,18 @@ try {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  await page.waitForSelector('.lock-screen');
-  record('canceled file picker and window focus re-arm background lock', (await page.locator('.lock-screen').count()) === 1);
+  await page.waitForTimeout(100);
+  record(
+    'canceled file picker and window focus re-arm privacy blur without an instant lock',
+    (await page.evaluate(() => document.body.classList.contains('privacy-blur'))) && (await page.locator('.lock-screen').count()) === 0
+  );
   await page.evaluate(() => {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  for (const key of ['2', '4', '6', '8', 'OK']) {
-    await page.click(`.pin-key[data-key="${key}"]`);
+  if (await page.locator('[data-action="close-sheet"]').count()) {
+    await page.click('[data-action="close-sheet"]');
   }
-  await page.waitForSelector('.lock-screen', { state: 'detached', timeout: 8000 });
 
   await page.click('[data-action="scan-manifest"]');
   const failsafeChooser = page.waitForEvent('filechooser', { timeout: 3000 });
@@ -491,16 +510,15 @@ try {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  await page.waitForSelector('.lock-screen');
-  record('10s failsafe disarms a stale intentional picker', (await page.locator('.lock-screen').count()) === 1);
+  await page.waitForTimeout(100);
+  record(
+    '10s failsafe disarms a stale intentional picker without locking on a brief app switch',
+    (await page.evaluate(() => document.body.classList.contains('privacy-blur'))) && (await page.locator('.lock-screen').count()) === 0
+  );
   await page.evaluate(() => {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  for (const key of ['2', '4', '6', '8', 'OK']) {
-    await page.click(`.pin-key[data-key="${key}"]`);
-  }
-  await page.waitForSelector('.lock-screen', { state: 'detached', timeout: 8000 });
 
   if (await page.locator('[data-action="close-sheet"]').count()) {
     await page.click('[data-action="close-sheet"]');
@@ -527,11 +545,24 @@ try {
   await page.waitForSelector('text=Team / Admins');
   const teamCopy = await page.locator('text=Team / Admins').count();
   record('admin settings show Team / Admins for the first client user', teamCopy > 0);
-  page.once('dialog', async (dialog) => { await dialog.accept('fedex-qa-pass'); });
+  const fedexSettings = await page.locator('#app-view').innerText();
+  record(
+    'signed-in FedEx settings hide the Culligan preset and other clients',
+    !/Load Culligan Test Preset|Culligan|Switch Account|passphrase/i.test(fedexSettings) && fedexSettings.includes('Lock Now') && fedexSettings.includes('30 minutes')
+  );
   await page.click('[data-action="team-toggle-role"][data-username="fedexqa"]');
+  await page.waitForSelector('#team-admin-pass');
+  const teamPassType = await page.getAttribute('#team-admin-pass', 'type');
+  record('team role change uses a masked password field', teamPassType === 'password');
+  await page.fill('#team-admin-pass', 'fedex-qa-pass');
+  await page.click('[data-action="team-action-confirm"]');
   await page.waitForTimeout(400);
   const lastAdminBlocked = await page.locator('#toast').innerText().catch(() => '');
   record('demoting the last admin is blocked in the UI', /at least one admin/i.test(lastAdminBlocked), lastAdminBlocked);
+  if (await page.locator('[data-action="team-action-cancel"]').count()) {
+    await page.click('[data-action="team-action-cancel"]');
+  }
+  await page.waitForFunction(() => document.querySelector('#toast') && document.querySelector('#toast').hidden);
 
   await page.waitForSelector('#team-username');
   await page.fill('#team-username', 'fedex-driver');
@@ -580,10 +611,13 @@ try {
   await page.fill('#auth-pass', 'temp-driver-pass');
   await page.click('[data-action="auth-signin"]');
   await page.waitForSelector('[data-action="force-passphrase"]', { timeout: 15000 });
-  record('admin passphrase reset forces a new passphrase and keeps the driver session usable', true);
+  record('admin password reset forces a new password and keeps the driver session usable', true);
+  const tempPassType = await page.getAttribute('#temp-pass', 'type');
+  const forceCopy = await page.locator('#app-view').innerText();
+  record('forced password change uses masked password fields', tempPassType === 'password' && !/passphrase/i.test(forceCopy));
+  await page.fill('#temp-pass', 'temp-driver-pass');
   await page.fill('#new-pass', 'driver-final-pass');
   await page.fill('#new-pass-confirm', 'driver-final-pass');
-  page.once('dialog', async (dialog) => { await dialog.accept('temp-driver-pass'); });
   await page.click('[data-action="force-passphrase"]');
   await page.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
 
@@ -603,6 +637,8 @@ try {
   });
   record('service worker registered under subpath', String(sw).includes('/Route-Assistant/sw.js'), sw);
 
+  const visiblePassphrase = await page.evaluate(() => /passphrase/i.test(document.body.innerText));
+  record('zero user-visible passphrase copy on the current screen', visiblePassphrase === false);
   record('zero console errors', consoleErrors.length === 0, consoleErrors.join(' | '));
   record('zero broken relative paths', failed.length === 0, failed.join(' | '));
 
@@ -612,8 +648,8 @@ try {
   await desk.click('[data-action="auth-mode"][data-mode="create"]');
   const deskCopy = await desk.locator('#auth-root').innerText();
   record(
-    'desktop create account copy requires 8+ passphrase',
-    deskCopy.includes('Passphrases require at least 8 characters') && deskCopy.includes('4+ digits')
+    'desktop create account copy requires 8+ password',
+    deskCopy.includes('Password (8+ characters)') && deskCopy.includes('4+ digits') && !/passphrase/i.test(deskCopy)
   );
   await createCulliganAccount(desk, 'culligandesk');
   await desk.click('[data-tab="settings"]');

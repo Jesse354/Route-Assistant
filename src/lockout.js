@@ -18,7 +18,7 @@ export function lockoutBackoffMs(failCount) {
 }
 
 function emptyState() {
-  return { v: 1, device: { fails: 0, until: 0 }, accounts: {}, pins: {}, admins: {} };
+  return { v: 1, device: { fails: 0, until: 0 }, accounts: {}, pins: {}, admins: {}, adminDevice: { fails: 0, until: 0 } };
 }
 
 function readLockout() {
@@ -31,6 +31,7 @@ function readLockout() {
     if (!parsed.accounts || typeof parsed.accounts !== 'object') parsed.accounts = {};
     if (!parsed.pins || typeof parsed.pins !== 'object') parsed.pins = {};
     if (!parsed.admins || typeof parsed.admins !== 'object') parsed.admins = {};
+    if (!parsed.adminDevice || typeof parsed.adminDevice !== 'object') parsed.adminDevice = { fails: 0, until: 0 };
     return parsed;
   } catch (_) {
     return emptyState();
@@ -118,7 +119,7 @@ export function clearPinLockout(profileId) {
 export function adminLockoutRemainingMs(adminKey, now = Date.now()) {
   const state = readLockout();
   const admin = adminKey ? state.admins[adminKey] : null;
-  return remainingMs(admin, now);
+  return Math.max(remainingMs(admin, now), remainingMs(state.adminDevice, now));
 }
 
 export function assertAdminNotLockedOut(adminKey) {
@@ -128,13 +129,16 @@ export function assertAdminNotLockedOut(adminKey) {
 
 export function recordAdminFailure(adminKey) {
   const state = readLockout();
-  if (adminKey) state.admins[adminKey] = bump(state.admins[adminKey]);
+  const now = Date.now();
+  state.adminDevice = bump(state.adminDevice, now);
+  if (adminKey) state.admins[adminKey] = bump(state.admins[adminKey], now);
   writeLockout(state);
-  return adminLockoutRemainingMs(adminKey);
+  return adminLockoutRemainingMs(adminKey, now);
 }
 
 export function clearAdminLockout(adminKey) {
   const state = readLockout();
+  state.adminDevice = { fails: 0, until: 0 };
   if (adminKey && state.admins[adminKey]) delete state.admins[adminKey];
   writeLockout(state);
 }

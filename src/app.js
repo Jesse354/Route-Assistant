@@ -6,7 +6,10 @@ import {
   toNumOrNull,
   STOP_STATUS_LABELS,
   computeAutoBottleReturns,
-  sumDeliveredPieces
+  sumDeliveredPieces,
+  normalizeAutoLockMinutes,
+  autoLockDue,
+  DEFAULT_AUTO_LOCK_MINUTES
 } from './store.js';
 import { parseStopList } from './importParser.js';
 import { optimizeRoadRoute, hasCoords } from './optimize.js';
@@ -49,6 +52,7 @@ let optimizeBusy = false;
 let pinBuffer = '';
 let pinError = '';
 let lastActivity = Date.now();
+let backgroundedAt = 0;
 let autoLockTimer = null;
 let voiceState = 'idle'; // idle | listening | processing
 let voiceSession = null;
@@ -63,8 +67,11 @@ let intentionalPicker = false;
 let adminUnlockOpen = false;
 let adminUnlockMode = 'clear';
 let adminUnlockError = '';
+let adminUnlockDraft = { target: '', username: '', pass: '', temp: '' };
 let teamCache = [];
 let auditCache = [];
+let teamAction = null;
+let pendingBackup = null;
 let intentionalPickerTimer = null;
 let lockoutTimer = null;
 const INTENTIONAL_PICKER_FAILSAFE_MS = 10000;
@@ -242,7 +249,7 @@ function renderLockScreen() {
   }
   document.body.classList.add('app-locked');
   applyPrivacyBlur(true);
-  const signOutBtn = '<button type="button" class="btn ghost block mt-10" data-action="lock-sign-out">Sign out / Switch account</button>' +
+  const signOutBtn = '<button type="button" class="btn ghost block mt-10" data-action="lock-sign-out">Sign out</button>' +
     '<button type="button" class="btn outline block mt-8" data-action="admin-unlock-open">Admin Unlock</button>' +
     (adminUnlockOpen ? adminUnlockFormHtml() : '');
   if (Store.hasPin()) {
@@ -263,10 +270,10 @@ function renderLockScreen() {
     root.innerHTML = '<div class="lock-screen" role="dialog" aria-modal="true" aria-labelledby="lock-title">' +
       '<div>' + icon('lock', 36) + '</div>' +
       '<h2 id="lock-title">Route Assistant</h2>' +
-      '<p class="muted">Enter your passphrase to unlock route data.</p>' +
-      '<label for="unlock-pass">Passphrase</label><input id="unlock-pass" type="password" autocomplete="current-password" />' +
+      '<p class="muted">Enter your password to unlock route data.</p>' +
+      '<label for="unlock-pass">Password</label><input id="unlock-pass" type="password" autocomplete="current-password" />' +
       (pinError ? '<p class="danger-text">' + esc(pinError) + '</p>' : '') +
-      '<button type="button" class="btn block mt-10" data-action="unlock-passphrase">Unlock</button>' +
+      '<button type="button" class="btn block mt-10" data-action="unlock-passphrase">Unlock with password</button>' +
       signOutBtn + '</div>';
   }
   scheduleLockoutCountdown();
@@ -335,14 +342,14 @@ function setChromeVisible(on) {
 
 function adminUnlockFormHtml() {
   return '<div class="notice mt-8" id="admin-unlock-form">' +
-    '<p class="muted small">A client admin can clear a lockout or set a temporary passphrase. This cannot open another client\'s data.</p>' +
-    '<label for="admin-target">Locked-out username</label><input id="admin-target" autocomplete="off" />' +
-    '<label for="admin-username">Admin username</label><input id="admin-username" autocomplete="username" />' +
-    '<label for="admin-pass">Admin passphrase</label><input id="admin-pass" type="password" autocomplete="current-password" />' +
-    '<label for="admin-temp-pass">Temporary passphrase (reset only, 8+ characters)</label><input id="admin-temp-pass" type="password" minlength="8" />' +
+    '<p class="muted small">A client admin can clear a lockout or set a temporary password. This cannot open another client\'s data.</p>' +
+    '<label for="admin-target">Locked-out username</label><input id="admin-target" autocomplete="off" value="' + esc(adminUnlockDraft.target) + '" />' +
+    '<label for="admin-username">Admin username</label><input id="admin-username" autocomplete="username" value="' + esc(adminUnlockDraft.username) + '" />' +
+    '<label for="admin-pass">Admin password</label><input id="admin-pass" type="password" autocomplete="current-password" value="' + esc(adminUnlockDraft.pass) + '" />' +
+    '<label for="admin-temp-pass">Temporary password (reset only, 8+ characters)</label><input id="admin-temp-pass" type="password" minlength="8" value="' + esc(adminUnlockDraft.temp) + '" />' +
     (adminUnlockError ? '<p class="danger-text">' + esc(adminUnlockError) + '</p>' : '') +
     '<div class="grid-2 mt-8"><button class="btn" data-action="admin-clear-lockout">Clear lockout</button>' +
-    '<button class="btn ghost" data-action="admin-reset-pass">Reset passphrase</button></div>' +
+    '<button class="btn ghost" data-action="admin-reset-pass">Reset password</button></div>' +
     '<button class="btn ghost block mt-8" data-action="admin-unlock-close">Cancel</button></div>';
 }
 
@@ -369,17 +376,17 @@ function renderAuthScreen() {
 
   if (authMode === 'signin') {
     html += '<label for="auth-username">Username</label><input id="auth-username" autocomplete="username" />' +
-      '<label for="auth-pass">Passphrase</label><input id="auth-pass" type="password" autocomplete="current-password" />' +
-      '<p class="muted small">Existing accounts can sign in with their current passphrase. New passphrases require at least 8 characters. Optional quick-unlock PINs require 4+ digits.</p>' +
+      '<label for="auth-pass">Password</label><input id="auth-pass" type="password" autocomplete="current-password" />' +
+      '<p class="muted small">Existing accounts can sign in with their current password. New passwords require at least 8 characters. Optional quick-unlock PINs require 4+ digits.</p>' +
       '<button class="btn block mt-10" data-action="auth-signin">Sign In</button>' +
       '<button class="btn outline block mt-8" data-action="admin-unlock-open">Admin Unlock</button>' +
       (adminUnlockOpen ? adminUnlockFormHtml() : '');
   } else if (authMode === 'migrate') {
     html += '<p class="muted small mt-8">Create a ' + esc(CULLIGAN_TEST_CLIENT_NAME) + ' login. Your existing stops, history, and settings will move into that isolated account.</p>' +
       '<label for="auth-username">Username</label><input id="auth-username" autocomplete="username" />' +
-      '<label for="auth-pass">Passphrase</label><input id="auth-pass" type="password" minlength="8" autocomplete="new-password" />' +
-      '<label for="auth-confirm">Confirm passphrase</label><input id="auth-confirm" type="password" minlength="8" autocomplete="new-password" />' +
-      '<p class="muted small">Passphrases require at least 8 characters. Optional quick-unlock PINs require 4+ digits.</p>' +
+      '<label for="auth-pass">Password</label><input id="auth-pass" type="password" minlength="8" autocomplete="new-password" />' +
+      '<label for="auth-confirm">Confirm password</label><input id="auth-confirm" type="password" minlength="8" autocomplete="new-password" />' +
+      '<p class="muted small">Password (8+ characters). Optional quick-unlock PINs require 4+ digits.</p>' +
       (legacyNeedsPin() ? '<label for="auth-legacy-pin">Previous PIN</label><input id="auth-legacy-pin" type="password" inputmode="numeric" />' : '') +
       '<button class="btn block mt-10" data-action="auth-migrate-save">Migrate into ' + esc(CULLIGAN_TEST_CLIENT_NAME) + '</button>';
   } else {
@@ -398,9 +405,9 @@ function renderSetupSteps() {
   let html = '<p class="muted small mt-8">Step ' + setupStep + ' of 3</p>';
   if (setupStep === 1) {
     html += '<label for="auth-username">Username</label><input id="auth-username" value="' + esc(d.username) + '" autocomplete="username" />' +
-      '<label for="auth-pass">Passphrase</label><input id="auth-pass" type="password" minlength="8" value="' + esc(d.passphrase) + '" autocomplete="new-password" />' +
-      '<label for="auth-confirm">Confirm passphrase</label><input id="auth-confirm" type="password" minlength="8" value="' + esc(d.confirm) + '" autocomplete="new-password" />' +
-      '<p class="muted small">Passphrases require at least 8 characters. Optional quick-unlock PINs require 4+ digits.</p>' +
+      '<label for="auth-pass">Password</label><input id="auth-pass" type="password" minlength="8" value="' + esc(d.passphrase) + '" autocomplete="new-password" />' +
+      '<label for="auth-confirm">Confirm password</label><input id="auth-confirm" type="password" minlength="8" value="' + esc(d.confirm) + '" autocomplete="new-password" />' +
+      '<p class="muted small">Password (8+ characters). Optional quick-unlock PINs require 4+ digits.</p>' +
       '<label for="auth-client">Client name</label><input id="auth-client" value="' + esc(d.clientName) + '" placeholder="e.g. FedEx" />' +
       '<button class="btn outline block mt-8" data-action="load-culligan-preset">' + esc(CULLIGAN_TEST_PRESET_LABEL) + '</button>' +
       '<p class="muted small">The Culligan preset is a testing profile with sample products and pay settings. It contains zero customer data.</p>' +
@@ -457,11 +464,12 @@ function render() {
     return;
   }
   if (Store.mustChangePassphrase()) {
-    view().innerHTML = '<div class="card"><h2>Set a new passphrase</h2>' +
-      '<p class="muted small">An admin reset this account. Choose a new passphrase of at least 8 characters. Your encrypted stops stay intact.</p>' +
-      '<label for="new-pass">New passphrase</label><input id="new-pass" type="password" minlength="8" />' +
-      '<label for="new-pass-confirm">Confirm passphrase</label><input id="new-pass-confirm" type="password" minlength="8" />' +
-      '<button class="btn block mt-10" data-action="force-passphrase">Save passphrase</button></div>';
+    view().innerHTML = '<div class="card"><h2>Set a new password</h2>' +
+      '<p class="muted small">An admin reset this account. Choose a new password of at least 8 characters. Your encrypted stops stay intact.</p>' +
+      '<label for="temp-pass">Temporary password</label><input id="temp-pass" type="password" autocomplete="current-password" />' +
+      '<label for="new-pass">New password</label><input id="new-pass" type="password" minlength="8" autocomplete="new-password" />' +
+      '<label for="new-pass-confirm">Confirm password</label><input id="new-pass-confirm" type="password" minlength="8" autocomplete="new-password" />' +
+      '<button class="btn block mt-10" data-action="force-passphrase">Save password</button></div>';
     setChromeVisible(false);
     return;
   }
@@ -760,7 +768,7 @@ function renderSettings() {
   const s = state().settings;
   const p = profile();
   let html = '<div class="card"><h2>Client profile</h2>' +
-    '<p class="muted small">Signed in as this client only. Other accounts on this device stay encrypted and hidden.</p>' +
+    '<p class="muted small">Signed in to this client profile only.</p>' +
     '<label for="client-name">Client name</label><input id="client-name" value="' + esc(p.clientName || '') + '" />' +
     (p.isTestProfile ? '<p class="notice">This is a testing profile for Monday route checks. It is not an official corporate account.</p>' : '') +
     '<label class="check-row"><input type="checkbox" id="use-products"' + (p.useProductSpecifics ? ' checked' : '') + ' /> Track product specifics</label>' +
@@ -777,8 +785,7 @@ function renderSettings() {
         '<button class="btn ghost sm icon" data-action="edit-item" data-id="' + t.id + '" aria-label="Edit ' + esc(t.name) + '">Edit</button></div>';
     });
     html += '<div class="grid-2 mt-8"><button class="btn ghost sm" data-action="add-item">+ Add product</button>' +
-      '<button class="btn ghost sm" data-action="import-products">Import products</button></div>' +
-      '<button class="btn outline sm mt-8" data-action="load-culligan-preset">' + esc(CULLIGAN_TEST_PRESET_LABEL) + '</button></div>';
+      '<button class="btn ghost sm" data-action="import-products">Import products</button></div></div>';
   }
 
   html += '<div class="card"><h2>Start / End depot</h2>' +
@@ -794,29 +801,34 @@ function renderSettings() {
     '<button class="btn ghost sm mt-8" data-action="save-pay">Save pay settings</button></div>';
 
   html += '<div class="card"><h2>Security</h2>' +
-    '<p class="muted small">This client\'s route data is encrypted with its own key. Account passphrases require at least 8 characters. Set an optional quick-unlock PIN (4+ digits) to lock the app after inactivity.</p>' +
+    '<p class="muted small">This client\'s route data is encrypted with its own key. Account passwords require at least 8 characters. Brief switches to Maps keep you signed in; auto-lock waits for the timeout below. Privacy blur still hides route data immediately in the app switcher.</p>' +
     '<p class="muted small">' + (Store.hasPin() ? 'PIN lock is on.' : 'PIN lock is off.') + '</p>' +
-    '<label for="auto-lock">Auto-lock after minutes (0 = off)</label>' +
-    '<input id="auto-lock" inputmode="numeric" value="' + esc(s.security.autoLockMinutes) + '" />' +
+    '<label for="auto-lock">Auto-lock</label>' +
+    '<select id="auto-lock">' +
+      [['15', '15 minutes'], ['30', '30 minutes'], ['60', '1 hour'], ['240', '4 hours'], ['0', 'Manual only']].map(([value, label]) =>
+        '<option value="' + value + '"' + (String(normalizeAutoLockMinutes(s.security.autoLockMinutes)) === value ? ' selected' : '') + '>' + label + '</option>'
+      ).join('') +
+    '</select>' +
     '<label class="check-row"><input type="checkbox" id="privacy-blur"' + (s.security.privacyBlur !== false ? ' checked' : '') + ' /> Privacy blur when the app is in the background</label>' +
     '<div class="grid-2"><button class="btn ghost" data-action="set-pin">' + (Store.hasPin() ? 'Change PIN' : 'Set PIN') + '</button>' +
     (Store.hasPin() ? '<button class="btn ghost" data-action="remove-pin">Remove PIN</button>' : '<button class="btn ghost" data-action="save-security">Save security</button>') +
     '</div>' +
     (Store.hasPin() ? '<button class="btn ghost block mt-8" data-action="save-security">Save security</button>' : '') +
-    '<button class="btn ghost block mt-8" data-action="logout">Logout / Switch Account</button>' +
+    '<button class="btn ghost block mt-8" data-action="lock-now">Lock Now</button>' +
+    '<button class="btn ghost block mt-8" data-action="logout">Sign out</button>' +
   '</div>';
   if (Store.isAdmin()) {
     html += '<div class="card"><h2>Team / Admins</h2>' +
       '<p class="muted small">Admins can add drivers or additional admins for this client only. Each client must keep at least one admin.</p>';
     (teamCache || []).forEach((u) => {
       html += '<div class="rem"><div class="rem-text"><b>' + esc(u.username || 'user') + '</b> · ' + esc(u.role) +
-        (u.mustChangePassphrase ? ' · must change passphrase' : '') + '</div>' +
+        (u.mustChangePassphrase ? ' · must change password' : '') + '</div>' +
         '<button class="btn ghost sm" data-action="team-toggle-role" data-username="' + esc(u.username) + '" data-role="' + esc(u.role) + '">' +
         (u.role === 'admin' ? 'Demote' : 'Make admin') + '</button>' +
         '<button class="btn ghost sm" data-action="team-remove" data-username="' + esc(u.username) + '">Remove</button></div>';
     });
     html += '<label for="team-username">New username</label><input id="team-username" autocomplete="off" />' +
-      '<label for="team-pass">Temporary passphrase</label><input id="team-pass" type="password" minlength="8" />' +
+      '<label for="team-pass">Temporary password</label><input id="team-pass" type="password" minlength="8" />' +
       '<label for="team-role">Role</label><select id="team-role"><option value="driver">driver</option><option value="admin">admin</option></select>' +
       '<button class="btn block mt-8" data-action="team-add">Add user</button></div>';
     html += '<div class="card"><h2>Admin audit log</h2>' +
@@ -841,6 +853,17 @@ function renderSettings() {
   '</div>';
   html += '<p class="muted small ta-center">Route Assistant · works offline</p>';
   return html;
+}
+
+function openTeamActionSheet() {
+  if (!teamAction) return;
+  const promote = teamAction.type === 'role' && teamAction.nextRole === 'admin';
+  openSheet('<h2>' + (teamAction.type === 'remove' ? 'Remove user' : 'Change role') + '</h2>' +
+    '<p class="muted small">' + esc(teamAction.username || '') + '</p>' +
+    '<label for="team-admin-pass">Admin password</label><input id="team-admin-pass" type="password" autocomplete="current-password" />' +
+    (promote ? '<label for="team-target-pass">User password</label><input id="team-target-pass" type="password" autocomplete="current-password" />' : '') +
+    '<div class="grid-2 mt-10"><button class="btn ghost" data-action="team-action-cancel">Cancel</button>' +
+    '<button class="btn" data-action="team-action-confirm">Confirm</button></div>');
 }
 
 function openSheet(html) {
@@ -871,6 +894,13 @@ function clearSessionBuffers() {
   pinError = '';
   historyQuery = '';
   historyDate = '';
+  teamCache = [];
+  auditCache = [];
+  adminUnlockOpen = false;
+  adminUnlockError = '';
+  adminUnlockDraft = { target: '', username: '', pass: '', temp: '' };
+  teamAction = null;
+  pendingBackup = null;
   try { if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel(); } catch (_) {}
   closeSheet();
   const lockRoot = $('#lock-root');
@@ -1562,18 +1592,39 @@ function bumpActivity() {
   lastActivity = Date.now();
 }
 
+function currentAutoLockMinutes() {
+  try {
+    return normalizeAutoLockMinutes(state().settings.security.autoLockMinutes ?? DEFAULT_AUTO_LOCK_MINUTES);
+  } catch (_) {
+    return DEFAULT_AUTO_LOCK_MINUTES;
+  }
+}
+
+function lockNow() {
+  clearSessionBuffers();
+  Store.lockSession();
+  pinBuffer = '';
+  pinError = '';
+  backgroundedAt = 0;
+  render();
+}
+
+function maybeLockIfTimeoutExpired() {
+  if (Store.needsLogin() || Store.isLocked()) return false;
+  if (!autoLockDue({
+    now: Date.now(),
+    lastActivity,
+    backgroundedAt,
+    minutes: currentAutoLockMinutes()
+  })) return false;
+  lockNow();
+  return true;
+}
+
 function scheduleAutoLock() {
   clearInterval(autoLockTimer);
   autoLockTimer = setInterval(() => {
-    if (!Store.hasPin() || Store.isLocked() || Store.needsLogin()) return;
-    const mins = Number(state().settings.security.autoLockMinutes) || 0;
-    if (mins <= 0) return;
-    if (Date.now() - lastActivity >= mins * 60000) {
-      Store.lock();
-      pinBuffer = '';
-      pinError = '';
-      render();
-    }
+    maybeLockIfTimeoutExpired();
   }, 5000);
 }
 
@@ -1590,6 +1641,7 @@ async function handlePinKey(key) {
       pinBuffer = '';
       pinError = '';
       applyPrivacyBlur(false);
+      bumpActivity();
       render();
     } catch (err) {
       pinBuffer = '';
@@ -1657,29 +1709,43 @@ async function handleAuthAction(a, el) {
   }
   if (a === 'auth-migrate') { authMode = 'migrate'; render(); return true; }
   if (a === 'admin-unlock-open') { adminUnlockOpen = true; adminUnlockError = ''; render(); return true; }
-  if (a === 'admin-unlock-close') { adminUnlockOpen = false; adminUnlockError = ''; render(); return true; }
+  if (a === 'admin-unlock-close') {
+    adminUnlockOpen = false;
+    adminUnlockError = '';
+    adminUnlockDraft = { target: '', username: '', pass: '', temp: '' };
+    render();
+    return true;
+  }
   if (a === 'admin-clear-lockout' || a === 'admin-reset-pass') {
     try {
-      const target = ($('#admin-target') && $('#admin-target').value) || ($('#auth-username') && $('#auth-username').value) || Store.activeUsername();
+      adminUnlockDraft = {
+        target: ($('#admin-target') && $('#admin-target').value) || adminUnlockDraft.target,
+        username: ($('#admin-username') && $('#admin-username').value) || adminUnlockDraft.username,
+        pass: ($('#admin-pass') && $('#admin-pass').value) || adminUnlockDraft.pass,
+        temp: ($('#admin-temp-pass') && $('#admin-temp-pass').value) || adminUnlockDraft.temp
+      };
+      const target = adminUnlockDraft.target || ($('#auth-username') && $('#auth-username').value) || Store.activeUsername();
       if (a === 'admin-clear-lockout') {
         await Store.adminClearLockout({
           targetUsername: target,
-          adminUsername: $('#admin-username').value,
-          adminPassphrase: $('#admin-pass').value
+          adminUsername: adminUnlockDraft.username,
+          adminPassphrase: adminUnlockDraft.pass
         });
         adminUnlockError = '';
         adminUnlockOpen = false;
+        adminUnlockDraft = { target: '', username: '', pass: '', temp: '' };
         authError = 'Lockout cleared. The user can try again.';
       } else {
         await Store.adminResetPassphrase({
           targetUsername: target,
-          adminUsername: $('#admin-username').value,
-          adminPassphrase: $('#admin-pass').value,
-          temporaryPassphrase: $('#admin-temp-pass').value
+          adminUsername: adminUnlockDraft.username,
+          adminPassphrase: adminUnlockDraft.pass,
+          temporaryPassphrase: adminUnlockDraft.temp
         });
         adminUnlockError = '';
         adminUnlockOpen = false;
-        authError = 'Temporary passphrase set. The user must change it on next sign-in.';
+        adminUnlockDraft = { target: '', username: '', pass: '', temp: '' };
+        authError = 'Temporary password set. The user must change it on next sign-in.';
       }
       render();
     } catch (err) {
@@ -1700,15 +1766,15 @@ async function handleAuthAction(a, el) {
       await Store.login(username, $('#auth-pass').value);
       render();
     } catch (err) {
-      authError = err.message || 'That username or passphrase did not match.';
+      authError = err.message || 'That username or password did not match.';
       render();
     }
     return true;
   }
   if (a === 'auth-migrate-save') {
     const pass = $('#auth-pass').value;
-    if (pass.length < 8) { authError = 'Passphrase must be at least 8 characters.'; render(); return true; }
-    if (pass !== $('#auth-confirm').value) { authError = 'Passphrase confirmation does not match.'; render(); return true; }
+    if (pass.length < 8) { authError = 'Password must be at least 8 characters.'; render(); return true; }
+    if (pass !== $('#auth-confirm').value) { authError = 'Password confirmation does not match.'; render(); return true; }
     try {
       await Store.migrateLegacyToCulligan({
         username: $('#auth-username').value,
@@ -1774,8 +1840,8 @@ async function handleAuthAction(a, el) {
     readSetupDraftFromDom();
     if (setupStep === 1) {
       if (!setupDraft.username.trim() || setupDraft.username.trim().length < 2) { authError = 'Username must be at least 2 characters.'; render(); return true; }
-      if (setupDraft.passphrase.length < 8) { authError = 'Passphrase must be at least 8 characters.'; render(); return true; }
-      if (setupDraft.passphrase !== setupDraft.confirm) { authError = 'Passphrase confirmation does not match.'; render(); return true; }
+      if (setupDraft.passphrase.length < 8) { authError = 'Password must be at least 8 characters.'; render(); return true; }
+      if (setupDraft.passphrase !== setupDraft.confirm) { authError = 'Password confirmation does not match.'; render(); return true; }
       if (!setupDraft.clientName.trim()) { authError = 'Enter a client name.'; render(); return true; }
     }
     if (setupStep === 2 && setupDraft.useProductSpecifics == null) { authError = 'Choose Yes or No for product specifics.'; render(); return true; }
@@ -1831,21 +1897,34 @@ document.addEventListener('click', async (e) => {
     const adminOpen = e.target.closest('[data-action="admin-unlock-open"]');
     if (adminOpen) { adminUnlockOpen = true; adminUnlockError = ''; renderLockScreen(); return; }
     const adminClose = e.target.closest('[data-action="admin-unlock-close"]');
-    if (adminClose) { adminUnlockOpen = false; adminUnlockError = ''; renderLockScreen(); return; }
+    if (adminClose) {
+      adminUnlockOpen = false;
+      adminUnlockError = '';
+      adminUnlockDraft = { target: '', username: '', pass: '', temp: '' };
+      renderLockScreen();
+      return;
+    }
     const adminClear = e.target.closest('[data-action="admin-clear-lockout"]');
     const adminReset = e.target.closest('[data-action="admin-reset-pass"]');
     if (adminClear || adminReset) {
       try {
+        adminUnlockDraft = {
+          target: ($('#admin-target') && $('#admin-target').value) || adminUnlockDraft.target,
+          username: ($('#admin-username') && $('#admin-username').value) || adminUnlockDraft.username,
+          pass: ($('#admin-pass') && $('#admin-pass').value) || adminUnlockDraft.pass,
+          temp: ($('#admin-temp-pass') && $('#admin-temp-pass').value) || adminUnlockDraft.temp
+        };
         const payload = {
-          targetUsername: ($('#admin-target') && $('#admin-target').value) || Store.activeUsername(),
-          adminUsername: $('#admin-username').value,
-          adminPassphrase: $('#admin-pass').value
+          targetUsername: adminUnlockDraft.target || Store.activeUsername(),
+          adminUsername: adminUnlockDraft.username,
+          adminPassphrase: adminUnlockDraft.pass
         };
         if (adminClear) await Store.adminClearLockout(payload);
-        else await Store.adminResetPassphrase({ ...payload, temporaryPassphrase: $('#admin-temp-pass').value });
+        else await Store.adminResetPassphrase({ ...payload, temporaryPassphrase: adminUnlockDraft.temp });
         adminUnlockOpen = false;
         adminUnlockError = '';
-        pinError = adminClear ? 'Lockout cleared.' : 'Temporary passphrase set.';
+        adminUnlockDraft = { target: '', username: '', pass: '', temp: '' };
+        pinError = adminClear ? 'Lockout cleared.' : 'Temporary password set.';
         renderLockScreen();
       } catch (err) {
         adminUnlockError = err.message || 'That admin unlock did not match';
@@ -1861,9 +1940,10 @@ document.addEventListener('click', async (e) => {
         await Store.unlockWithPassphrase($('#unlock-pass') ? $('#unlock-pass').value : '');
         pinError = '';
         applyPrivacyBlur(false);
+        bumpActivity();
         render();
       } catch (err) {
-        pinError = (err && err.message) || 'That username or passphrase did not match.';
+        pinError = (err && err.message) || 'That username or password did not match.';
         renderLockScreen();
       }
     }
@@ -1881,17 +1961,18 @@ document.addEventListener('click', async (e) => {
 
   if (a === 'sheet-backdrop') { if (e.target === el) closeSheet(); return; }
   if (a === 'close-sheet') { closeSheet(); return; }
-  if (a === 'lock-now') { clearSessionBuffers(); Store.lockSession(); pinBuffer = ''; render(); return; }
+  if (a === 'lock-now') { lockNow(); return; }
   if (a === 'logout') { logoutNow(); return; }
   if (a === 'force-passphrase') {
+    const current = $('#temp-pass') ? $('#temp-pass').value : '';
     const next = $('#new-pass') ? $('#new-pass').value : '';
     const confirm = $('#new-pass-confirm') ? $('#new-pass-confirm').value : '';
-    if (next.length < 8) { toast('Passphrase must be at least 8 characters'); return; }
-    if (next !== confirm) { toast('Passphrase confirmation does not match'); return; }
+    if (next.length < 8) { toast('Password must be at least 8 characters'); return; }
+    if (next !== confirm) { toast('Password confirmation does not match'); return; }
     try {
-      await Store.changePassphrase({ currentPassphrase: prompt('Enter the temporary passphrase') || '', nextPassphrase: next });
+      await Store.changePassphrase({ currentPassphrase: current, nextPassphrase: next });
       render();
-    } catch (err) { toast(err.message || 'Could not change passphrase'); }
+    } catch (err) { toast(err.message || 'Could not change password'); }
     return;
   }
   if (a === 'team-add') {
@@ -1909,35 +1990,54 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (a === 'team-remove') {
-    const adminPassphrase = prompt('Enter your admin passphrase to remove this user');
-    if (!adminPassphrase) return;
-    try {
-      await Store.removeTeamUser({ adminPassphrase, username: el.dataset.username });
-      teamCache = await Store.listTeam();
-      auditCache = await Store.readAuditLog();
-      render();
-    } catch (err) { toast(err.message || 'Could not remove user'); }
+    teamAction = { type: 'remove', username: el.dataset.username };
+    openTeamActionSheet();
     return;
   }
   if (a === 'team-toggle-role') {
-    const adminPassphrase = prompt('Enter your admin passphrase');
-    if (!adminPassphrase) return;
-    const nextRole = el.dataset.role === 'admin' ? 'driver' : 'admin';
-    let targetPassphrase = '';
-    if (nextRole === 'admin') {
-      targetPassphrase = prompt('Enter that user\'s current passphrase to grant admin unlock rights') || '';
-    }
+    teamAction = {
+      type: 'role',
+      username: el.dataset.username,
+      nextRole: el.dataset.role === 'admin' ? 'driver' : 'admin'
+    };
+    openTeamActionSheet();
+    return;
+  }
+  if (a === 'team-action-cancel') {
+    teamAction = null;
+    closeSheet();
+    return;
+  }
+  if (a === 'team-action-confirm') {
+    const adminPassphrase = $('#team-admin-pass') ? $('#team-admin-pass').value : '';
+    const targetPassphrase = $('#team-target-pass') ? $('#team-target-pass').value : '';
+    if (!teamAction || !adminPassphrase) { toast('Enter your admin password'); return; }
     try {
-      await Store.changeTeamRoleWithPassphrases({
-        adminPassphrase,
-        username: el.dataset.username,
-        role: nextRole,
-        targetPassphrase
-      });
+      if (teamAction.type === 'remove') {
+        const result = await Store.removeTeamUser({ adminPassphrase, username: teamAction.username });
+        teamAction = null;
+        closeSheet();
+        if (result && result.loggedOut) { logoutNow(); return; }
+      } else {
+        const result = await Store.changeTeamRoleWithPassphrases({
+          adminPassphrase,
+          username: teamAction.username,
+          role: teamAction.nextRole,
+          targetPassphrase
+        });
+        teamAction = null;
+        closeSheet();
+        if (result && result.selfDemoted) {
+          teamCache = [];
+          auditCache = [];
+          render();
+          return;
+        }
+      }
       teamCache = await Store.listTeam();
       auditCache = await Store.readAuditLog();
       render();
-    } catch (err) { toast(err.message || 'Could not change role'); }
+    } catch (err) { toast(err.message || 'Could not update team'); }
     return;
   }
   if (a === 'voice-memo') { startVoiceMemo(); return; }
@@ -2231,16 +2331,6 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (a === 'load-culligan-preset') {
-    Store.update((st) => {
-      st.profile.clientName = CULLIGAN_TEST_CLIENT_NAME;
-      st.profile.useProductSpecifics = true;
-      st.profile.productDisplayMode = CULLIGAN_PRESET.productDisplayMode;
-      st.profile.isTestProfile = true;
-      st.settings.itemTypes = CULLIGAN_PRESET.products.map((p) => ({ ...p }));
-      st.settings.pay = { ...st.settings.pay, ...CULLIGAN_PRESET.pay };
-    });
-    toast('Culligan test preset loaded');
-    render();
     return;
   }
   if (a === 'import-products') {
@@ -2273,17 +2363,25 @@ document.addEventListener('click', async (e) => {
   }
   if (a === 'save-security') {
     Store.update((st) => {
-      st.settings.security.autoLockMinutes = Math.max(0, Math.floor(Number($('#auto-lock').value) || 0));
+      st.settings.security.autoLockMinutes = normalizeAutoLockMinutes($('#auto-lock').value);
       st.settings.security.privacyBlur = $('#privacy-blur').checked;
     });
     toast('Security settings saved');
     return;
   }
   if (a === 'set-pin') {
-    const pin = prompt(Store.hasPin() ? 'Enter a new PIN (at least 4 digits)' : 'Choose a PIN (at least 4 digits)');
-    if (!pin) return;
+    openSheet('<h2>' + (Store.hasPin() ? 'Change PIN' : 'Set PIN') + '</h2>' +
+      '<p class="muted small"></p>' +
+      '<label for="pin-sheet">PIN</label><input id="pin-sheet" type="password" inputmode="numeric" autocomplete="off" />' +
+      '<div class="grid-2 mt-10"><button class="btn ghost" data-action="close-sheet">Cancel</button>' +
+      '<button class="btn" data-action="save-pin">Save PIN</button></div>');
+    return;
+  }
+  if (a === 'save-pin') {
+    const pin = $('#pin-sheet') ? $('#pin-sheet').value : '';
     try {
       await Store.setPin(pin);
+      closeSheet();
       render(); toast('PIN lock is on');
     } catch (err) { toast(err.message || 'Could not set PIN'); }
     return;
@@ -2294,12 +2392,29 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (a === 'backup') {
-    const pass = prompt('Choose a passphrase for the encrypted backup (at least 6 characters)');
-    if (!pass) return;
+    openSheet('<h2>Encrypted backup</h2>' +
+      '<label for="backup-pass">Backup password</label><input id="backup-pass" type="password" minlength="6" autocomplete="new-password" />' +
+      '<div class="grid-2 mt-10"><button class="btn ghost" data-action="close-sheet">Cancel</button>' +
+      '<button class="btn" data-action="save-backup">Export backup</button></div>');
+    return;
+  }
+  if (a === 'save-backup') {
+    const pass = $('#backup-pass') ? $('#backup-pass').value : '';
     try {
       const json = await Store.exportEncryptedBackup(pass);
+      closeSheet();
       download('route-assistant-backup-' + todayKey() + '.json', json, 'application/json');
     } catch (err) { toast(err.message || 'Could not export backup'); }
+    return;
+  }
+  if (a === 'restore-encrypted') {
+    const pass = $('#restore-pass') ? $('#restore-pass').value : '';
+    try {
+      await Store.importEncryptedBackup(pendingBackup, pass);
+      pendingBackup = null;
+      closeSheet();
+      render(); toast('Backup restored');
+    } catch (err) { toast(err.message || 'Could not restore backup'); }
     return;
   }
   if (a === 'restore') { armIntentionalPicker(); $('#restore-file').click(); return; }
@@ -2308,7 +2423,7 @@ document.addEventListener('click', async (e) => {
   if (a === 'export-daily-csv') { download('route-assistant-daily-' + exportDate() + '.csv', buildDailyCsv(dailyDay(), state()), 'text/csv'); return; }
   if (a === 'export-xlsx') { downloadBlob('route-assistant-daily-' + exportDate() + '.xlsx', buildDailyXlsxBlob(dailyDay(), state())); return; }
   if (a === 'wipe-all') {
-    if (!confirm("Erase this client's stops, history, settings, geocache, and encryption data? Other client accounts on this device stay intact. This can't be undone.")) return;
+    if (!confirm("Erase this client's stops, history, settings, geocache, and encryption data? This can't be undone.")) return;
     clearSessionBuffers();
     await Store.wipeCurrentAccount();
     selectedDate = todayKey();
@@ -2399,9 +2514,12 @@ document.addEventListener('change', (e) => {
       try {
         const data = JSON.parse(t);
         if (data && data.kind === 'route-assistant-encrypted-backup') {
-          const pass = prompt('Enter the backup passphrase');
-          if (!pass) return;
-          await Store.importEncryptedBackup(data, pass);
+          pendingBackup = data;
+          openSheet('<h2>Restore encrypted backup</h2>' +
+            '<label for="restore-pass">Backup password</label><input id="restore-pass" type="password" autocomplete="current-password" />' +
+            '<div class="grid-2 mt-10"><button class="btn ghost" data-action="close-sheet">Cancel</button>' +
+            '<button class="btn" data-action="restore-encrypted">Restore backup</button></div>');
+          return;
         } else {
           const st = data && data.state ? data.state : data;
           if (!st || typeof st !== 'object' || (!st.days && !st.history)) throw new Error('bad');
@@ -2427,6 +2545,10 @@ document.addEventListener('change', (e) => {
 
 document.addEventListener('input', (e) => {
   bumpActivity();
+  if (e.target && e.target.id === 'admin-target') adminUnlockDraft.target = e.target.value;
+  if (e.target && e.target.id === 'admin-username') adminUnlockDraft.username = e.target.value;
+  if (e.target && e.target.id === 'admin-pass') adminUnlockDraft.pass = e.target.value;
+  if (e.target && e.target.id === 'admin-temp-pass') adminUnlockDraft.temp = e.target.value;
   if (Store.needsLogin() || Store.isLocked()) return;
   if (e.target.id === 'history-search') {
     historyQuery = e.target.value;
@@ -2551,40 +2673,31 @@ document.addEventListener('cancel', (e) => {
 }, true);
 window.addEventListener('focus', () => disarmIntentionalPicker());
 
-function lockForBackground() {
+function handleBackgrounded() {
   applyPrivacyBlur(true);
-  if (intentionalPicker) return;
-  if (Store.needsLogin() || Store.isLocked()) {
-    renderLockScreen();
-    return;
-  }
-  clearSessionBuffers();
-  Store.lockSession();
-  pinBuffer = '';
-  pinError = '';
-  render();
+  if (Store.needsLogin()) return;
+  if (!backgroundedAt) backgroundedAt = Date.now();
+  if (Store.isLocked()) renderLockScreen();
+}
+
+function handleForegrounded() {
+  if (intentionalPicker) disarmIntentionalPicker();
+  if (maybeLockIfTimeoutExpired()) return;
+  backgroundedAt = 0;
+  if (Store.isLocked()) render();
+  else applyPrivacyBlur(false);
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) lockForBackground();
-  else if (intentionalPicker) {
-    disarmIntentionalPicker();
-    if (!Store.isLocked()) applyPrivacyBlur(false);
-  } else if (Store.isLocked()) {
-    render();
-  } else {
-    applyPrivacyBlur(false);
-  }
+  if (document.hidden) handleBackgrounded();
+  else handleForegrounded();
 });
-window.addEventListener('pagehide', () => lockForBackground());
-window.addEventListener('pageshow', () => {
-  if (intentionalPicker) {
-    disarmIntentionalPicker();
-    if (!Store.isLocked()) applyPrivacyBlur(false);
-    return;
-  }
-  if (Store.isLocked()) render();
-  else applyPrivacyBlur(false);
+window.addEventListener('pagehide', () => handleBackgrounded());
+window.addEventListener('pageshow', () => handleForegrounded());
+document.addEventListener('ra-qa-expire-autolock', () => {
+  lastActivity = Date.now() - (currentAutoLockMinutes() || DEFAULT_AUTO_LOCK_MINUTES) * 60000 - 1;
+  backgroundedAt = lastActivity;
+  maybeLockIfTimeoutExpired();
 });
 
 (async function init() {

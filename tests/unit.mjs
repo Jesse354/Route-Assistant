@@ -23,7 +23,10 @@ const {
   Store,
   DEFAULT_ITEM_TYPES,
   STOP_STATUS_LABELS,
-  todayKey
+  todayKey,
+  normalizeAutoLockMinutes,
+  autoLockDue,
+  DEFAULT_AUTO_LOCK_MINUTES
 } = await import('../src/store.js');
 const {
   encryptJson,
@@ -951,7 +954,7 @@ await check('intentional picker failsafe and settle cleanup are wired in app.js'
   assert.match(app, /input\[type="file"\].*disarmIntentionalPicker|disarmIntentionalPicker\(\);\s*\}, true\)/);
   assert.match(app, /window\.addEventListener\('focus'/);
   assert.match(app, /lock-sign-out/);
-  assert.match(app, /Sign out \/ Switch account/);
+  assert.match(app, /data-action="lock-sign-out">Sign out</);
   assert.match(app, /lockScreenLockoutRemainingMs/);
 });
 
@@ -981,11 +984,17 @@ await check('new client starts with one admin and last-admin demote/remove is bl
     /at least one admin/
   );
   await Store.addTeamUser({ username: 'client-a-admin-2', passphrase: 'client-a-admin-2-pass', role: 'admin' });
-  await Store.changeTeamRoleWithPassphrases({
+  const demoted = await Store.changeTeamRoleWithPassphrases({
     adminPassphrase: 'client-a-admin-pass',
     username: 'client-a-admin',
     role: 'driver'
   });
+  assert.equal(demoted.selfDemoted, true);
+  assert.equal(Store.activeRole(), 'driver');
+  assert.equal(Store.isAdmin(), false);
+  assert.deepEqual(await Store.listTeam(), []);
+  Store.logout();
+  await Store.login('client-a-admin-2', 'client-a-admin-2-pass');
   const after = await Store.listTeam();
   assert.equal(after.find((u) => u.username === 'client-a-admin').role, 'driver');
   assert.equal(after.filter((u) => u.role === 'admin').length, 1);
@@ -1121,6 +1130,7 @@ await check('admin unlock prompt has independent HMAC lockout and encrypted audi
 
   const lockState = JSON.parse(rawLock);
   lockState.admins[adminHash].until = 0;
+  if (lockState.adminDevice) lockState.adminDevice.until = 0;
   localStorage.setItem(LOCKOUT_KEY, JSON.stringify(lockState));
   await Store.adminClearLockout({
     targetUsername: 'audit-driver',
@@ -1137,6 +1147,201 @@ await check('admin unlock prompt has independent HMAC lockout and encrypted audi
   assert.equal(joined.includes('clear_lockout'), false);
   assert.equal(joined.includes('audit-driver'), false);
   assert.equal(joined.includes('John Smith'), false);
+});
+
+await check('rotating guessed admin usernames still triggers device-wide admin unlock backoff', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'rotate-admin',
+    passphrase: 'rotate-admin-pass',
+    profile: { clientName: 'Rotate Co', useProductSpecifics: false }
+  });
+  await Store.addTeamUser({ username: 'rotate-driver', passphrase: 'rotate-driver-pass', role: 'driver' });
+  Store.logout();
+
+  await assert.rejects(
+    () => Store.adminClearLockout({
+      targetUsername: 'rotate-driver',
+      adminUsername: 'guess-admin-one',
+      adminPassphrase: 'wrong-admin-pass'
+    }),
+    /did not match/
+  );
+  await assert.rejects(
+    () => Store.adminClearLockout({
+      targetUsername: 'rotate-driver',
+      adminUsername: 'guess-admin-two',
+      adminPassphrase: 'wrong-admin-pass'
+    }),
+    /did not match/
+  );
+  await assert.rejects(
+    () => Store.adminClearLockout({
+      targetUsername: 'rotate-driver',
+      adminUsername: 'guess-admin-three',
+      adminPassphrase: 'wrong-admin-pass'
+    }),
+    /Too many attempts/
+  );
+
+  const rawLock = localStorage.getItem(LOCKOUT_KEY) || '';
+  assert.equal(rawLock.includes('guess-admin-one'), false);
+  assert.equal(rawLock.includes('guess-admin-two'), false);
+  assert.equal(rawLock.includes('guess-admin-three'), false);
+  assert.equal(rawLock.includes('rotate-admin'), false);
+  const parsed = JSON.parse(rawLock);
+  assert.ok(parsed.adminDevice && parsed.adminDevice.fails >= 3);
+  assert.ok(parsed.adminDevice.until > Date.now());
+  await assert.rejects(
+    () => Store.adminClearLockout({
+      targetUsername: 'rotate-driver',
+      adminUsername: 'rotate-admin',
+      adminPassphrase: 'rotate-admin-pass'
+    }),
+    /Too many attempts/
+  );
+
+  parsed.adminDevice.until = 0;
+  for (const rec of Object.values(parsed.admins || {})) rec.until = 0;
+  localStorage.setItem(LOCKOUT_KEY, JSON.stringify(parsed));
+  await Store.adminClearLockout({
+    targetUsername: 'rotate-driver',
+    adminUsername: 'rotate-admin',
+    adminPassphrase: 'rotate-admin-pass'
+  });
+  const cleared = JSON.parse(localStorage.getItem(LOCKOUT_KEY) || '{}');
+  assert.equal(cleared.adminDevice.fails, 0);
+  assert.equal(cleared.adminDevice.until, 0);
+});
+
+await check('self-demote and self-remove clean up the admin session', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'self-admin',
+    passphrase: 'self-admin-pass',
+    profile: { clientName: 'Self Co', useProductSpecifics: false }
+  });
+  await Store.addTeamUser({ username: 'self-admin-2', passphrase: 'self-admin-2-pass', role: 'admin' });
+  const demoted = await Store.changeTeamRoleWithPassphrases({
+    adminPassphrase: 'self-admin-pass',
+    username: 'self-admin',
+    role: 'driver'
+  });
+  assert.equal(demoted.selfDemoted, true);
+  assert.equal(Store.activeRole(), 'driver');
+  assert.equal(Store.isAdmin(), false);
+  assert.deepEqual(await Store.listTeam(), []);
+  assert.deepEqual(await Store.readAuditLog(), []);
+
+  Store.logout();
+  await Store.login('self-admin-2', 'self-admin-2-pass');
+  await Store.addTeamUser({ username: 'self-admin-3', passphrase: 'self-admin-3-pass', role: 'admin' });
+  const removed = await Store.removeTeamUser({
+    adminPassphrase: 'self-admin-2-pass',
+    username: 'self-admin-2'
+  });
+  assert.equal(removed.loggedOut, true);
+  assert.equal(Store.needsLogin(), true);
+});
+
+await check('credential prompts are gone and session caches purge on lock helpers', async () => {
+  const fs = await import('node:fs');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.equal(/prompt\([^)]*passphrase/i.test(app), false);
+  assert.equal(/prompt\([^)]*PIN/i.test(app), false);
+  assert.match(app, /id="temp-pass" type="password"/);
+  assert.match(app, /id="team-admin-pass" type="password"/);
+  assert.match(app, /teamCache = \[\]/);
+  assert.match(app, /auditCache = \[\]/);
+  assert.match(app, /function clearSessionBuffers\(\) \{[\s\S]*teamCache = \[\]/);
+  assert.match(app, /function logoutNow\(\) \{[\s\S]*clearSessionBuffers\(\)/);
+  assert.match(app, /function lockNow\(\) \{[\s\S]*clearSessionBuffers\(\)/);
+  const store = fs.readFileSync(new URL('../src/store.js', import.meta.url), 'utf8');
+  assert.equal(store.includes('setTeamRole'), false);
+  assert.match(store, /admin\.role !== ROLE_ADMIN \|\| admin\.clientId !== target\.clientId \|\| !admin\.adminKey/);
+});
+
+await check('auto-lock defaults to 30 minutes and brief backgrounding does not lock', async () => {
+  assert.equal(DEFAULT_AUTO_LOCK_MINUTES, 30);
+  assert.equal(normalizeAutoLockMinutes(5), 30);
+  assert.equal(normalizeAutoLockMinutes(15), 15);
+  assert.equal(normalizeAutoLockMinutes(0), 0);
+  const now = 1_000_000;
+  assert.equal(autoLockDue({ now, lastActivity: now - 60_000, backgroundedAt: now - 60_000, minutes: 30 }), false);
+  assert.equal(autoLockDue({ now, lastActivity: now - 31 * 60_000, backgroundedAt: 0, minutes: 30 }), true);
+  assert.equal(autoLockDue({ now, lastActivity: now, backgroundedAt: now - 31 * 60_000, minutes: 30 }), true);
+  assert.equal(autoLockDue({ now, lastActivity: now - 31 * 60_000, backgroundedAt: now - 31 * 60_000, minutes: 0 }), false);
+
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'maps-driver',
+    passphrase: 'maps-driver-pass',
+    profile: { clientName: 'FedEx', useProductSpecifics: false }
+  });
+  assert.equal(Store.get().settings.security.autoLockMinutes, 30);
+  const fs = await import('node:fs');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  const backgrounded = app.slice(app.indexOf('function handleBackgrounded()'), app.indexOf('function handleForegrounded()'));
+  assert.match(backgrounded, /applyPrivacyBlur\(true\)/);
+  assert.equal(backgrounded.includes('lockSession'), false);
+  assert.match(app, /maybeLockIfTimeoutExpired/);
+  assert.match(app, /15 minutes/);
+  assert.match(app, /Manual only/);
+  assert.match(app, /Lock Now/);
+});
+
+await check('sign-in loads the matching client profile with no cross-client listing', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  const fedex = await Store.createAccount({
+    username: 'fedex-login',
+    passphrase: 'fedex-login-pass',
+    profile: { clientName: 'FedEx', useProductSpecifics: false }
+  });
+  Store.logout();
+  const culligan = await Store.createAccount({
+    username: 'culligan-login',
+    passphrase: 'culligan-login-pass',
+    profile: { clientName: 'Culligan (Test Profile)', useProductSpecifics: true, isTestProfile: true }
+  });
+  Store.logout();
+  await Store.login('fedex-login', 'fedex-login-pass');
+  assert.equal(Store.activeClientId(), fedex.clientId);
+  assert.equal(Store.get().profile.clientName, 'FedEx');
+  assert.equal(JSON.stringify(Store.get()).includes('Culligan'), false);
+  const team = await Store.listTeam();
+  assert.equal(team.some((u) => u.username === 'culligan-login'), false);
+  Store.logout();
+  await Store.login('culligan-login', 'culligan-login-pass');
+  assert.equal(Store.activeClientId(), culligan.clientId);
+  assert.equal(Store.get().profile.clientName, 'Culligan (Test Profile)');
+  assert.equal(JSON.stringify(Store.get()).includes('FedEx'), false);
+
+  const fs = await import('node:fs');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.equal(app.includes('Switch account'), false);
+  assert.equal(app.includes('Switch Account'), false);
+  assert.match(app, /data-action="lock-sign-out">Sign out</);
+  const settingsFn = app.slice(app.indexOf('function renderSettings()'), app.indexOf('function openTeamActionSheet()'));
+  assert.equal(settingsFn.includes('load-culligan-preset'), false);
+});
+
+await check('user-visible copy says password, never passphrase', async () => {
+  const fs = await import('node:fs');
+  const files = ['src/app.js', 'src/accounts.js', 'src/store.js', 'index.html'];
+  const internal = /unlock-passphrase|force-passphrase|reset_passphrase|mustChangePassphrase|changePassphrase|unlockWithPassphrase|adminResetPassphrase|adminPassphrase|temporaryPassphrase|currentPassphrase|nextPassphrase|targetPassphrase|actorPassphrase|resetUserPassphrase|changeOwnPassphrase|changeTeamRoleWithPassphrases|assertPassphrase|MIN_ACCOUNT_PASSPHRASE_LENGTH|setupDraft\.passphrase|d\.passphrase|\bpassphrase\b/g;
+  for (const file of files) {
+    const text = fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+    const hits = text.split('\n').filter((line) => {
+      if (!/passphrase/i.test(line)) return false;
+      if (/^\s*\/\//.test(line) || /^\s*\*/.test(line)) return false;
+      return /passphrase/i.test(line.replace(internal, ''));
+    });
+    assert.deepEqual(hits, [], file + ' still has user-facing passphrase copy: ' + hits.join(' | '));
+  }
 });
 
 await check('client bundle has no xAI key material', async () => {
