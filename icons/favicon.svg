@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#255D90"/>
+      <stop offset="100%" stop-color="#143656"/>
+    </linearGradient>
+    <linearGradient id="pin" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E6EFF8"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <!-- Route path -->
+  <path d="M138 372 C138 268, 254 276, 254 188 C254 134, 304 118, 356 132"
+        fill="none" stroke="#8EC5F0" stroke-width="24" stroke-dasharray="1 42" stroke-linecap="round"/>
+  <!-- Start depot dot -->
+  <circle cx="138" cy="372" r="44" fill="#143656" opacity="0.35"/>
+  <circle cx="138" cy="372" r="34" fill="#F2A93B"/>
+  <circle cx="138" cy="372" r="13" fill="#FFF8E7"/>
+  <!-- Destination map pin -->
+  <path d="M362 84 C312 84 272 124 272 174 C272 240 362 326 362 326 C362 326 452 240 452 174 C452 124 412 84 362 84 Z"
+        fill="url(#pin)"/>
+  <circle cx="362" cy="174" r="34" fill="#1F4E79"/>
+</svg>

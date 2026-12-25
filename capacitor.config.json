@@ -1,0 +1,8 @@
+{
+  "appId": "com.routeassistant.app",
+  "appName": "Route Assistant",
+  "webDir": ".",
+  "server": {
+    "androidScheme": "https"
+  }
+}

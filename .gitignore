@@ -1,0 +1,8 @@
+node_modules/
+android/
+ios/
+*.log
+.wrangler/
+.dev.vars
+.DS_Store
+_site/
