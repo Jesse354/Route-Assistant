@@ -1353,12 +1353,13 @@ await check('user-visible copy says password, never passphrase', async () => {
 
 await check('client bundle has no xAI key material', async () => {
   const fs = await import('node:fs');
-  const files = ['src/app.js', 'src/aiClient.js', 'src/store.js', 'index.html'];
+  const files = ['src/app.js', 'src/aiClient.js', 'src/store.js', 'src/liveVoice.js', 'index.html'];
   for (const file of files) {
     const text = fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8');
     assert.equal(text.includes('XAI_API_KEY'), false, file);
-    assert.equal(text.includes('api.x.ai'), false, file);
   }
+  const proxyClient = fs.readFileSync(new URL('../src/aiClient.js', import.meta.url), 'utf8');
+  assert.equal(proxyClient.includes('api.x.ai'), false);
 });
 
 await check('billing plan stores only tier and cadence with approved prices', () => {
@@ -1454,6 +1455,108 @@ await check('app source has no card, CVV, bank, routing, or ACH inputs', async (
   assert.equal(app.includes('Est. pay'), false);
   assert.match(app, /Client Billing Schedule/);
   assert.match(app, /Billing Schedule/);
+});
+
+const {
+  LIVE_VOICE_TOOL_NAMES,
+  dispatchLiveVoiceTool,
+  createLiveVoiceToolContext,
+  liveVoiceToolDefinitions,
+  isAllowlistedLiveVoiceTool
+} = await import('../src/liveVoice.js');
+
+async function seedLiveVoiceRoute() {
+  await signInCulligan('livevoice-unit');
+  const date = todayKey();
+  Store.update((st) => {
+    st.settings.billingPlan = { tierId: 'tier3_light', cadence: 'monthly' };
+    const day = Store.getDay(date, true);
+    day.stops = [
+      { id: 'st_live_1', stopNumber: 'T1', code: 'T1', customerName: 'Oak St Bakery', name: 'Oak St Bakery', address: '120 Oak St', notes: 'Use side door', tags: [], willCall: false, status: 'pending', counts: {}, bottleReturns: 0, logNote: '' },
+      { id: 'st_live_2', stopNumber: 'T2', code: 'T2', customerName: 'Pine Dental Clinic', name: 'Pine Dental Clinic', address: '410 Pine Ave', notes: 'Front desk', tags: [], willCall: true, status: 'pending', counts: {}, bottleReturns: 0, logNote: '' }
+    ];
+  });
+  return createLiveVoiceToolContext({ store: Store, date, undoStack: [] });
+}
+
+await check('Live Voice tools are a strict 7-item allowlist with zero willCall', () => {
+  assert.deepEqual(LIVE_VOICE_TOOL_NAMES, [
+    'mark_stop_status',
+    'set_stop_items',
+    'append_stop_note',
+    'get_next_stop',
+    'get_route_summary',
+    'undo_last_voice_action',
+    'set_quiet_mode'
+  ]);
+  const defs = JSON.stringify(liveVoiceToolDefinitions({ useProductSpecifics: true }));
+  assert.equal(/willCall/i.test(defs), false);
+  assert.equal(isAllowlistedLiveVoiceTool('wipe'), false);
+  assert.equal(isAllowlistedLiveVoiceTool('admin_reset'), false);
+  assert.equal(isLiveVoiceTier('tier2_ptt'), false);
+  assert.equal(isLiveVoiceTier('tier3_standard'), true);
+});
+
+await check('Live Voice dispatcher rejects blocked tools and invalid arguments', async () => {
+  const ctx = await seedLiveVoiceRoute();
+  const blocked = dispatchLiveVoiceTool('wipe_all', {}, ctx);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, 'TOOL_BLOCKED');
+  const missing = dispatchLiveVoiceTool('mark_stop_status', { stopId: 'nope', status: 'delivered' }, ctx);
+  assert.equal(missing.ok, false);
+  const badQty = dispatchLiveVoiceTool('set_stop_items', { stopId: 'st_live_1', counts: { it_5g_purified: 10000 } }, ctx);
+  assert.equal(badQty.ok, false);
+  const badProduct = dispatchLiveVoiceTool('set_stop_items', { stopId: 'st_live_1', counts: { it_fake: 1 } }, ctx);
+  assert.equal(badProduct.ok, false);
+  assert.equal(Store.getDay(todayKey()).stops[0].status, 'pending');
+});
+
+await check('mark_stop_status returns next stop without willCall and undo restores state', async () => {
+  const ctx = await seedLiveVoiceRoute();
+  const marked = dispatchLiveVoiceTool('mark_stop_status', {
+    stopId: 'st_live_1',
+    status: 'delivered',
+    counts: { it_5g_purified: 2 }
+  }, ctx);
+  assert.equal(marked.ok, true);
+  assert.equal(marked.nextStop.stopNumber, 'T2');
+  assert.equal(marked.nextStop.customerName, 'Pine Dental Clinic');
+  assert.equal('willCall' in (marked.nextStop || {}), false);
+  assert.equal(JSON.stringify(marked).includes('willCall'), false);
+  assert.equal(Store.getDay(todayKey()).stops[0].status, 'done');
+  const next = dispatchLiveVoiceTool('get_next_stop', {}, ctx);
+  assert.equal(next.nextStop.stopId, 'st_live_2');
+  assert.equal(JSON.stringify(next).includes('willCall'), false);
+  const undone = dispatchLiveVoiceTool('undo_last_voice_action', {}, ctx);
+  assert.equal(undone.ok, true);
+  assert.equal(Store.getDay(todayKey()).stops[0].status, 'pending');
+});
+
+await check('Quiet Mode hard-blocks mutations and hang-up tools until resume', async () => {
+  const ctx = await seedLiveVoiceRoute();
+  const quiet = dispatchLiveVoiceTool('set_quiet_mode', { enabled: true }, ctx);
+  assert.equal(quiet.ok, true);
+  assert.equal(ctx.quietMode, true);
+  const blocked = dispatchLiveVoiceTool('mark_stop_status', { stopId: 'st_live_1', status: 'skipped' }, ctx);
+  assert.equal(blocked.code, 'QUIET_MODE');
+  assert.equal(Store.getDay(todayKey()).stops[0].status, 'pending');
+  const hangup = dispatchLiveVoiceTool('end_call', {}, ctx);
+  assert.equal(hangup.code, 'TOOL_BLOCKED');
+  const stillQuiet = dispatchLiveVoiceTool('get_next_stop', {}, ctx);
+  assert.equal(stillQuiet.code, 'QUIET_MODE');
+  const resume = dispatchLiveVoiceTool('set_quiet_mode', { enabled: false }, ctx);
+  assert.equal(resume.ok, true);
+  assert.equal(ctx.quietMode, false);
+  const after = dispatchLiveVoiceTool('append_stop_note', { stopId: 'st_live_1', mode: 'append', note: 'Gate code 12' }, ctx);
+  assert.equal(after.ok, true);
+  assert.match(Store.getDay(todayKey()).stops[0].notes, /Gate code 12/);
+});
+
+await check('locked Live Voice dispatcher cannot mutate stops', async () => {
+  const ctx = await seedLiveVoiceRoute();
+  Store.lockSession();
+  const locked = dispatchLiveVoiceTool('mark_stop_status', { stopId: 'st_live_1', status: 'delivered' }, ctx);
+  assert.equal(locked.code, 'LOCKED');
 });
 
 console.log('\n' + passed + ' unit checks passed');

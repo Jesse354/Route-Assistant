@@ -70,6 +70,65 @@ function record(name, ok, detail = '') {
   console.log((ok ? 'ok  ' : 'FAIL  ') + name + (detail ? ' — ' + detail : ''));
 }
 
+async function installLiveVoiceMock(p, { quotaExhausted = false } = {}) {
+  await p.evaluate((exhausted) => {
+    window.__qaLiveVoice = { sockets: [], tracksStopped: false, closed: false, ws: null };
+    class FakeTrack {
+      constructor() { this.readyState = 'live'; }
+      stop() { this.readyState = 'ended'; window.__qaLiveVoice.tracksStopped = true; }
+    }
+    class FakeWS {
+      constructor(url, protocols) {
+        this.url = url;
+        this.protocols = protocols;
+        this.readyState = 1;
+        this.sent = [];
+        window.__qaLiveVoice.sockets.push(this);
+        window.__qaLiveVoice.ws = this;
+        setTimeout(() => {
+          if (this.onopen) this.onopen();
+          if (this.onmessage) this.onmessage({ data: JSON.stringify({ type: 'session.created' }) });
+        }, 0);
+      }
+      send(data) { this.sent.push(String(data)); }
+      close() {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        window.__qaLiveVoice.closed = true;
+        if (this.onclose) this.onclose();
+      }
+    }
+    window.__RA_LIVE_VOICE_TRANSPORT__ = {
+      disableWorklet: true,
+      mintSession: async () => exhausted
+        ? { code: 'QUOTA_EXHAUSTED', status: 402, remainingSec: 0 }
+        : { ok: true, clientSecret: 'ephemeral-test-secret', leaseId: 'lease_qa', leaseDurationSec: 600, remainingSec: 6600, capSec: 7200 },
+      createWebSocket: (url, protocols) => new FakeWS(url, protocols),
+      getUserMedia: async () => ({ getTracks: () => [new FakeTrack()] }),
+      AudioContextImpl: class {
+        constructor() {
+          this.sampleRate = 24000;
+          this.currentTime = 0;
+          this.destination = {};
+          this.audioWorklet = null;
+        }
+        createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+        createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null }; }
+        createBuffer(_c, length) { return { duration: length / 24000, getChannelData() { return { set() {} }; } }; }
+        createBufferSource() { return { connect() {}, start() {} }; }
+        close() {}
+      }
+    };
+  }, quotaExhausted);
+}
+
+async function enableLiveVoiceTier(p, tierId = 'tier3_light') {
+  await p.click('[data-tab="settings"]');
+  await p.click('[data-action="billing-tier"][data-tier="' + tierId + '"]');
+  await p.click('[data-action="save-billing"]');
+  await p.click('[data-tab="route"]');
+}
+
 async function createCulliganAccount(p, username = 'culliganqa') {
   await p.waitForSelector('[data-action="auth-mode"]');
   await p.click('[data-action="auth-mode"][data-mode="create"]');
@@ -160,6 +219,7 @@ try {
   const fedexLabel = await page.locator('.stop-name').first().innerText();
   const productUi = await page.locator('.product-row, #bottle-returns').count();
   record('FedEx account uses generic stop format and hides product UI', fedexLabel.includes('380-3026') && productUi === 0, fedexLabel);
+  record('Tier 2 never sees Start Live Voice', (await page.locator('[data-action="live-voice-start"]').count()) === 0);
 
   await page.click('[data-action="logout"]');
   await page.waitForSelector('[data-action="auth-signin"]');
@@ -198,6 +258,127 @@ try {
   await page.waitForSelector('.stop');
   const stopCount = await page.locator('.stop').count();
   record('Load Sample Route adds fictional stops', stopCount >= 7, String(stopCount) + ' stops');
+  record('Tier 2 Culligan default hides Start Live Voice', (await page.locator('[data-action="live-voice-start"]').count()) === 0);
+
+  await enableLiveVoiceTier(page, 'tier3_light');
+  const startBtn = page.locator('[data-action="live-voice-start"]');
+  const startBox = await startBtn.boundingBox();
+  record(
+    'Tier 3 shows a sunlight-readable Start Live Voice button at least 56px tall',
+    (await startBtn.count()) === 1 && startBox && startBox.height >= 56,
+    startBox ? String(startBox.height) : 'missing'
+  );
+
+  await installLiveVoiceMock(page);
+  await startBtn.click();
+  await page.waitForSelector('#live-voice-bar:not([hidden])');
+  const listening = await page.locator('#live-voice-bar').innerText();
+  const quietBox = await page.locator('[data-action="live-voice-quiet"]').boundingBox();
+  const endBox = await page.locator('[data-action="live-voice-end"]').boundingBox();
+  record(
+    'Start Live Voice shows Listening with Quiet and End Call thumb controls',
+    /Listening/.test(listening) && quietBox && endBox && quietBox.height >= 52 && endBox.height >= 52,
+    listening
+  );
+  const firstHint = await page.locator('#quiet-mode-hint').innerText();
+  record(
+    'first Live Voice call shows the Quiet Mode tooltip',
+    firstHint.includes("Talking to a customer? Say 'quiet mode' or tap Quiet"),
+    firstHint
+  );
+  await page.screenshot({ path: '/opt/cursor/artifacts/mobile_live_voice_listening.png' });
+
+  await page.evaluate(() => {
+    window.__qaLiveVoice.ws.onmessage({ data: JSON.stringify({ type: 'response.output_audio.delta', delta: '' }) });
+  });
+  await page.waitForFunction(() => /Speaking/.test((document.querySelector('#live-voice-bar') || {}).innerText || ''));
+  record('Live Voice bar shows Speaking', /Speaking/.test(await page.locator('#live-voice-bar').innerText()));
+
+  const firstStopId = await page.locator('.stop').first().getAttribute('data-stop-id');
+  await page.evaluate((stopId) => {
+    window.__qaLiveVoice.ws.onmessage({
+      data: JSON.stringify({
+        type: 'response.function_call_arguments.done',
+        name: 'mark_stop_status',
+        call_id: 'call_qa_1',
+        arguments: JSON.stringify({ stopId, status: 'delivered', counts: { it_5g_purified: 1 } })
+      })
+    });
+  }, firstStopId);
+  await page.waitForSelector('#live-voice-toast:not([hidden])');
+  const actionToast = await page.locator('#live-voice-toast').innerText();
+  const updatingOrDelivered = await page.locator('#live-voice-bar').innerText();
+  record(
+    'mocked voice stop mutation shows Updating or confirmation with Undo and no Will Call',
+    (/Updating/.test(updatingOrDelivered) || /Stop updated/.test(actionToast)) && /Undo/.test(actionToast) && !/Will Call/i.test(actionToast),
+    actionToast + ' | ' + updatingOrDelivered
+  );
+  await page.click('[data-action="live-voice-undo"]');
+  await page.waitForTimeout(100);
+  const undonePending = await page.locator('.next-card .stop-name').innerText();
+  record('Undo toast reverts the mocked voice mutation', /Oak St Bakery/.test(undonePending), undonePending);
+
+  await page.click('[data-action="live-voice-quiet"]');
+  await page.waitForFunction(() => /Quiet Mode/.test((document.querySelector('#live-voice-bar') || {}).innerText || ''));
+  record('Quiet toggle switches the bar to Quiet Mode', /Quiet Mode/.test(await page.locator('#live-voice-bar').innerText()));
+  await page.evaluate((stopId) => {
+    window.__qaLiveVoice.ws.onmessage({
+      data: JSON.stringify({
+        type: 'response.function_call_arguments.done',
+        name: 'mark_stop_status',
+        call_id: 'call_qa_quiet',
+        arguments: JSON.stringify({ stopId, status: 'skipped' })
+      })
+    });
+  }, firstStopId);
+  await page.waitForTimeout(80);
+  const stillPending = await page.locator('.stop').first().innerText();
+  record('Quiet Mode hard-blocks voice stop mutations', !/Skipped/.test(stillPending), stillPending);
+
+  await page.evaluate(() => { window.__qaLiveVoice.ws.close(); });
+  await page.waitForFunction(() => /Push-to-Talk Fallback|Reconnecting/.test((document.querySelector('#live-voice-bar') || {}).innerText || ''));
+  record('dropped Live Voice socket shows Push-to-Talk Fallback', /Push-to-Talk Fallback|Reconnecting/.test(await page.locator('#live-voice-bar').innerText()));
+  await page.waitForSelector('#live-voice-bar', { state: 'hidden', timeout: 3000 });
+
+  await installLiveVoiceMock(page);
+  await page.click('[data-action="live-voice-start"]');
+  await page.waitForSelector('#live-voice-bar:not([hidden])');
+  const repeatHintHidden = await page.locator('#quiet-mode-hint').isHidden();
+  record('repeat Live Voice call suppresses the first-time Quiet tooltip', repeatHintHidden);
+
+  await page.click('#lock-now-btn');
+  await page.waitForSelector('.lock-screen');
+  const lockTeardown = await page.evaluate(() => ({
+    barHidden: !document.querySelector('#live-voice-bar') || document.querySelector('#live-voice-bar').hidden || document.querySelector('#live-voice-bar').innerHTML === '',
+    closed: window.__qaLiveVoice.closed === true,
+    tracksStopped: window.__qaLiveVoice.tracksStopped === true,
+    bakery: document.body.innerText.includes('Oak St Bakery')
+  }));
+  record(
+    'Lock Now immediately tears down Live Voice and hides route data',
+    lockTeardown.barHidden && lockTeardown.closed && lockTeardown.tracksStopped && lockTeardown.bakery === false,
+    JSON.stringify(lockTeardown)
+  );
+  await page.fill('#unlock-pass', 'culligan-pass');
+  await page.click('[data-action="unlock-passphrase"]');
+  await page.waitForSelector('.stop', { timeout: 15000 });
+
+  await installLiveVoiceMock(page, { quotaExhausted: true });
+  await page.click('[data-action="live-voice-start"]');
+  await page.waitForFunction(() => /Push-to-Talk/.test((document.querySelector('#toast') || {}).innerText || ''));
+  const fallbackToast = await page.locator('#toast').innerText();
+  const fabVisible = await page.locator('#voice-fab').isVisible();
+  record(
+    'quota exhaustion falls back to unlimited Push-to-Talk',
+    /Push-to-Talk/.test(fallbackToast) && fabVisible && (await page.locator('#live-voice-bar').isHidden()),
+    fallbackToast
+  );
+
+  const leaked = await page.evaluate(() => {
+    const blob = JSON.stringify(localStorage) + JSON.stringify(sessionStorage);
+    return /ephemeral-test-secret|Oak St Bakery transcript|input_audio_buffer/.test(blob);
+  });
+  record('Live Voice stores zero plaintext secrets, audio, or transcripts', leaked === false);
 
   await page.evaluate(() => {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
@@ -671,6 +852,7 @@ try {
   await page.fill('#admin-target', 'fedex-driver');
   await page.fill('#admin-username', 'fedexqa');
   await page.fill('#admin-pass', 'fedex-qa-pass');
+  if ((await page.inputValue('#admin-username')) !== 'fedexqa') await page.fill('#admin-username', 'fedexqa');
   await page.click('[data-action="admin-clear-lockout"]');
   try {
     await page.waitForFunction(() => /Lockout cleared/i.test((document.querySelector('#auth-root') || {}).innerText || ''), { timeout: 20000 });
@@ -693,8 +875,13 @@ try {
   await page.fill('#admin-username', 'fedexqa');
   await page.fill('#admin-pass', 'fedex-qa-pass');
   await page.fill('#admin-temp-pass', 'temp-driver-pass');
+  if ((await page.inputValue('#admin-username')) !== 'fedexqa') await page.fill('#admin-username', 'fedexqa');
   await page.click('[data-action="admin-reset-pass"]');
-  await page.waitForTimeout(400);
+  try {
+    await page.waitForFunction(() => /Temporary password set/i.test((document.querySelector('#auth-root') || {}).innerText || ''), { timeout: 20000 });
+  } catch (err) {
+    throw new Error('admin reset UI: ' + (await page.locator('#auth-root').innerText()));
+  }
   await page.fill('#auth-username', 'fedex-driver');
   await page.fill('#auth-pass', 'temp-driver-pass');
   await page.click('[data-action="auth-signin"]');
@@ -751,6 +938,19 @@ try {
   );
   await desk.click('[data-tab="route"]');
   await desk.click('[data-action="load-sample"]');
+  record('desktop Tier 2 hides Start Live Voice', (await desk.locator('[data-action="live-voice-start"]').count()) === 0);
+  await enableLiveVoiceTier(desk, 'tier3_standard');
+  await installLiveVoiceMock(desk);
+  const deskStart = desk.locator('[data-action="live-voice-start"]');
+  const deskStartBox = await deskStart.boundingBox();
+  record('desktop Tier 3 shows Start Live Voice', (await deskStart.count()) === 1 && deskStartBox && deskStartBox.height >= 56);
+  await deskStart.click();
+  await desk.waitForSelector('#live-voice-bar:not([hidden])');
+  record('desktop Live Voice bar shows Listening and End Call', /Listening/.test(await desk.locator('#live-voice-bar').innerText()) && (await desk.locator('[data-action="live-voice-end"]').count()) === 1);
+  await desk.screenshot({ path: '/opt/cursor/artifacts/desktop_live_voice_listening.png' });
+  await desk.click('[data-action="live-voice-end"]');
+  await desk.waitForSelector('#live-voice-bar', { state: 'hidden' });
+  record('desktop End Call tears down Live Voice', (await desk.locator('[data-action="live-voice-start"]').count()) === 1);
   await desk.click('.next-card [data-action="complete"]');
   await desk.waitForSelector('[data-row-qty="0"]');
   await desk.evaluate(() => {

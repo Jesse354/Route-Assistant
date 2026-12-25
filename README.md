@@ -16,6 +16,7 @@ AI proxy: [https://route-assistant.curtis-jesse22.workers.dev/](https://route-as
 - **Daily `.xlsx` and CSV export** — client-side, offline, with item columns, bottle returns, totals, and optional shift start/end timestamps. Employee pay rows are not exported.
 - **Client Billing Schedule** — Account Setup Step 3 and Settings capture only a Curtis Labs plan ID and billing cadence. No card, bank, or ACH details are collected in the app.
 - **Voice memo** — one tap, 2.0-second silence auto-stop, parse through the Worker, log the stop, and speak confirmation plus the next stop.
+- **Live Voice (Tier 3 / Tier 4)** — hands-free two-way route agent with Quiet Mode, local allowlisted stop tools, upfront quota leases, and automatic Push-to-Talk fallback.
 - **Manifest scan** — **Take Photo** opens an in-app camera viewfinder with Snap Photo. **Upload Photo** picks an existing image. If the camera is unavailable, Take Photo falls back to the device camera picker.
 - **Reminders** — Start of Day, On Return / Unload, Clock-Out, and Custom.
 - **Multi-client login** — Sign In / Create Account with strict per-client isolation (`ra_client_<profileId>_*`), including a namespaced geocache. The built-in **Culligan (Test Profile)** preset is labeled for testing.

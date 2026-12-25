@@ -1,8 +1,20 @@
 // Zero-retention Route Assistant AI proxy.
 // Never log request payloads, transcripts, photos, or API keys.
 
+import { verifyEntitlementToken } from './entitlement.js';
+import {
+  CONNECT_TTL_SEC,
+  LEASE_CHUNK_SEC,
+  VoiceQuotaDO,
+  quotaForTier,
+  quotaPeriodKey
+} from './voiceQuota.js';
+
+export { VoiceQuotaDO };
+
 const ALLOWED_GITHUB_ORIGIN = 'https://jesse354.github.io';
 const XAI_CHAT_URL = 'https://api.x.ai/v1/chat/completions';
+const XAI_CLIENT_SECRETS_URL = 'https://api.x.ai/v1/realtime/client_secrets';
 const DEFAULT_MODEL = 'grok-4.3';
 const DEFAULT_TIMEOUT_MS = 25000;
 const MAX_TRANSCRIPT_CHARS = 2000;
@@ -34,7 +46,7 @@ function corsHeaders(request) {
   const origin = request.headers.get('Origin') || '';
   const headers = {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Live-Voice-Entitlement',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin'
   };
@@ -154,6 +166,163 @@ function unconfiguredResponse() {
     error: 'AI voice and manifest scan are not configured on this worker yet.',
     code: 'UNCONFIGURED'
   }, 503);
+}
+
+function entitlementTokenFrom(request, body) {
+  const header = request.headers.get('X-Live-Voice-Entitlement') || '';
+  if (header.trim()) return header.trim();
+  const auth = request.headers.get('Authorization') || '';
+  if (/^Bearer\s+\S+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
+  if (body && typeof body.entitlementToken === 'string') return body.entitlementToken.trim();
+  return '';
+}
+
+function quotaStub(env, clientId, accountId) {
+  if (!env || !env.VOICE_QUOTA || typeof env.VOICE_QUOTA.idFromName !== 'function') return null;
+  const id = env.VOICE_QUOTA.idFromName(String(clientId) + ':' + String(accountId));
+  return env.VOICE_QUOTA.get(id);
+}
+
+async function readJsonBody(request) {
+  try {
+    return await request.json();
+  } catch (_) {
+    return null;
+  }
+}
+
+async function mintXaiClientSecret(env) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs(env));
+  try {
+    const resp = await fetch(XAI_CLIENT_SECRETS_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${env.XAI_API_KEY}`
+      },
+      signal: controller.signal,
+      body: JSON.stringify({ expires_after: { seconds: CONNECT_TTL_SEC } })
+    });
+    const payload = await resp.json().catch(() => null);
+    if (!resp.ok || !payload || typeof payload.value !== 'string' || !payload.value) {
+      const fail = new Error('Could not start Live Voice right now.');
+      fail.code = 'UPSTREAM';
+      fail.status = resp.status;
+      throw fail;
+    }
+    return {
+      clientSecret: payload.value,
+      expiresAt: Number(payload.expires_at) || Math.floor(Date.now() / 1000) + CONNECT_TTL_SEC
+    };
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      const timeoutErr = new Error('Live Voice session timed out.');
+      timeoutErr.code = 'TIMEOUT';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleVoiceSession(request, env) {
+  if (!env.XAI_API_KEY) return unconfiguredResponse();
+  if (!env.ENTITLEMENT_PUBLIC_KEY) {
+    return jsonResponse({ error: 'Live Voice is not configured on this worker yet.', code: 'UNCONFIGURED' }, 503);
+  }
+  const body = (await readJsonBody(request)) || {};
+  let claims;
+  try {
+    claims = await verifyEntitlementToken(entitlementTokenFrom(request, body), env.ENTITLEMENT_PUBLIC_KEY);
+  } catch (err) {
+    const code = (err && err.code) || 'ENTITLEMENT_INVALID';
+    const status = code === 'ENTITLEMENT_TIER' ? 403 : 401;
+    return jsonResponse({ error: 'Live Voice entitlement was rejected.', code }, status);
+  }
+
+  const quota = quotaForTier(claims.tierId);
+  if (!quota) {
+    return jsonResponse({ error: 'This plan does not include Live Voice.', code: 'ENTITLEMENT_TIER' }, 403);
+  }
+
+  const stub = quotaStub(env, claims.clientId, claims.accountId);
+  if (!stub) {
+    return jsonResponse({ error: 'Live Voice metering is not configured on this worker yet.', code: 'UNCONFIGURED' }, 503);
+  }
+
+  const periodKey = quotaPeriodKey(claims.tierId);
+  const reservedResp = await stub.fetch('https://voice-quota/reserve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      tierId: claims.tierId,
+      periodKey,
+      leaseSec: LEASE_CHUNK_SEC
+    })
+  });
+  const reserved = await reservedResp.json().catch(() => ({}));
+  if (reservedResp.status === 409 || reserved.code === 'CONCURRENT_SESSION') {
+    return jsonResponse({
+      error: 'A Live Voice call is already active for this account.',
+      code: 'CONCURRENT_SESSION'
+    }, 409);
+  }
+  if (reservedResp.status === 402 || reservedResp.status === 429 || reserved.code === 'QUOTA_EXHAUSTED') {
+    return jsonResponse({ code: 'QUOTA_EXHAUSTED', remainingSec: 0, capSec: reserved.capSec, quotaPeriod: reserved.quotaPeriod || periodKey }, reservedResp.status === 429 ? 429 : 402);
+  }
+  if (!reservedResp.ok || !reserved.leaseId) {
+    return jsonResponse({ error: 'Could not reserve Live Voice time.', code: reserved.code || 'QUOTA' }, reservedResp.status || 500);
+  }
+
+  try {
+    const minted = await mintXaiClientSecret(env);
+    return jsonResponse({
+      clientSecret: minted.clientSecret,
+      expiresAt: minted.expiresAt,
+      leaseId: reserved.leaseId,
+      leaseDurationSec: reserved.leaseDurationSec,
+      remainingSec: reserved.remainingSec,
+      capSec: reserved.capSec,
+      quotaPeriod: reserved.quotaPeriod
+    }, 200);
+  } catch (err) {
+    await stub.fetch('https://voice-quota/abort', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ leaseId: reserved.leaseId })
+    }).catch(() => {});
+    if (err && err.code === 'TIMEOUT') {
+      return jsonResponse({ error: 'Live Voice session timed out. Try again.', code: 'TIMEOUT' }, 504);
+    }
+    return jsonResponse({ error: 'Could not start Live Voice right now.', code: 'UPSTREAM' }, 502);
+  }
+}
+
+async function handleVoiceSessionEnd(request, env) {
+  if (!env.ENTITLEMENT_PUBLIC_KEY) {
+    return jsonResponse({ error: 'Live Voice is not configured on this worker yet.', code: 'UNCONFIGURED' }, 503);
+  }
+  const body = (await readJsonBody(request)) || {};
+  let claims;
+  try {
+    claims = await verifyEntitlementToken(entitlementTokenFrom(request, body), env.ENTITLEMENT_PUBLIC_KEY);
+  } catch (err) {
+    const code = (err && err.code) || 'ENTITLEMENT_INVALID';
+    const status = code === 'ENTITLEMENT_TIER' ? 403 : 401;
+    return jsonResponse({ error: 'Live Voice entitlement was rejected.', code }, status);
+  }
+  const stub = quotaStub(env, claims.clientId, claims.accountId);
+  if (!stub) {
+    return jsonResponse({ error: 'Live Voice metering is not configured on this worker yet.', code: 'UNCONFIGURED' }, 503);
+  }
+  await stub.fetch('https://voice-quota/release', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ leaseId: body.leaseId || '' })
+  });
+  return jsonResponse({ ok: true }, 200);
 }
 
 async function handleVoiceParse(request, env) {
@@ -324,6 +493,14 @@ export default {
       return withCors(await handleManifestScan(request, env || {}), request);
     }
 
-    return withCors(jsonResponse({ error: 'Use GET /health, POST /api/voice-parse, or POST /api/manifest-scan.' }, 404), request);
+    if (request.method === 'POST' && path === '/voice/session') {
+      return withCors(await handleVoiceSession(request, env || {}), request);
+    }
+
+    if (request.method === 'POST' && path === '/voice/session/end') {
+      return withCors(await handleVoiceSessionEnd(request, env || {}), request);
+    }
+
+    return withCors(jsonResponse({ error: 'Use GET /health, POST /api/voice-parse, POST /api/manifest-scan, POST /voice/session, or POST /voice/session/end.' }, 404), request);
   }
 };

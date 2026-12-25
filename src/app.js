@@ -31,8 +31,20 @@ import {
   LIVE_VOICE_TOPUP_NOTE,
   DEFAULT_BILLING_PLAN,
   normalizeBillingPlan,
-  billingPriceLabel
+  billingPriceLabel,
+  isLiveVoiceTier
 } from './profile.js';
+import {
+  startLiveVoiceSession,
+  teardownLiveVoice,
+  liveVoiceIsActive,
+  getLiveVoiceUiState,
+  getLiveVoiceQuietMode,
+  setLiveVoiceQuietMode,
+  undoLastLiveVoiceAction,
+  remainingLiveVoiceRatio,
+  QUIET_MODE_HINT
+} from './liveVoice.js';
 import { parseProductList, parseProductFile } from './productImport.js';
 import {
   abortAiRequest,
@@ -41,7 +53,8 @@ import {
   parseVoiceMemo,
   scanManifestPhoto,
   validateImageDataUrl,
-  AI_UNCONFIGURED_MESSAGE
+  AI_UNCONFIGURED_MESSAGE,
+  AI_PROXY_BASE
 } from './aiClient.js';
 import { parseQtyInput, qtyDisplayValue, normalizeQtyInputString, isBlankQtyValue } from './qtyInput.js';
 
@@ -82,6 +95,9 @@ const INTENTIONAL_PICKER_FAILSAFE_MS = 10000;
 let productImportPreview = [];
 let productImportWarnings = [];
 let billingDraft = null;
+let liveVoiceQuota = { remainingSec: null, capSec: null };
+let liveVoiceHintTimer = null;
+let liveVoiceActionTimer = null;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const view = () => $('#app-view');
@@ -122,7 +138,12 @@ const state = () => Store.get();
 const day = (create = false) => Store.getDay(selectedDate, create);
 const stopsOf = () => (day() ? day().stops : []);
 const itemTypes = () => state().settings.itemTypes;
-const profile = () => state().profile || {};
+const profile = () => {
+  const p = { ...(state().profile || {}) };
+  if (!p.billingPlan && state().settings && state().settings.billingPlan) p.billingPlan = state().settings.billingPlan;
+  return p;
+};
+const liveVoiceEligible = () => isLiveVoiceTier(profile().billingPlan?.tierId);
 const useProducts = () => profile().useProductSpecifics === true;
 const displayMode = () => profile().productDisplayMode || 'names';
 const itemName = (id) => {
@@ -334,6 +355,11 @@ function setChromeVisible(on) {
   if (nav) nav.hidden = !on;
   if (fab) fab.hidden = !on || Store.isLocked();
   if (logoutBtn) logoutBtn.hidden = !on;
+  if (!on) {
+    const bar = $('#live-voice-bar');
+    if (bar) { bar.hidden = true; bar.innerHTML = ''; }
+    hideQuietModeHint();
+  }
 }
 
 function adminUnlockFormHtml() {
@@ -498,6 +524,7 @@ function render() {
     el.style.width = (el.getAttribute('data-progress') || '0') + '%';
   });
   updateVoiceUi();
+  renderLiveVoiceChrome();
 }
 
 function updateNetStatus() {
@@ -594,6 +621,8 @@ function renderRoute() {
     (chips ? '<div class="chips">' + chips + (t.bottleReturns ? '<span class="chip returns">Bottle returns: <b>' + t.bottleReturns + '</b></span>' : '') + '</div>' : (useProducts() && t.bottleReturns ? '<div class="chips"><span class="chip returns">Bottle returns: <b>' + t.bottleReturns + '</b></span></div>' : '')) +
     '<div class="progress" aria-hidden="true"><div data-progress="' + pct + '"></div></div>' +
   '</div>';
+
+  html += liveVoiceStartHtml();
 
   html += '<div class="grid-2 mb-8">' +
     '<button class="btn" data-action="add-stop">+ Add Stop</button>' +
@@ -898,9 +927,147 @@ function closeSheet() {
   $('#sheet-root').innerHTML = '';
 }
 
+function liveVoiceStartHtml() {
+  if (!liveVoiceEligible() || liveVoiceIsActive() || currentTab !== 'route') return '';
+  let html = '<button type="button" class="btn live-voice-start mb-12" data-action="live-voice-start">Start Live Voice</button>';
+  const ratio = remainingLiveVoiceRatio(liveVoiceQuota.remainingSec, liveVoiceQuota.capSec);
+  if (liveVoiceQuota.capSec && ratio < 0.2) {
+    const mins = Math.max(0, Math.round((Number(liveVoiceQuota.remainingSec) || 0) / 60));
+    html += '<p class="live-voice-remain">' + mins + ' min Live Voice left</p>';
+  }
+  return html;
+}
+
+function liveVoiceStateMeta(uiState) {
+  if (uiState === 'speaking') return { label: 'Speaking', icon: '<span class="live-voice-wave" aria-hidden="true"><i></i><i></i><i></i></span>' };
+  if (uiState === 'updating') return { label: 'Updating', icon: '<span class="live-voice-dot" aria-hidden="true"></span>' };
+  if (uiState === 'quiet') return { label: 'Quiet Mode', icon: '<span class="live-voice-dot" aria-hidden="true"></span>' };
+  if (uiState === 'fallback') return { label: 'Push-to-Talk Fallback', icon: icon('mic', 18) };
+  return { label: 'Listening', icon: '<span class="live-voice-dot" aria-hidden="true"></span>' + icon('mic', 18) };
+}
+
+function renderLiveVoiceChrome() {
+  const bar = $('#live-voice-bar');
+  const hint = $('#quiet-mode-hint');
+  if (!bar) return;
+  const show = liveVoiceIsActive() && !Store.isLocked() && !Store.needsLogin() && currentTab === 'route';
+  if (!show) {
+    bar.hidden = true;
+    bar.innerHTML = '';
+    if (hint && !liveVoiceIsActive()) hint.hidden = true;
+    return;
+  }
+  const uiState = getLiveVoiceUiState() || 'listening';
+  const meta = liveVoiceStateMeta(uiState);
+  const quietOn = getLiveVoiceQuietMode();
+  bar.hidden = false;
+  bar.dataset.state = uiState;
+  bar.innerHTML =
+    '<button type="button" class="btn ghost live-voice-quiet" data-action="live-voice-quiet" id="live-voice-quiet-btn">' + (quietOn ? 'Resume' : 'Quiet') + '</button>' +
+    '<div class="live-voice-state" role="status">' + meta.icon + '<span>' + esc(meta.label) + '</span></div>' +
+    '<button type="button" class="btn live-voice-end" data-action="live-voice-end">End Call</button>';
+}
+
+function showQuietModeHint() {
+  const hint = $('#quiet-mode-hint');
+  if (!hint) return;
+  hint.hidden = false;
+  hint.textContent = QUIET_MODE_HINT;
+  clearTimeout(liveVoiceHintTimer);
+  liveVoiceHintTimer = setTimeout(() => { hint.hidden = true; hint.textContent = ''; }, 6000);
+}
+
+function hideQuietModeHint() {
+  const hint = $('#quiet-mode-hint');
+  if (hint) { hint.hidden = true; hint.textContent = ''; }
+  clearTimeout(liveVoiceHintTimer);
+}
+
+function showLiveVoiceActionToast(message) {
+  const el = $('#live-voice-toast');
+  if (!el) return;
+  el.hidden = false;
+  el.innerHTML = '<span>' + esc(message) + '</span><button type="button" class="btn sm" data-action="live-voice-undo">Undo</button>';
+  clearTimeout(liveVoiceActionTimer);
+  liveVoiceActionTimer = setTimeout(() => { el.hidden = true; el.innerHTML = ''; }, 4000);
+}
+
+function liveVoiceEntitlementToken() {
+  if (typeof window !== 'undefined' && window.__RA_LIVE_VOICE_ENTITLEMENT__) return String(window.__RA_LIVE_VOICE_ENTITLEMENT__);
+  const settings = state().settings || {};
+  return settings.liveVoiceEntitlement ? String(settings.liveVoiceEntitlement) : '';
+}
+
+async function startLiveVoiceFromUi() {
+  if (!liveVoiceEligible()) return;
+  if (liveVoiceIsActive()) return;
+  const firstCall = profile().quietModeHintSeen !== true;
+  const result = await startLiveVoiceSession({
+    store: Store,
+    date: selectedDate,
+    billingPlan: profile().billingPlan,
+    proxyBase: AI_PROXY_BASE,
+    entitlementToken: liveVoiceEntitlementToken(),
+    firstCallHint: firstCall,
+    onState: () => renderLiveVoiceChrome(),
+    onHint: (text) => {
+      if (text) showQuietModeHint();
+      else hideQuietModeHint();
+    },
+    onToolResult: (name, toolResult) => {
+      if (!toolResult || !toolResult.ok) return;
+      if (name === 'set_quiet_mode') {
+        renderLiveVoiceChrome();
+        return;
+      }
+      if (name === 'get_next_stop' || name === 'get_route_summary') return;
+      const labels = {
+        mark_stop_status: 'Stop updated',
+        set_stop_items: 'Items updated',
+        append_stop_note: 'Note saved',
+        undo_last_voice_action: 'Last change undone'
+      };
+      showLiveVoiceActionToast(labels[name] || 'Route updated');
+      render();
+    },
+    onFallback: (info) => {
+      const msg = info && info.code === 'QUOTA_EXHAUSTED'
+        ? 'Live Voice time is used up. Switched to unlimited Push-to-Talk.'
+        : ((info && info.error) || 'Live Voice dropped. Switched to Push-to-Talk.');
+      toast(msg);
+      speak(msg);
+      render();
+    },
+    onTeardown: () => {
+      hideQuietModeHint();
+      renderLiveVoiceChrome();
+    }
+  });
+  if (result && result.ok) {
+    liveVoiceQuota = { remainingSec: result.remainingSec, capSec: result.capSec };
+    if (firstCall) {
+      Store.update((st) => { st.profile.quietModeHintSeen = true; });
+      showQuietModeHint();
+      speak(QUIET_MODE_HINT);
+    }
+    render();
+    return;
+  }
+  render();
+}
+
+async function endLiveVoiceFromUi() {
+  await teardownLiveVoice();
+  hideQuietModeHint();
+  const toastEl = $('#live-voice-toast');
+  if (toastEl) { toastEl.hidden = true; toastEl.innerHTML = ''; }
+  render();
+}
+
 function clearSessionBuffers() {
   abortAiRequest();
   stopVoiceSession();
+  teardownLiveVoice({ notifyEnd: false });
   stopCameraTracks();
   voiceState = 'idle';
   scanState = { busy: false, error: '', preview: '' };
@@ -929,6 +1096,9 @@ function clearSessionBuffers() {
   if (lockRoot) lockRoot.innerHTML = '';
   const toastEl = $('#toast');
   if (toastEl) { toastEl.hidden = true; toastEl.textContent = ''; }
+  const liveToast = $('#live-voice-toast');
+  if (liveToast) { liveToast.hidden = true; liveToast.innerHTML = ''; }
+  hideQuietModeHint();
   const voiceBar = $('#voice-status-bar');
   if (voiceBar) { voiceBar.hidden = true; voiceBar.textContent = ''; }
   const cameraFallback = $('#manifest-camera-fallback');
@@ -2062,6 +2232,25 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (a === 'voice-memo') { startVoiceMemo(); return; }
+  if (a === 'live-voice-start') { startLiveVoiceFromUi(); return; }
+  if (a === 'live-voice-end') { endLiveVoiceFromUi(); return; }
+  if (a === 'live-voice-quiet') {
+    hideQuietModeHint();
+    setLiveVoiceQuietMode(!getLiveVoiceQuietMode());
+    renderLiveVoiceChrome();
+    return;
+  }
+  if (a === 'live-voice-undo') {
+    const undone = undoLastLiveVoiceAction();
+    const toastEl = $('#live-voice-toast');
+    if (toastEl) { toastEl.hidden = true; toastEl.innerHTML = ''; }
+    if (undone && undone.ok) { render(); toast('Last change undone'); }
+    return;
+  }
+  if (a === 'quiet-mode-hint' || (el.id === 'quiet-mode-hint')) {
+    hideQuietModeHint();
+    return;
+  }
 
   if (a === 'add-stop') { stopFormSheet(null); return; }
   if (a === 'edit-stop') { const s = findStop(id); if (s) stopFormSheet(s); return; }
