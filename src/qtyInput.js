@@ -23,3 +23,8 @@ export function normalizeQtyInputString(raw, { allowNegative = false } = {}) {
   const n = parseQtyInput(text, { allowNegative });
   return qtyDisplayValue(n);
 }
+
+export function isBlankQtyValue(value) {
+  const text = String(value == null ? '' : value).trim();
+  return text === '' || text === '0' || text === '-0' || text === '+0' || text === '00';
+}
