@@ -30,6 +30,8 @@ const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.j
 const { parseStopList } = await import('../src/importParser.js');
 const { optimizePendingStops } = await import('../src/optimize.js');
 const { parseVoiceMemo, scanManifestPhoto, AI_UNCONFIGURED_MESSAGE } = await import('../src/aiClient.js');
+const { parseQtyInput, qtyDisplayValue, normalizeQtyInputString } = await import('../src/qtyInput.js');
+const { toNumOrNull, normalizeState } = await import('../src/store.js');
 
 let passed = 0;
 function check(name, fn) {
@@ -244,6 +246,60 @@ await check('AI client timeout and unconfigured handling', async () => {
     }),
     (err) => err.code === 'UNCONFIGURED' && err.message === AI_UNCONFIGURED_MESSAGE
   );
+});
+
+await check('quantity 0 is a placeholder and leading zeros never stick', () => {
+  assert.equal(qtyDisplayValue(0), '');
+  assert.equal(qtyDisplayValue(5), '5');
+  assert.equal(qtyDisplayValue(-5), '-5');
+  assert.equal(parseQtyInput(''), 0);
+  assert.equal(parseQtyInput('5'), 5);
+  assert.equal(parseQtyInput('05'), 5);
+  assert.equal(normalizeQtyInputString('05'), '5');
+  assert.equal(normalizeQtyInputString('0'), '');
+  assert.equal(normalizeQtyInputString(''), '');
+  assert.equal(parseQtyInput('-05', { allowNegative: true }), -5);
+  assert.equal(normalizeQtyInputString('-05', { allowNegative: true }), '-5');
+});
+
+await check('null and empty pay/lunch/returns are not coerced into configured zeros', () => {
+  assert.equal(toNumOrNull(null), null);
+  assert.equal(toNumOrNull(''), null);
+  assert.equal(toNumOrNull(undefined), null);
+  const normalized = normalizeState({
+    settings: { pay: { hourlyRate: '', pieceRate: null, defaultLunchMinutes: '' } },
+    days: {
+      '2026-12-25': {
+        date: '2026-12-25',
+        lunchMinutes: '',
+        stops: [{ id: 'st_n', name: 'Oak St Bakery', address: '120 Oak St', bottleReturns: '', status: 'done' }],
+        phaseTimes: {
+          started: '2026-12-25T14:00:00.000Z',
+          clockedout: '2026-12-25T22:00:00.000Z'
+        }
+      }
+    },
+    history: [{ id: 'h1', name: 'Oak St Bakery', bottleReturns: null, status: 'done' }]
+  });
+  assert.equal(normalized.settings.pay.hourlyRate, null);
+  assert.equal(normalized.settings.pay.pieceRate, null);
+  assert.equal(normalized.days['2026-12-25'].lunchMinutes, null);
+  const day = {
+    date: '2026-12-25',
+    lunchMinutes: null,
+    stops: [{ code: 'S1', name: 'Oak St Bakery', address: '120 Oak St', counts: { it_5g_purified: 2 }, bottleReturns: null, status: 'done', statusAt: '2026-12-25T15:04:00.000Z' }],
+    phaseTimes: {
+      started: '2026-12-25T14:00:00.000Z',
+      clockedout: '2026-12-25T22:00:00.000Z'
+    }
+  };
+  const xml = new TextDecoder().decode(buildDailyXlsxBytes(day, {
+    settings: { itemTypes: DEFAULT_ITEM_TYPES, pay: { hourlyRate: null, pieceRate: '', defaultLunchMinutes: null } }
+  }));
+  assert.equal(xml.includes('Hourly Pay'), false);
+  assert.equal(xml.includes('Piece Pay'), false);
+  assert.equal(xml.includes('$0.00'), false);
+  assert.equal(xml.includes('Estimated Total Pay'), false);
 });
 
 await check('client bundle has no xAI key material', async () => {

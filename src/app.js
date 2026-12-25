@@ -22,6 +22,7 @@ import {
   validateImageDataUrl,
   AI_UNCONFIGURED_MESSAGE
 } from './aiClient.js';
+import { parseQtyInput, qtyDisplayValue, normalizeQtyInputString } from './qtyInput.js';
 
 const TABS = ['route', 'history', 'reminders', 'settings'];
 let currentTab = 'route';
@@ -568,7 +569,7 @@ let completeStopId = '';
 function countsFromRows() {
   const counts = {};
   for (const row of productRows) {
-    const qty = Math.max(0, Math.floor(Number(row.qty) || 0));
+    const qty = parseQtyInput(row.qty);
     if (!row.itemId || !qty) continue;
     counts[row.itemId] = (counts[row.itemId] || 0) + qty;
   }
@@ -587,7 +588,7 @@ function productRowHtml(row, idx) {
     '<select class="product-select" data-action="product-select" data-row="' + idx + '" aria-label="Product">' + options + '</select>' +
     '<div class="qty-stepper">' +
       '<button type="button" class="btn ghost" data-action="row-dec" data-row="' + idx + '" aria-label="Fewer">−</button>' +
-      '<input type="number" inputmode="numeric" min="0" data-row-qty="' + idx + '" value="' + esc(row.qty) + '" aria-label="Quantity" />' +
+      '<input type="number" inputmode="numeric" min="0" data-row-qty="' + idx + '" value="' + esc(qtyDisplayValue(row.qty)) + '" placeholder="0" aria-label="Quantity" />' +
       '<button type="button" class="btn ghost" data-action="row-inc" data-row="' + idx + '" aria-label="More">+</button>' +
     '</div>' +
     (canRemove ? '<button type="button" class="remove-row-btn" data-action="remove-row" data-row="' + idx + '" aria-label="Remove product row">✕</button>' : '') +
@@ -599,7 +600,7 @@ function renderCompleteProducts() {
   if (!wrap) return;
   wrap.innerHTML = productRows.map(productRowHtml).join('');
   const ret = $('#bottle-returns');
-  if (ret) ret.value = String(bottleReturnsValue);
+  if (ret) ret.value = qtyDisplayValue(bottleReturnsValue);
   const hint = $('#returns-hint');
   if (hint) hint.textContent = bottleReturnsManual ? 'Manual bottle return count.' : 'Auto-matched to eligible water bottles — tap to adjust.';
 }
@@ -625,7 +626,7 @@ function completeSheet(stop) {
       '</span></div>' +
       '<div class="qty-stepper">' +
         '<button type="button" class="btn ghost" data-action="returns-dec" aria-label="Fewer returns">−</button>' +
-        '<input type="number" inputmode="numeric" id="bottle-returns" value="' + esc(bottleReturnsValue) + '" aria-label="Bottle returns" />' +
+        '<input type="number" inputmode="numeric" id="bottle-returns" value="' + esc(qtyDisplayValue(bottleReturnsValue)) + '" placeholder="0" aria-label="Bottle returns" />' +
         '<button type="button" class="btn ghost" data-action="returns-inc" aria-label="More returns">+</button>' +
       '</div>' +
     '</div>' +
@@ -1303,14 +1304,14 @@ document.addEventListener('click', async (e) => {
     const idx = Number(el.dataset.row);
     const row = productRows[idx];
     if (!row) return;
-    row.qty = Math.max(0, (Number(row.qty) || 0) + (a === 'row-inc' ? 1 : -1));
+    row.qty = Math.max(0, parseQtyInput(row.qty) + (a === 'row-inc' ? 1 : -1));
     syncAutoReturns();
     renderCompleteProducts();
     return;
   }
   if (a === 'returns-inc' || a === 'returns-dec') {
     bottleReturnsManual = true;
-    bottleReturnsValue = (Number(bottleReturnsValue) || 0) + (a === 'returns-inc' ? 1 : -1);
+    bottleReturnsValue = parseQtyInput(bottleReturnsValue, { allowNegative: true }) + (a === 'returns-inc' ? 1 : -1);
     renderCompleteProducts();
     return;
   }
@@ -1607,19 +1608,42 @@ document.addEventListener('input', (e) => {
   }
   if (e.target.dataset && e.target.dataset.rowQty != null) {
     const idx = Number(e.target.dataset.rowQty);
-    if (productRows[idx]) productRows[idx].qty = Math.max(0, Math.floor(Number(e.target.value) || 0));
+    const normalized = normalizeQtyInputString(e.target.value);
+    if (e.target.value !== normalized) e.target.value = normalized;
+    if (productRows[idx]) productRows[idx].qty = parseQtyInput(e.target.value);
     syncAutoReturns();
     const ret = $('#bottle-returns');
-    if (ret && !bottleReturnsManual) ret.value = String(bottleReturnsValue);
+    if (ret && !bottleReturnsManual) ret.value = qtyDisplayValue(bottleReturnsValue);
     return;
   }
   if (e.target.id === 'bottle-returns') {
     bottleReturnsManual = true;
-    bottleReturnsValue = Math.trunc(Number(e.target.value) || 0);
+    const normalized = normalizeQtyInputString(e.target.value, { allowNegative: true });
+    if (e.target.value !== normalized && e.target.value !== '-') e.target.value = normalized;
+    bottleReturnsValue = parseQtyInput(e.target.value, { allowNegative: true });
     const hint = $('#returns-hint');
     if (hint) hint.textContent = 'Manual bottle return count.';
   }
 });
+
+document.addEventListener('blur', (e) => {
+  const el = e.target;
+  if (!el) return;
+  if (el.dataset && el.dataset.rowQty != null) {
+    const idx = Number(el.dataset.rowQty);
+    const qty = parseQtyInput(el.value);
+    if (productRows[idx]) productRows[idx].qty = qty;
+    el.value = qtyDisplayValue(qty);
+    syncAutoReturns();
+    const ret = $('#bottle-returns');
+    if (ret && !bottleReturnsManual) ret.value = qtyDisplayValue(bottleReturnsValue);
+    return;
+  }
+  if (el.id === 'bottle-returns') {
+    bottleReturnsValue = parseQtyInput(el.value, { allowNegative: true });
+    el.value = qtyDisplayValue(bottleReturnsValue);
+  }
+}, true);
 
 document.addEventListener('keydown', (e) => {
   bumpActivity();

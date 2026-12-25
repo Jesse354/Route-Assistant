@@ -161,7 +161,8 @@ export function normalizeState(st) {
   if (!s.pay || typeof s.pay !== 'object') s.pay = def.settings.pay;
   s.pay.hourlyRate = toNumOrNull(s.pay.hourlyRate);
   s.pay.pieceRate = toNumOrNull(s.pay.pieceRate);
-  s.pay.defaultLunchMinutes = Math.max(0, Math.floor(Number(s.pay.defaultLunchMinutes) || 0));
+  const defaultLunch = toNumOrNull(s.pay.defaultLunchMinutes);
+  s.pay.defaultLunchMinutes = defaultLunch == null ? 0 : Math.max(0, Math.floor(defaultLunch));
   if (!s.security || typeof s.security !== 'object') s.security = def.settings.security;
   s.security.autoLockMinutes = Math.max(0, Math.floor(Number(s.security.autoLockMinutes ?? 5)));
   s.security.privacyBlur = s.security.privacyBlur !== false;
@@ -205,7 +206,7 @@ export function normalizeState(st) {
       notes: sanitizeText(h.notes || '', 500),
       status: STOP_STATUSES.includes(h.status) ? h.status : 'done',
       counts: h.counts && typeof h.counts === 'object' ? h.counts : {},
-      bottleReturns: Number.isFinite(Number(h.bottleReturns)) ? Math.trunc(Number(h.bottleReturns)) : 0
+      bottleReturns: h.bottleReturns !== null && h.bottleReturns !== undefined && h.bottleReturns !== '' && Number.isFinite(Number(h.bottleReturns)) ? Math.trunc(Number(h.bottleReturns)) : 0
     }));
   if (!Array.isArray(st.reminders)) st.reminders = [];
   st.reminders = st.reminders.filter((r) => r && typeof r === 'object');
@@ -687,7 +688,7 @@ export const Store = {
       date: match.date,
       completedAt: match.completedAt || null,
       counts: { ...(match.counts || {}) },
-      bottleReturns: Number(match.bottleReturns) || 0,
+      bottleReturns: toNumOrNull(match.bottleReturns) ?? 0,
       pieces: Number(match.pieces) || sumDeliveredPieces(match.counts, state.settings.itemTypes),
       notes: match.notes || '',
       summary: parts.join(', ')
