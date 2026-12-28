@@ -392,6 +392,10 @@ label { display: block; font-size: 0.82rem; font-weight: 650; margin: 10px 0 4px
 .badge.done { background: var(--success-soft); color: var(--success); }
 .badge.attempted { background: var(--attempted-soft); color: var(--attempted); border: 1px solid var(--attempted-border); }
 .badge.skipped { background: var(--surface-alt); color: var(--ink-muted); }
+.badge.pin { background: var(--primary-soft); color: var(--primary); }
+.pin-editor { margin: 12px 0 4px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-alt); }
+.pin-title { margin: 0 0 6px; font-size: 0.98rem; }
+.pin-current { margin: 0 0 8px; }
 
 .stop-side { display: flex; flex-direction: column; gap: 6px; align-items: center; }
 .drag-handle {

@@ -16,6 +16,9 @@ export const LOCAL_TEST_CLIENT_NAME = 'Field Test';
 export const LOCAL_TEST_PROFILE_ID = 'p_local_test_session';
 export const LOCAL_TEST_SESSION_KEY = 'ra_local_test_session_v1';
 export const LOCAL_TEST_WRAP_KEY = 'ra_local_test_wrap_v1';
+export const DEVICE_SESSION_KEY = 'ra_device_session_v1';
+export const DEVICE_PREFS_KEY = 'ra_device_prefs_v1';
+export const LAST_PROFILE_KEY = 'ra_last_profile_id_v1';
 
 export function isAccountBypassEnabled() {
   try {
