@@ -973,7 +973,8 @@ await check('daily CSV Account # column is populated from stop fields, import he
   const parsedHeader = parseStopList('Stop Number,Account #,Customer Name,Address,Notes\nT8,100236,Oak St Bakery,120 Oak St,Side door');
   assert.equal(parsedHeader.stops.length, 1);
   assert.equal(parsedHeader.stops[0].accountNumber, '100236');
-  assert.equal(parsedHeader.stops[0].notes, 'Side door');
+  assert.equal(parsedHeader.stops[0].notes.includes('Side door'), true);
+  assert.equal(parsedHeader.stops[0].notes.includes('100236'), true);
 
   const parsedNotes = parseStopList('Stop Number,Customer Name,Address,Notes\nT9,Pine Dental Clinic,410 Pine Ave,Account #: 100237 | Front desk');
   assert.equal(parsedNotes.stops[0].accountNumber, '100237');
