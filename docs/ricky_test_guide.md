@@ -3,7 +3,8 @@
 Thanks for testing **Route Assistant** on a real route. Everything stays on the phone—no login, no account, and it works offline when signal drops.
 
 ## 1. Install on Your Phone
-- **Android (Chrome):** Open the link → tap the **⋮** menu → **Add to Home screen** (or **Install app**).
+- **Android APK (works with no signal):** Download `Route-Assistant.apk` from the latest GitHub Actions artifact or the [android-latest](https://github.com/Jesse354/Route-Assistant/releases/tag/android-latest) release → allow installs from that source → open **Route Assistant**. The APK bundles the whole app, so it cold-starts in airplane mode.
+- **Android (Chrome PWA):** Open the link → tap the **⋮** menu → **Add to Home screen** (or **Install app**).
 - **iPhone (Safari):** Open the link → tap the **Share** button → **Add to Home Screen**.
 
 ## 2. Quick Start

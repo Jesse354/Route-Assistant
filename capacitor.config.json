@@ -1,8 +1,20 @@
 {
-  "appId": "com.routeassistant.app",
+  "appId": "com.rebelcodes.routeassistant",
   "appName": "Route Assistant",
-  "webDir": ".",
+  "webDir": "www",
+  "loggingBehavior": "none",
   "server": {
-    "androidScheme": "https"
+    "androidScheme": "https",
+    "hostname": "localhost"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": false,
+    "resolveServiceWorkerRequests": true
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
   }
 }

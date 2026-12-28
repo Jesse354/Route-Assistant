@@ -1,6 +1,6 @@
 # Route Assistant — Store Listing & Rollout Prep
 
-**Package ID:** `com.routeassistant.app`  
+**Package ID:** `com.rebelcodes.routeassistant`  
 **Pricing:** $4.99/month with a 7-day free trial
 
 ## Short Description (Google Play — 80 chars max)
@@ -24,5 +24,5 @@ No accounts. No cloud lock-in. No dead-zone crashes.
 
 ## Rollout Checklist
 1. Field-test the PWA and collect cab UX feedback.
-2. Optional later: wrap with Capacitor for store packaging.
+2. Sideload the Capacitor APK (`com.rebelcodes.routeassistant`) for offline field use; Play packaging can follow later.
 3. Capture phone screenshots of Route, Complete-Stop Logger, History, Reminders, and Settings.

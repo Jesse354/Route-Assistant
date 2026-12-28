@@ -1,8 +1,23 @@
 node_modules/
-android/
+www/
 ios/
 *.log
 .wrangler/
 .dev.vars
 .DS_Store
 _site/
+
+# Android / Gradle build outputs — keep the native project, never commit APKs.
+android/.gradle/
+android/build/
+android/app/build/
+android/captures/
+android/local.properties
+android/.idea/
+android/*.iml
+android/app/*.iml
+android/app/release/
+*.apk
+*.aab
+*.ap_
+*.dex

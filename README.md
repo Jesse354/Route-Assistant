@@ -2,7 +2,7 @@
 
 **Your day's stops, in order. Log each delivery. Never miss a reminder.**
 
-Route Assistant is a mobile-first, offline-first route helper for delivery drivers. It is a zero-build Progressive Web App (plain HTML/CSS/JavaScript ES modules) that can later be wrapped with Capacitor.
+Route Assistant is a mobile-first, offline-first route helper for delivery drivers. It is a zero-build Progressive Web App (plain HTML/CSS/JavaScript ES modules) and a Capacitor Android APK that bundles those same web assets for cold starts with no network.
 
 Live PWA: [https://jesse354.github.io/Route-Assistant/](https://jesse354.github.io/Route-Assistant/)  
 AI proxy: [https://route-assistant.curtis-jesse22.workers.dev/](https://route-assistant.curtis-jesse22.workers.dev/)
@@ -79,11 +79,17 @@ The workflow in `.github/workflows/pages.yml` publishes the static app from `mai
 
 See `workers/ai-proxy/README.md`. Deploy with Wrangler, then set `XAI_API_KEY` as a Worker secret. The PWA calls the Worker in the background and does not expose a Worker URL field in Settings.
 
-## Package with Capacitor (later)
+## Android APK (offline-first)
+
+The native app is a Capacitor wrapper with package id `com.rebelcodes.routeassistant`. HTML, JS, CSS, and icons are copied into the APK and served from `https://localhost`, so a force-close in airplane mode still cold-starts with zero internet. The stable application id and origin keep `localStorage` / IndexedDB data (depots, stop pins, profiles, routes) across APK upgrades signed with the same sideload key.
+
+GitHub Actions workflow `.github/workflows/android-apk.yml` builds `Route-Assistant.apk` on push to `main` and on `workflow_dispatch`. Download the artifact from the workflow run, or grab the rolling [android-latest](https://github.com/Jesse354/Route-Assistant/releases/tag/android-latest) release from the phone.
 
 ```bash
-npm install @capacitor/core @capacitor/cli
-npx cap add android
-npx cap add ios
-npx cap sync
+npm install
+npm run copy:web
+npx cap sync android
+cd android && ./gradlew assembleRelease
 ```
+
+The installable file is `android/app/build/outputs/apk/release/app-release.apk`.

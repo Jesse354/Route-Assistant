@@ -1,0 +1,87 @@
+# Build a sideloadable offline-first Route Assistant APK with web assets bundled inside.
+name: Build Android APK
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit and worker tests
+        run: npm test
+
+      - name: Copy bundled web assets
+        run: npm run copy:web
+
+      - name: Sync Capacitor Android
+        run: npx cap sync android
+
+      - name: Build release APK
+        working-directory: android
+        env:
+          RA_VERSION_CODE: ${{ github.run_number }}
+          RA_VERSION_NAME: 1.0.${{ github.run_number }}
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Stage APK artifact
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk dist/Route-Assistant.apk
+          ls -lh dist/Route-Assistant.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Route-Assistant-apk
+          path: dist/Route-Assistant.apk
+          if-no-files-found: error
+
+      - name: Publish rolling latest release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: Route Assistant Android APK
+          prerelease: true
+          generate_release_notes: false
+          body: |
+            Offline-first Route Assistant APK for sideloading.
+
+            Package: `com.rebelcodes.routeassistant`
+            Web assets are bundled inside the APK and cold-start with no network.
+
+            Download `Route-Assistant.apk` on the phone, allow installs from this source, and open the app.
+          files: dist/Route-Assistant.apk
+          fail_on_unmatched_files: true
