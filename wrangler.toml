@@ -1,0 +1,20 @@
+# Workers Builds preview currently runs `npx wrangler preview` from the
+# repository root. Production deploys still use workers/ai-proxy as the root
+# directory, so keep workers/ai-proxy/wrangler.toml in sync with this file.
+name = "route-assistant"
+main = "workers/ai-proxy/src/index.js"
+compatibility_date = "2025-10-01"
+
+[[durable_objects.bindings]]
+name = "VOICE_QUOTA"
+class_name = "VoiceQuotaDO"
+
+[[migrations]]
+tag = "v1-voice-quota"
+new_sqlite_classes = ["VoiceQuotaDO"]
+
+# Previews do not inherit production bindings, and this Worker reads
+# VOICE_QUOTA from env.
+[[previews.durable_objects.bindings]]
+name = "VOICE_QUOTA"
+class_name = "VoiceQuotaDO"
