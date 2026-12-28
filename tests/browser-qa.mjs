@@ -1690,6 +1690,31 @@ try {
     /Alpha Mart/.test(afterRemoveImport)
   );
 
+  scanMock.calls = [];
+  scanMock.successes = 0;
+  scanMock.failPages = new Set([2]);
+  scanMock.hold = null;
+  const stopsBeforeClose = await page.locator('.stop').count();
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const closeChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await closeChooser).setFiles([page1, page2]);
+  const queuedPrimary = await page.locator('[data-action="take-manifest-photo"]').getAttribute('class');
+  record(
+    'queued pages demote Add page photo so Scan stays the primary CTA',
+    /\bghost\b/.test(queuedPrimary || '') && (await page.locator('[data-action="scan-manifest-pages"]').count()) === 1
+  );
+  await page.click('[data-action="scan-manifest-pages"]');
+  await page.waitForSelector('[data-action="retry-scan"]', { timeout: 20000 });
+  await page.click('[data-action="close-sheet"]');
+  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 8000 });
+  const stopsAfterClose = await page.locator('.stop').count();
+  record(
+    'Close discards a partial scan without silently importing extracted stops',
+    stopsAfterClose === stopsBeforeClose
+  );
+
   const overflowScan = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
   record('multi-page scanner layout has zero horizontal overflow', overflowScan);
 

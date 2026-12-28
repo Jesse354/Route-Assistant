@@ -1226,20 +1226,9 @@ function closeSheet() {
   scanGeneration += 1;
   stopCameraTracks();
   scanState.busy = false;
-  let importedStops = [];
-  if (!scanState.imported) {
-    const pendingStops = mergeManifestPageStops(scanState.pages);
-    if (pendingStops.length) {
-      importedStops = addStops(pendingStops, false);
-      scanState.imported = true;
-      render();
-      toast('Imported ' + pendingStops.length + ' stop' + (pendingStops.length > 1 ? 's' : '') + ' from scanned pages');
-    }
-  }
   resetScanPages(scanState.pages);
   scanState = emptyScanState();
   $('#sheet-root').innerHTML = '';
-  if (importedStops.length) maybeOpenPastDueReview(importedStops);
 }
 
 function liveVoiceStartHtml() {
@@ -1722,7 +1711,7 @@ function scanSheet() {
     (scanState.busy && !scanState.progress ? '<div class="notice" role="status">Scanning manifest photo…</div>' : '') +
     (scanState.error ? '<div class="notice warn" role="alert">' + esc(scanState.error) + '</div>' : '') +
     '<div class="scan-actions">' +
-      (scanState.busy ? '' : '<button class="btn" data-action="take-manifest-photo">' + (queued ? 'Add page photo' : 'Take Photo') + '</button>') +
+      (scanState.busy ? '' : '<button class="btn' + (queued ? ' ghost' : '') + '" data-action="take-manifest-photo">' + (queued ? 'Add page photo' : 'Take Photo') + '</button>') +
       (scanState.busy ? '' : '<button class="btn ghost" data-action="upload-manifest-photo">' + (queued ? 'Add more pages' : 'Upload Photo') + '</button>') +
       (canScan ? '<button class="btn" data-action="scan-manifest-pages">Scan ' + queuedCount + ' page' + (queuedCount === 1 ? '' : 's') + '</button>' : '') +
       (!scanState.busy && failed.length ? '<button class="btn outline" data-action="retry-scan">Retry failed page' + (failed.length === 1 ? '' : 's') + '</button>' : '') +
@@ -2220,11 +2209,12 @@ function queueManifestFiles(fileList) {
 }
 
 function finishImportedScan(stops) {
+  const pageCount = scanState.pages.length;
   scanState.imported = true;
   const added = addStops(stops, false);
   closeSheet();
   render();
-  toast('Imported ' + stops.length + ' stop' + (stops.length > 1 ? 's' : '') + ' from ' + (stops.length ? 'the manifest pages' : 'the photo'));
+  toast('Imported ' + stops.length + ' stop' + (stops.length > 1 ? 's' : '') + ' from ' + (pageCount > 1 ? 'the manifest pages' : 'the photo'));
   maybeOpenPastDueReview(added);
 }
 
@@ -2286,7 +2276,7 @@ async function runManifestScanQueue({ retryFailedOnly = false } = {}) {
         if (generation !== scanGeneration) return;
         if (err && err.code === 'CANCELED') throw err;
         page.status = 'failed';
-        page.error = aiErrorMessage(err);
+        page.error = aiErrorMessage(err, 'scan helper');
         scanState.error = 'Page ' + (i + 1) + ' of ' + total + ' failed. ' + page.error;
         scanState.progress = scanProgressText({ page: i + 1, total, phase: 'failed' });
         scanSheet();
@@ -2309,7 +2299,7 @@ async function runManifestScanQueue({ retryFailedOnly = false } = {}) {
   } catch (err) {
     if (generation !== scanGeneration) return;
     scanState.busy = false;
-    scanState.error = aiErrorMessage(err);
+    scanState.error = aiErrorMessage(err, 'scan helper');
     scanSheet();
   }
 }

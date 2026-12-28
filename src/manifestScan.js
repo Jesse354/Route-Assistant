@@ -85,10 +85,11 @@ export function extractedManifestStopCount(pages) {
 
 export function isTransientScanError(err) {
   if (!err) return false;
-  if (err.code === 'CANCELED' || err.code === 'UNCONFIGURED' || err.code === 'UNREADABLE' || err.code === 'OFFLINE') return false;
-  if (err.code === 'TIMEOUT' || err.code === 'NETWORK') return true;
-  if (err.name === 'AbortError') return err.code !== 'CANCELED';
+  if (err.code === 'CANCELED' || err.code === 'UNCONFIGURED' || err.code === 'UNREADABLE' || err.code === 'OFFLINE' || err.code === 'TIMEOUT') return false;
+  if (err.code === 'NETWORK') return true;
+  if (err.name === 'AbortError') return err.code !== 'CANCELED' && err.code !== 'TIMEOUT';
   const status = Number(err.status);
+  if (status === 504) return false;
   if (status === 502) {
     const upstream = err.upstreamStatus;
     if (Number.isInteger(upstream) && upstream >= 400 && upstream < 500 && upstream !== 408 && upstream !== 429) {
@@ -96,7 +97,7 @@ export function isTransientScanError(err) {
     }
     return true;
   }
-  if (status === 408 || status === 429 || status === 503 || status === 504) return true;
+  if (status === 408 || status === 429 || status === 503) return true;
   return false;
 }
 

@@ -84,7 +84,8 @@ const {
   isTransientAiError,
   AI_UNCONFIGURED_MESSAGE,
   AI_TIMEOUT_MS,
-  MANIFEST_SCAN_TIMEOUT_MS
+  MANIFEST_SCAN_TIMEOUT_MS,
+  MANIFEST_SCAN_RETRIES
 } = await import('../src/aiClient.js');
 const {
   fitManifestDimensions,
@@ -372,16 +373,19 @@ await check('manifest image resize keeps aspect ratio and caps the long side', (
 await check('manifest scan timeout is long enough for vision latency', () => {
   assert.equal(AI_TIMEOUT_MS, 30000);
   assert.equal(MANIFEST_SCAN_TIMEOUT_MS >= 90000, true);
+  assert.equal(MANIFEST_SCAN_RETRIES, 1);
 });
 
 await check('AI error messages distinguish timeout, offline, network, and HTTP failures', async () => {
   assert.match(aiErrorMessage({ code: 'TIMEOUT' }), /timed out/i);
   assert.match(aiErrorMessage({ code: 'OFFLINE' }), /offline/i);
   assert.match(aiErrorMessage({ code: 'NETWORK' }), /connection/i);
+  assert.match(aiErrorMessage({ code: 'NETWORK' }), /AI helper/i);
+  assert.match(aiErrorMessage({ code: 'NETWORK' }, 'scan helper'), /scan helper/i);
+  assert.equal(/scan helper/i.test(aiErrorMessage({ code: 'TIMEOUT' })), false);
   assert.match(aiErrorMessage({ status: 400, message: 'Choose a JPEG, PNG, or WebP photo.' }), /HTTP 400/);
   assert.match(aiErrorMessage({ status: 502, code: 'UPSTREAM', upstreamStatus: 429, message: 'The scan helper rejected that manifest scan.' }), /HTTP 502/);
   assert.match(aiErrorMessage({ status: 502, code: 'UPSTREAM', upstreamStatus: 429, message: 'The scan helper rejected that manifest scan.' }), /upstream HTTP 429/);
-  assert.match(aiErrorMessage({ code: 'NETWORK' }), /scan helper/i);
   assert.match(aiErrorMessage({ status: 504, code: 'TIMEOUT' }), /timed out/i);
 
   await assert.rejects(
@@ -408,19 +412,38 @@ await check('AI error messages distinguish timeout, offline, network, and HTTP f
   );
 });
 
-await check('manifest scan retries transient timeout then succeeds', async () => {
-  let calls = 0;
-  const result = await scanManifestPhoto('data:image/jpeg;base64,abc', {
-    retries: 2,
-    retryDelayMs: 1,
-    sleepImpl: async () => {},
-    fetchImpl: async () => {
-      calls += 1;
-      if (calls < 3) {
+await check('manifest scan retries transient 429 once then succeeds, and does not auto-retry timeout', async () => {
+  let timeoutCalls = 0;
+  await assert.rejects(
+    () => scanManifestPhoto('data:image/jpeg;base64,abc', {
+      retries: 1,
+      retryDelayMs: 1,
+      sleepImpl: async () => {},
+      fetchImpl: async () => {
+        timeoutCalls += 1;
         return {
           ok: false,
           status: 504,
           json: async () => ({ code: 'TIMEOUT', error: 'Manifest scan timed out. The scan helper took too long. Retry this page.' })
+        };
+      }
+    }),
+    (err) => err.code === 'TIMEOUT'
+  );
+  assert.equal(timeoutCalls, 1);
+
+  let calls = 0;
+  const result = await scanManifestPhoto('data:image/jpeg;base64,abc', {
+    retries: 1,
+    retryDelayMs: 1,
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls < 2) {
+        return {
+          ok: false,
+          status: 429,
+          json: async () => ({ code: 'UPSTREAM', error: 'The scan helper is busy.', upstreamStatus: 429 })
         };
       }
       return {
@@ -430,9 +453,10 @@ await check('manifest scan retries transient timeout then succeeds', async () =>
       };
     }
   });
-  assert.equal(calls, 3);
+  assert.equal(calls, 2);
   assert.equal(result.stops[0].customerName, 'Test Mart');
-  assert.equal(isTransientScanError({ code: 'TIMEOUT' }), true);
+  assert.equal(isTransientScanError({ code: 'TIMEOUT' }), false);
+  assert.equal(isTransientScanError({ status: 429 }), true);
   assert.equal(isTransientScanError({ code: 'UNREADABLE', status: 422 }), false);
 });
 
@@ -444,8 +468,8 @@ await check('transient scan retries skip offline and hard upstream 4xx failures'
   assert.equal(isTransientAiError({ status: 408 }), true);
   assert.equal(isTransientAiError({ status: 429 }), true);
   assert.equal(isTransientAiError({ status: 503, code: 'UPSTREAM' }), true);
-  assert.equal(isTransientAiError({ code: 'TIMEOUT' }), true);
-  assert.equal(isTransientAiError({ status: 504, code: 'TIMEOUT' }), true);
+  assert.equal(isTransientAiError({ code: 'TIMEOUT' }), false);
+  assert.equal(isTransientAiError({ status: 504, code: 'TIMEOUT' }), false);
   assert.equal(isTransientAiError({ status: 502, code: 'UPSTREAM', upstreamStatus: 408 }), true);
   assert.equal(isTransientAiError({ status: 502, code: 'UPSTREAM', upstreamStatus: 429 }), true);
 
@@ -2085,7 +2109,7 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.11\.2/);
+  assert.match(sw, /route-assistant-app-v2\.11\.3/);
   assert.match(sw, /src\/locationPin\.js/);
   assert.match(sw, /src\/manifestScan\.js/);
   assert.match(sw, /src\/stopNotes\.js/);
