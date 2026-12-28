@@ -393,6 +393,32 @@ label { display: block; font-size: 0.82rem; font-weight: 650; margin: 10px 0 4px
 .badge.attempted { background: var(--attempted-soft); color: var(--attempted); border: 1px solid var(--attempted-border); }
 .badge.skipped { background: var(--surface-alt); color: var(--ink-muted); }
 .badge.pin { background: var(--primary-soft); color: var(--primary); }
+.badge.past-due { background: var(--danger-soft); color: var(--danger); }
+.stop-notes.structured { display: grid; gap: 6px; }
+.stop-note-line { display: grid; gap: 1px; }
+.stop-note-label {
+  font-size: 0.68rem;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+.stop-note-value { font-size: 0.92rem; font-weight: 600; }
+.stop-note-access .stop-note-value { font-size: 0.98rem; font-weight: 750; }
+.stop-note-account .stop-note-value { font-size: 1.02rem; font-weight: 800; }
+.stop-note-billing.past-due .stop-note-value { color: var(--danger); font-weight: 800; }
+.stop-phone { color: var(--primary); font-weight: 750; text-decoration: underline; text-underline-offset: 2px; }
+.past-due-review h2 { color: var(--danger); }
+.past-due-row {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-alt);
+}
+.past-due-account { font-size: 1.2rem; font-weight: 850; letter-spacing: 0.01em; }
+.past-due-meta { margin-top: 4px; font-weight: 650; }
+.past-due-billing { margin-top: 2px; color: var(--danger); font-weight: 750; }
 .pin-editor { margin: 12px 0 4px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-alt); }
 .pin-title { margin: 0 0 6px; font-size: 0.98rem; }
 .pin-current { margin: 0 0 8px; }

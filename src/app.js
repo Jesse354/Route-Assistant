@@ -88,6 +88,16 @@ import {
   parseLocationPinInput,
   pinFromObject
 } from './locationPin.js';
+import {
+  PAST_DUE_REVIEW_TITLE,
+  flaggedPastDueStops,
+  isPastDueStop,
+  normalizePastDueReviewSettings,
+  normalizePastDueThreshold,
+  parseStopNoteDetails,
+  pastDueReviewRows,
+  structuredStopNotesHtml
+} from './stopNotes.js';
 
 const TABS = ['route', 'history', 'reminders', 'settings'];
 let currentTab = 'route';
@@ -128,6 +138,7 @@ const INTENTIONAL_PICKER_FAILSAFE_MS = 10000;
 let productImportPreview = [];
 let productImportWarnings = [];
 let billingDraft = null;
+let pastDueReviewState = null;
 let liveVoiceQuota = { remainingSec: null, capSec: null };
 let liveVoiceHintTimer = null;
 let liveVoiceActionTimer = null;
@@ -199,6 +210,13 @@ function makeStop(p) {
     name: customerName,
     address: sanitizeText(p.address || '', 240),
     notes: sanitizeText(p.notes || '', 500),
+    accountNumber: sanitizeText(p.accountNumber || p.account || '', 40),
+    phone: sanitizeText(p.phone || '', 32),
+    balance: sanitizeText(p.balance == null ? '' : String(p.balance), 24),
+    billingPeriod: Number.isFinite(Number(p.billingPeriod != null ? p.billingPeriod : p.period)) && Number(p.billingPeriod != null ? p.billingPeriod : p.period) > 0
+      ? Math.floor(Number(p.billingPeriod != null ? p.billingPeriod : p.period))
+      : null,
+    pastDueKept: false,
     tags: Array.isArray(p.tags) ? p.tags.map((t) => sanitizeText(t, 60)).filter(Boolean) : [],
     willCall: !!p.willCall,
     lat: toNumOrNull(p.lat),
@@ -733,6 +751,27 @@ function navigateButtonHtml(stop) {
     ' rel="noopener noreferrer">Navigate</a>';
 }
 
+function pastDueReviewSettings() {
+  return normalizePastDueReviewSettings(state().settings && state().settings.pastDueReview, profile());
+}
+
+function stopNotesHtml(stop) {
+  const review = pastDueReviewSettings();
+  return structuredStopNotesHtml(stop, {
+    esc,
+    pastDueEnabled: review.enabled,
+    threshold: review.threshold
+  });
+}
+
+function pastDueBadgeHtml(stop) {
+  const review = pastDueReviewSettings();
+  if (!review.enabled || !stop || stop.status === 'skipped') return '';
+  if (!isPastDueStop(stop, review.threshold)) return '';
+  const details = parseStopNoteDetails(stop);
+  return '<span class="badge past-due">' + esc(details.periodLabel || 'Past due') + '</span>';
+}
+
 function stopCard(s, idx, isNext, total) {
   const cls = ['stop', s.status === 'done' ? 'done' : '', s.status === 'attempted' ? 'attempted' : '', s.status === 'skipped' ? 'skipped' : '', isNext ? 'next' : ''].filter(Boolean).join(' ');
   const maps = s.address ? esc(s.address) : '<span class="muted">No address</span>';
@@ -758,9 +797,9 @@ function stopCard(s, idx, isNext, total) {
     '<div class="stop-body">' +
       '<div class="stop-name">' + esc(formatStopDisplay(s)) +
         (s.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (isNext ? '<span class="badge next">Next</span>' : '') +
-        (hasCustomPin(s) ? '<span class="badge pin">Pin</span>' : '') + statusBadge(s) + '</div>' +
+        (hasCustomPin(s) ? '<span class="badge pin">Pin</span>' : '') + pastDueBadgeHtml(s) + statusBadge(s) + '</div>' +
       '<div class="stop-address">' + maps + '</div>' +
-      (s.notes ? '<div class="stop-notes">' + esc(s.notes) + '</div>' : '') +
+      stopNotesHtml(s) +
       (tags ? '<div class="chips">' + tags + '</div>' : '') +
       logged +
     '</div>' +
@@ -826,9 +865,9 @@ function renderRoute() {
   if (nextIdx >= 0) {
     const n = stops[nextIdx];
     html += '<div class="card next-card"><div class="muted small">NEXT STOP &middot; #' + (nextIdx + 1) + '</div>' +
-      '<div class="stop-name">' + esc(formatStopDisplay(n)) + (n.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (hasCustomPin(n) ? '<span class="badge pin">Pin</span>' : '') + '</div>' +
+      '<div class="stop-name">' + esc(formatStopDisplay(n)) + (n.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (hasCustomPin(n) ? '<span class="badge pin">Pin</span>' : '') + pastDueBadgeHtml(n) + '</div>' +
       '<div class="stop-address">' + esc(n.address) + '</div>' +
-      (n.notes ? '<div class="stop-notes">' + esc(n.notes) + '</div>' : '') +
+      stopNotesHtml(n) +
       '<div class="stop-actions mt-10">' + navigateButtonHtml(n) +
       '<button class="btn success" data-action="complete" data-id="' + n.id + '">Complete</button>' +
       '<button class="btn attempted" data-action="attempted" data-id="' + n.id + '">Attempted</button>' +
@@ -1065,6 +1104,17 @@ function renderSettings() {
     '<p class="muted small">Optimize Order looks up addresses and driving times when online, then falls back to on-device ordering if the network is unavailable.</p>' +
   '</div>';
 
+  const pastDue = pastDueReviewSettings();
+  html += '<div class="card" id="past-due-review-settings"><h2>Past-due period review</h2>' +
+    (p.isTestProfile
+      ? '<p class="notice">Culligan Test Profile: past-due review is on for field testing. The default threshold is 2 periods.</p>'
+      : '<p class="muted small">Off unless this client tracks past-due billing periods. Generic profiles keep this off so billing assumptions stay hidden.</p>') +
+    '<label class="check-row"><input type="checkbox" id="past-due-enabled"' + (pastDue.enabled ? ' checked' : '') + ' /> Review stops at or above the period threshold after import</label>' +
+    '<label for="past-due-threshold">Period threshold</label>' +
+    '<input id="past-due-threshold" inputmode="numeric" value="' + esc(String(pastDue.threshold)) + '" />' +
+    '<p class="muted small">Flag stops whose billing period is greater than or equal to this number, such as Per 2, Per 3, or Period 4. Saved with depot and pin settings across app updates.</p>' +
+    '<button class="btn ghost sm mt-8" data-action="save-past-due-review">Save past-due review</button></div>';
+
   if (Store.hasRecoverablePriorData()) {
     html += '<div class="card" id="restore-prior-data"><h2>Restore saved depot</h2>' +
       '<p class="muted small">A previous sign-in on this device still has encrypted route data. Enter that account once to bring back the saved depot, pins, and settings.</p>' +
@@ -1176,10 +1226,11 @@ function closeSheet() {
   scanGeneration += 1;
   stopCameraTracks();
   scanState.busy = false;
+  let importedStops = [];
   if (!scanState.imported) {
     const pendingStops = mergeManifestPageStops(scanState.pages);
     if (pendingStops.length) {
-      addStops(pendingStops, false);
+      importedStops = addStops(pendingStops, false);
       scanState.imported = true;
       render();
       toast('Imported ' + pendingStops.length + ' stop' + (pendingStops.length > 1 ? 's' : '') + ' from scanned pages');
@@ -1188,6 +1239,7 @@ function closeSheet() {
   resetScanPages(scanState.pages);
   scanState = emptyScanState();
   $('#sheet-root').innerHTML = '';
+  if (importedStops.length) maybeOpenPastDueReview(importedStops);
 }
 
 function liveVoiceStartHtml() {
@@ -1789,12 +1841,77 @@ function historyCsv() {
 }
 
 function addStops(list, replace) {
+  const added = [];
   Store.update((st) => {
     if (!st.days[selectedDate]) Store.getDay(selectedDate, true);
     const d = st.days[selectedDate];
     if (replace) d.stops = [];
-    for (const p of list) d.stops.push(applySavedPinToStop(makeStop(p), st.settings.locationPins || {}));
+    for (const p of list) {
+      const stop = applySavedPinToStop(makeStop(p), st.settings.locationPins || {});
+      d.stops.push(stop);
+      added.push(stop);
+    }
   });
+  return added;
+}
+
+function pastDueReviewSheet() {
+  if (!pastDueReviewState || !pastDueReviewState.rows.length) return;
+  const rows = pastDueReviewState.rows;
+  let html = '<div class="past-due-review" id="past-due-review-modal">' +
+    '<h2>' + esc(PAST_DUE_REVIEW_TITLE) + '</h2>' +
+    '<p class="muted small">These imported stops are at or above the past-due period threshold. Each Account # is listed so it can be read to the office. Keep a stop on the route or skip it.</p>';
+  for (const row of rows) {
+    const decision = pastDueReviewState.decisions[row.id] || 'keep';
+    html += '<article class="past-due-row" data-past-due-id="' + esc(row.id) + '">' +
+      '<div class="past-due-account">Account ' + esc(row.accountNumber || '—') + '</div>' +
+      '<div class="past-due-meta">Stop ' + esc(row.stopNumber || '—') + ' · ' + esc(row.customerName || 'Unnamed stop') + '</div>' +
+      '<div class="past-due-billing">' + esc(row.periodLabel || '') + (row.balanceLabel ? ' · ' + esc(row.balanceLabel) : '') + '</div>' +
+      '<div class="grid-2 mt-8">' +
+        '<button type="button" class="btn' + (decision === 'keep' ? ' success' : ' ghost') + '" data-action="past-due-keep" data-id="' + esc(row.id) + '">Keep</button>' +
+        '<button type="button" class="btn' + (decision === 'skip' ? ' danger' : ' ghost') + '" data-action="past-due-skip" data-id="' + esc(row.id) + '">Skip</button>' +
+      '</div>' +
+    '</article>';
+  }
+  html += '<div class="sheet-actions"><button class="btn" data-action="past-due-done">Done Reviewing</button></div></div>';
+  openSheet(html);
+}
+
+function maybeOpenPastDueReview(importedStops) {
+  const review = pastDueReviewSettings();
+  const flagged = flaggedPastDueStops(importedStops, review, profile());
+  if (!flagged.length) {
+    pastDueReviewState = null;
+    return false;
+  }
+  const decisions = {};
+  for (const stop of flagged) decisions[stop.id] = 'keep';
+  pastDueReviewState = {
+    rows: pastDueReviewRows(flagged, review, profile()),
+    decisions
+  };
+  pastDueReviewSheet();
+  return true;
+}
+
+function applyPastDueReviewDecisions() {
+  if (!pastDueReviewState) return;
+  const decisions = pastDueReviewState.decisions || {};
+  Store.update((st) => {
+    const dayStops = (st.days[selectedDate] && st.days[selectedDate].stops) || [];
+    for (const stop of dayStops) {
+      if (!decisions[stop.id]) continue;
+      if (decisions[stop.id] === 'skip') {
+        stop.pastDueKept = false;
+      } else {
+        stop.pastDueKept = true;
+      }
+    }
+  });
+  for (const [id, decision] of Object.entries(decisions)) {
+    if (decision === 'skip') Store.logStopResult(selectedDate, id, { status: 'skipped' });
+  }
+  pastDueReviewState = null;
 }
 
 async function optimizeRoute() {
@@ -2103,10 +2220,11 @@ function queueManifestFiles(fileList) {
 
 function finishImportedScan(stops) {
   scanState.imported = true;
-  addStops(stops, false);
+  const added = addStops(stops, false);
   closeSheet();
   render();
   toast('Imported ' + stops.length + ' stop' + (stops.length > 1 ? 's' : '') + ' from ' + (stops.length ? 'the manifest pages' : 'the photo'));
+  maybeOpenPastDueReview(added);
 }
 
 async function runManifestScanQueue({ retryFailedOnly = false } = {}) {
@@ -2575,7 +2693,11 @@ document.addEventListener('click', async (e) => {
   const a = el.dataset.action;
   const id = el.dataset.id;
 
-  if (a === 'sheet-backdrop') { if (e.target === el) closeSheet(); return; }
+  if (a === 'sheet-backdrop') {
+    if (pastDueReviewState) return;
+    if (e.target === el) closeSheet();
+    return;
+  }
   if (a === 'close-sheet') { closeSheet(); return; }
   if (a === 'lock-now') { lockNow(); return; }
   if (a === 'logout') { logoutNow(); return; }
@@ -2710,6 +2832,11 @@ document.addEventListener('click', async (e) => {
         s.name = s.customerName;
         s.address = sanitizeText(p.address, 240);
         s.notes = sanitizeText(p.notes, 500);
+        const parsedNotes = parseStopNoteDetails({ notes: s.notes, tags: p.tags });
+        s.accountNumber = parsedNotes.accountNumber;
+        s.phone = parsedNotes.phone;
+        s.balance = parsedNotes.balance;
+        s.billingPeriod = parsedNotes.period;
         s.tags = p.tags.map((t) => sanitizeText(t, 60)).filter(Boolean);
         s.willCall = !!p.willCall;
         const keepPin = hasCustomPin(s) || !!pastedPin;
@@ -2746,8 +2873,32 @@ document.addEventListener('click', async (e) => {
     const text = $('#import-text').value;
     const { stops, warnings } = parseStopList(text);
     if (!stops.length) { const p = $('#import-preview'); p.hidden = false; p.textContent = warnings.join(' ') || 'No stops found.'; return; }
-    addStops(stops, $('#import-replace').checked);
+    const added = addStops(stops, $('#import-replace').checked);
     closeSheet(); render(); toast('Imported ' + stops.length + ' stop' + (stops.length > 1 ? 's' : ''));
+    maybeOpenPastDueReview(added);
+    return;
+  }
+  if (a === 'past-due-keep' || a === 'past-due-skip') {
+    if (!pastDueReviewState) return;
+    pastDueReviewState.decisions[id] = a === 'past-due-skip' ? 'skip' : 'keep';
+    pastDueReviewSheet();
+    return;
+  }
+  if (a === 'past-due-done') {
+    applyPastDueReviewDecisions();
+    closeSheet();
+    render();
+    toast('Past-due review saved');
+    return;
+  }
+  if (a === 'save-past-due-review') {
+    const enabled = !!($('#past-due-enabled') && $('#past-due-enabled').checked);
+    const threshold = normalizePastDueThreshold($('#past-due-threshold') ? $('#past-due-threshold').value : 2);
+    Store.update((st) => {
+      st.settings.pastDueReview = { enabled, threshold };
+    });
+    toast('Past-due review settings saved');
+    render();
     return;
   }
   if (a === 'load-sample') {

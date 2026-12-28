@@ -87,6 +87,10 @@ import {
 } from './profile.js';
 import { normalizeNavApp, DEFAULT_NAV_APP } from './navigation.js';
 import {
+  defaultPastDueReviewSettings,
+  normalizePastDueReviewSettings
+} from './stopNotes.js';
+import {
   applyPinToTarget,
   applySavedPinToStop,
   lookupLocationPin,
@@ -207,7 +211,8 @@ export function createDefaultState(profile = {}) {
       preferredNavApp: DEFAULT_NAV_APP,
       autoNavigateNextStop: true,
       security: { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, privacyBlur: true },
-      locationPins: {}
+      locationPins: {},
+      pastDueReview: defaultPastDueReviewSettings(profile)
     },
     days: {},
     history: [],
@@ -328,6 +333,12 @@ function normalizeStop(stop) {
   stop.address = sanitizeText(stop.address || '', 240);
   stop.notes = sanitizeText(stop.notes || '', 500);
   stop.logNote = sanitizeText(stop.logNote || '', 500);
+  stop.accountNumber = sanitizeText(stop.accountNumber || stop.account || '', 40);
+  stop.phone = sanitizeText(stop.phone || '', 32);
+  stop.balance = sanitizeText(stop.balance == null ? '' : String(stop.balance), 24);
+  const periodNum = Number(stop.billingPeriod != null ? stop.billingPeriod : stop.period);
+  stop.billingPeriod = Number.isFinite(periodNum) && periodNum > 0 ? Math.floor(periodNum) : null;
+  stop.pastDueKept = stop.pastDueKept === true;
   stop.tags = Array.isArray(stop.tags) ? stop.tags.map((x) => sanitizeText(x, 60)).filter(Boolean) : [];
   stop.willCall = !!stop.willCall;
   if (!STOP_STATUSES.includes(stop.status)) stop.status = 'pending';
@@ -401,6 +412,7 @@ export function normalizeState(st, profileHint = {}) {
   s.security.privacyBlur = s.security.privacyBlur !== false;
   s.preferredNavApp = normalizeNavApp(s.preferredNavApp);
   s.autoNavigateNextStop = s.autoNavigateNextStop !== false;
+  s.pastDueReview = normalizePastDueReviewSettings(s.pastDueReview, st.profile);
 
   if (!st.days || typeof st.days !== 'object' || Array.isArray(st.days)) st.days = {};
   for (const [k, day] of Object.entries(st.days)) {
@@ -749,7 +761,9 @@ function prefsFromState(st) {
     depotEnd: settings.depotEnd || null,
     locationPins: settings.locationPins || {},
     preferredNavApp: settings.preferredNavApp,
-    autoNavigateNextStop: settings.autoNavigateNextStop
+    autoNavigateNextStop: settings.autoNavigateNextStop,
+    pastDueReview: settings.pastDueReview || null,
+    pastDueReviewProfileId: (st && st.profile && st.profile.profileId) || ''
   };
 }
 
@@ -793,6 +807,13 @@ function mergePrefsIntoState(st, prefs) {
   const incomingPins = normalizeLocationPins(prefs.locationPins);
   st.settings.locationPins = { ...incomingPins, ...(st.settings.locationPins || {}) };
   applySavedPinsToState(st);
+  const sameProfile = !prefs.pastDueReviewProfileId || !st.profile || !st.profile.profileId
+    || prefs.pastDueReviewProfileId === st.profile.profileId;
+  if (sameProfile && prefs.pastDueReview && typeof prefs.pastDueReview === 'object') {
+    if (!st.settings.pastDueReview || stateLooksSparse(st)) {
+      st.settings.pastDueReview = prefs.pastDueReview;
+    }
+  }
   return st;
 }
 
@@ -1667,6 +1688,11 @@ export const Store = {
         name: s.customerName || s.name,
         address: s.address,
         notes: s.notes,
+        accountNumber: s.accountNumber || '',
+        phone: s.phone || '',
+        balance: s.balance || '',
+        billingPeriod: s.billingPeriod || null,
+        pastDueKept: false,
         tags: Array.isArray(s.tags) ? [...s.tags] : [],
         willCall: !!s.willCall,
         lat: toNumOrNull(s.lat),

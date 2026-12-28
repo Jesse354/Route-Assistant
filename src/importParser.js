@@ -1,5 +1,7 @@
 // Parses pasted stop lists: CSV, TSV, pipe-separated, or plain lines.
 
+import { composeImportedNotes, parsePeriodValue, parseStopNoteDetails } from './stopNotes.js';
+
 const HEADER_ALIASES = {
   code: ['code', 'stop', 'stop #', 'stop#', 'stop code', 'stopcode', 'stop number', 'stopnumber', 'no', 'no.', '#', 'number', 'seq', 'order'],
   name: ['name', 'customer', 'customer name', 'stop name', 'business', 'account name', 'location'],
@@ -8,7 +10,11 @@ const HEADER_ALIASES = {
   tags: ['tags', 'tag', 'product', 'products', 'item', 'items', 'type'],
   willCall: ['will call', 'willcall', 'will_call', 'wc'],
   lat: ['lat', 'latitude'],
-  lng: ['lng', 'lon', 'long', 'longitude']
+  lng: ['lng', 'lon', 'long', 'longitude'],
+  account: ['acct', 'acct #', 'acct#', 'account', 'account #', 'account#', 'account number', 'account no', 'account no.', 'account_number'],
+  period: ['period', 'per', 'billing period', 'periods', 'past due periods'],
+  balance: ['balance', 'bal', 'amount due', 'amt due', 'amount'],
+  phone: ['phone', 'tel', 'telephone', 'mobile', 'cell', 'phone number']
 };
 
 const CODE_RE = /^[A-Za-z]{0,4}\d{1,6}[A-Za-z0-9-]*$|^\d{2,4}-\d{2,6}$/;
@@ -68,7 +74,28 @@ function stripWillCall(v) {
 }
 
 function blankStop() {
-  return { stopNumber: '', code: '', customerName: '', name: '', address: '', notes: '', tags: [], willCall: false, lat: null, lng: null };
+  return {
+    stopNumber: '', code: '', customerName: '', name: '', address: '', notes: '', tags: [], willCall: false, lat: null, lng: null,
+    accountNumber: '', billingPeriod: null, balance: '', phone: ''
+  };
+}
+
+function applyBillingFields(s, extras = {}) {
+  const accountNumber = String(extras.accountNumber || extras.account || s.accountNumber || '').trim();
+  const phone = String(extras.phone || s.phone || '').trim();
+  const period = parsePeriodValue(extras.billingPeriod != null ? extras.billingPeriod : (extras.period != null ? extras.period : s.billingPeriod));
+  const balance = extras.balance != null && extras.balance !== '' ? String(extras.balance).trim() : String(s.balance || '').trim();
+  s.accountNumber = accountNumber;
+  s.phone = phone;
+  s.billingPeriod = period;
+  s.balance = balance;
+  s.notes = composeImportedNotes(s.notes, { accountNumber, phone, billingPeriod: period, balance });
+  const details = parseStopNoteDetails(s);
+  s.accountNumber = details.accountNumber || accountNumber;
+  s.phone = details.phone || phone;
+  s.billingPeriod = details.period != null ? details.period : period;
+  s.balance = details.balance || balance;
+  return s;
 }
 
 function finalizeStop(s) {
@@ -78,6 +105,7 @@ function finalizeStop(s) {
   s.code = stopNumber;
   s.customerName = customerName;
   s.name = customerName;
+  applyBillingFields(s);
   return s;
 }
 
@@ -144,6 +172,10 @@ export function parseStopList(text) {
       s.address = get('address');
       s.notes = get('notes');
       s.tags = splitTags(get('tags'));
+      s.accountNumber = get('account');
+      s.phone = get('phone');
+      s.billingPeriod = parsePeriodValue(get('period'));
+      s.balance = get('balance');
       s.willCall = truthy(get('willCall')) || /\bwill ?call\b/i.test(s.notes);
       s.lat = numOrNull(get('lat'));
       s.lng = numOrNull(get('lng'));
@@ -178,6 +210,7 @@ export function parseStopList(text) {
       const textCells = extra.filter((x) => !nums.includes(x));
       s.notes = textCells[0] || '';
       s.tags = splitTags(textCells[1]);
+      if (textCells.length > 2) s.notes = [s.notes].concat(textCells.slice(2)).filter(Boolean).join(' | ');
       if (nums.length >= 2) { s.lat = numOrNull(nums[0]); s.lng = numOrNull(nums[1]); }
       if (!s.willCall && (/\bwill ?call\b/i.test(s.notes) || /\bwill ?call\b/i.test(s.address) || /\bwill ?call\b/i.test(s.name))) s.willCall = true;
       s.address = stripWillCall(s.address);

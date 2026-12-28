@@ -57,6 +57,16 @@ const {
   lookupLocationPin,
   formatPinLabel
 } = await import('../src/locationPin.js');
+const {
+  parseStopNoteDetails,
+  parsePeriodValue,
+  flaggedPastDueStops,
+  defaultPastDueReviewSettings,
+  normalizePastDueReviewSettings,
+  structuredStopNotesHtml,
+  PAST_DUE_REVIEW_TITLE,
+  composeImportedNotes
+} = await import('../src/stopNotes.js');
 const { PBKDF2_ITERATIONS, LEGACY_PBKDF2_ITERATIONS } = await import('../src/crypto.js');
 const { lockoutBackoffMs, LOCKOUT_KEY } = await import('../src/lockout.js');
 const { csvCell } = await import('../src/xlsxExport.js');
@@ -2040,9 +2050,10 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.10\.1/);
+  assert.match(sw, /route-assistant-app-v2\.11\.1/);
   assert.match(sw, /src\/locationPin\.js/);
   assert.match(sw, /src\/manifestScan\.js/);
+  assert.match(sw, /src\/stopNotes\.js/);
   assert.equal(/localStorage\.clear|indexedDB\.deleteDatabase/.test(sw), false);
   assert.match(sw, /src\/config\.js/);
   assert.match(sw, /src\/navigation\.js/);
@@ -2566,6 +2577,140 @@ await check('service worker updates never clear persisted client storage', async
   assert.match(app, /setDepotLocationPin/);
   assert.equal(optimize.includes('locationPin'), false);
   assert.equal(optimize.includes('Use Current Location'), false);
+});
+
+const PAST_DUE_CSV = [
+  'Stop,Customer,Address,Notes',
+  'T1,Oak St Bakery,120 Oak St [Springfield IL 62701],"Access: Use side door. Acct 99001001. Phone 208-555-0101. Per 1. Bal $42.00. 5G-PUR. Freq W. ETA 8:30. History: last 2x 5G"',
+  'T2,Pine Dental Clinic,410 Pine Ave [Springfield IL 62702],"Access: Front desk signs. Acct 99001002. Phone 208-555-0102. Per 2. Bal $148.60. 5G-PUR. Freq 2W. ETA 9:15. History: last 1x 5G"',
+  'T3,Maple Street Library,75 Maple St [Springfield IL 62703],"Access: Loading dock. Acct 99001003. Phone 208-555-0103. Period 3. Bal $210.00. SALT-50. Freq M. ETA 10:00. History: last 3x salt"',
+  'T4,Cedar Park Cafe,902 Cedar Rd [Springfield IL 62704],"Leave at back door"'
+].join('\n');
+
+await check('past-due review defaults off for generic profiles and on for Culligan / Field Test', async () => {
+  assert.deepEqual(defaultPastDueReviewSettings({ clientName: 'FedEx', isTestProfile: false }), { enabled: false, threshold: 2 });
+  assert.deepEqual(defaultPastDueReviewSettings({ clientName: 'Culligan (Test Profile)', isTestProfile: true }), { enabled: true, threshold: 2 });
+  assert.deepEqual(defaultPastDueReviewSettings({ clientName: 'Field Test', isTestProfile: true }), { enabled: true, threshold: 2 });
+  assert.equal(normalizePastDueReviewSettings({ enabled: true, threshold: 4 }, { isTestProfile: false }).threshold, 4);
+
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'generic-pastdue',
+    passphrase: 'generic-pastdue-pass',
+    profile: { clientName: 'FedEx', useProductSpecifics: false, isTestProfile: false }
+  });
+  assert.equal(Store.get().settings.pastDueReview.enabled, false);
+  assert.equal(Store.get().settings.pastDueReview.threshold, 2);
+  const genericStops = parseStopList(PAST_DUE_CSV).stops;
+  assert.equal(flaggedPastDueStops(genericStops, Store.get().settings.pastDueReview, Store.get().profile).length, 0);
+
+  await signInCulligan('culligan-pastdue');
+  assert.equal(Store.get().settings.pastDueReview.enabled, true);
+  assert.equal(Store.get().settings.pastDueReview.threshold, 2);
+  const culliganStops = parseStopList(PAST_DUE_CSV).stops;
+  const flagged = flaggedPastDueStops(culliganStops, Store.get().settings.pastDueReview, Store.get().profile);
+  assert.deepEqual(flagged.map((s) => s.customerName), ['Pine Dental Clinic', 'Maple Street Library']);
+  assert.equal(flagged[0].accountNumber, '99001002');
+  assert.equal(parseStopNoteDetails(flagged[0]).accountNumber, '99001002');
+  assert.equal(parsePeriodValue('Per 2'), 2);
+  assert.equal(parsePeriodValue('Period 3'), 3);
+  assert.equal(parsePeriodValue(culliganStops[2].notes), 3);
+
+  Store.update((st) => { st.settings.pastDueReview = { enabled: true, threshold: 3 }; });
+  await Store.flush();
+  assert.equal(flaggedPastDueStops(culliganStops, Store.get().settings.pastDueReview, Store.get().profile).map((s) => s.customerName).join(','), 'Maple Street Library');
+  Store.logout();
+  await Store.login('culligan-pastdue', 'culligan-pass');
+  assert.equal(Store.get().settings.pastDueReview.enabled, true);
+  assert.equal(Store.get().settings.pastDueReview.threshold, 3);
+
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  assert.equal(Store.get().profile.clientName, LOCAL_TEST_CLIENT_NAME);
+  assert.equal(Store.get().settings.pastDueReview.enabled, true);
+  assert.equal(Store.get().settings.pastDueReview.threshold, 2);
+  Store.update((st) => { st.settings.pastDueReview = { enabled: true, threshold: 4 }; });
+  await Store.flush();
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  assert.equal(Store.get().settings.pastDueReview.threshold, 4);
+});
+
+await check('structured stop notes parse in scan order and keep raw text', () => {
+  const raw = 'History: last 2x 5G. 5G-PUR. Freq W. ETA 8:30. Bal $148.60. Per 2. Phone 208-555-0102. Acct 99001002. Access: Front desk signs.';
+  const details = parseStopNoteDetails({ notes: raw, tags: ['5-Gallon Purified Water'] });
+  assert.equal(details.rawNotes, raw);
+  assert.equal(details.accessComment, 'Front desk signs.');
+  assert.equal(details.accountNumber, '99001002');
+  assert.equal(details.phone.includes('208-555-0102'), true);
+  assert.equal(details.period, 2);
+  assert.equal(details.periodLabel, 'Per 2');
+  assert.match(details.balanceLabel, /148\.60/);
+  assert.equal(details.productCodes.includes('5G-PUR'), true);
+  assert.equal(details.freq, 'W');
+  assert.match(details.eta, /8:30/);
+  assert.match(details.history, /last 2x 5G/);
+
+  const html = structuredStopNotesHtml({ notes: raw }, {
+    esc: (v) => String(v),
+    pastDueEnabled: true,
+    threshold: 2
+  });
+  const accessAt = html.indexOf('stop-note-access');
+  const accountAt = html.indexOf('stop-note-account');
+  const billingAt = html.indexOf('stop-note-billing');
+  const productsAt = html.indexOf('stop-note-products');
+  const historyAt = html.indexOf('stop-note-history');
+  assert.equal(accessAt < accountAt && accountAt < billingAt && billingAt < productsAt && productsAt < historyAt, true);
+  assert.match(html, /tel:2085550102/);
+  assert.match(html, /past-due/);
+  assert.match(html, /data-raw-notes="/);
+  assert.equal(html.includes(raw), true);
+
+  const plain = parseStopNoteDetails({ notes: 'Use side door before 9 AM', tags: ['5-Gallon Purified Water'] });
+  assert.equal(plain.structured, false);
+  assert.equal(plain.rawNotes, 'Use side door before 9 AM');
+  const plainHtml = structuredStopNotesHtml({ notes: 'Use side door before 9 AM' }, { esc: (v) => String(v) });
+  assert.equal(plainHtml.includes('Use side door before 9 AM'), true);
+  assert.equal(plainHtml.includes('stop-note-access'), false);
+
+  const composed = composeImportedNotes('Use side door', { accountNumber: '99001002', billingPeriod: 2, balance: '148.60' });
+  assert.match(composed, /Use side door/);
+  assert.match(composed, /Acct 99001002/);
+  assert.match(composed, /Per 2/);
+  const imported = parseStopList('Stop,Customer,Address,Account,Period,Balance,Notes\nT2,Pine Dental Clinic,410 Pine Ave,99001002,2,$148.60,Front desk signs');
+  assert.equal(imported.stops[0].notes.includes('Front desk signs'), true);
+  assert.equal(imported.stops[0].notes.includes('99001002'), true);
+  assert.equal(imported.stops[0].accountNumber, '99001002');
+  assert.equal(imported.stops[0].billingPeriod, 2);
+
+  const day = {
+    date: '2026-12-28',
+    stops: [{ stopNumber: 'T2', customerName: 'Pine Dental Clinic', address: '410 Pine Ave', notes: raw, status: 'pending', counts: {} }],
+    phaseTimes: {}
+  };
+  const csv = buildDailyCsv(day, { profile: { useProductSpecifics: false, clientName: 'Culligan (Test Profile)' }, settings: { itemTypes: [] } });
+  assert.equal(csv.includes('99001002'), true);
+  assert.equal(csv.includes('Per 2'), true);
+  assert.equal(csv.includes(raw.replace(/"/g, '""')) || csv.includes('Acct 99001002'), true);
+});
+
+await check('past-due review UI copy and import hooks stay out of routing optimization', async () => {
+  const fs = await import('node:fs');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  const optimize = fs.readFileSync(new URL('../src/optimize.js', import.meta.url), 'utf8');
+  const sw = fs.readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+  assert.equal(PAST_DUE_REVIEW_TITLE, 'Make sure you review these stops');
+  assert.match(app, /Make sure you review these stops|PAST_DUE_REVIEW_TITLE/);
+  assert.match(app, /maybeOpenPastDueReview\(added\)/);
+  assert.match(app, /Done Reviewing/);
+  assert.match(app, /past-due-keep/);
+  assert.match(app, /past-due-skip/);
+  assert.equal(optimize.includes('pastDue'), false);
+  assert.equal(optimize.includes('past-due'), false);
+  assert.match(sw, /stopNotes\.js/);
 });
 
 console.log('\n' + passed + ' unit checks passed');

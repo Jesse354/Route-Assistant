@@ -1972,6 +1972,237 @@ try {
     JSON.stringify({ deskFocus, deskTyped })
   );
   await desktop.close();
+
+  const PAST_DUE_CSV = [
+    'Stop,Customer,Address,Notes',
+    'T1,Oak St Bakery,120 Oak St [Springfield IL 62701],"Access: Use side door. Acct 99001001. Phone 208-555-0101. Per 1. Bal $42.00. 5G-PUR. Freq W. ETA 8:30. History: last 2x 5G"',
+    'T2,Pine Dental Clinic,410 Pine Ave [Springfield IL 62702],"Access: Front desk signs. Acct 99001002. Phone 208-555-0102. Per 2. Bal $148.60. 5G-PUR. Freq 2W. ETA 9:15. History: last 1x 5G"',
+    'T3,Maple Street Library,75 Maple St [Springfield IL 62703],"Access: Loading dock. Acct 99001003. Phone 208-555-0103. Period 3. Bal $210.00. SALT-50. Freq M. ETA 10:00. History: last 3x salt"',
+    'T4,Cedar Park Cafe,902 Cedar Rd [Springfield IL 62704],"Leave at back door"'
+  ].join('\n');
+
+  async function importCsv(p, csv, { replace = true } = {}) {
+    await p.click('[data-action="import"]');
+    await p.waitForSelector('#import-text');
+    await p.fill('#import-text', csv);
+    if (replace) await p.check('#import-replace');
+    await p.click('[data-action="do-import"]');
+  }
+
+  async function createGenericAccount(p, username) {
+    await p.waitForSelector('[data-action="auth-mode"]');
+    await p.click('[data-action="auth-mode"][data-mode="create"]');
+    await p.fill('#auth-username', username);
+    await p.fill('#auth-pass', 'generic-qa-pass');
+    await p.fill('#auth-confirm', 'generic-qa-pass');
+    await p.fill('#auth-client', 'FedEx');
+    await p.click('[data-action="setup-next"]');
+    await p.waitForSelector('[data-action="setup-products"]');
+    await p.click('[data-action="setup-products"][data-yes="0"]');
+    await p.click('[data-action="setup-next"]');
+    await p.waitForSelector('[data-action="setup-finish"]');
+    await p.click('[data-action="setup-finish"]');
+    await p.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
+  }
+
+  {
+    const errors = [];
+    const fails = [];
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await ctx.addInitScript(() => { globalThis.__RA_ACCOUNT_BYPASS__ = false; });
+    const p = await ctx.newPage();
+    attachPageGuards(p, errors, fails);
+    await p.goto(base, { waitUntil: 'networkidle' });
+    await createGenericAccount(p, 'genericpastdue');
+    await p.click('[data-tab="settings"]');
+    await p.waitForSelector('#past-due-review-settings');
+    const genericSettings = await p.locator('#past-due-review-settings').innerText();
+    record(
+      'generic profile past-due review defaults off and hides Culligan billing assumptions',
+      (await p.locator('#past-due-enabled').isChecked()) === false &&
+        genericSettings.includes('Period threshold') &&
+        !/Culligan/i.test(genericSettings),
+      genericSettings.slice(0, 180)
+    );
+    await p.click('[data-tab="route"]');
+    await importCsv(p, PAST_DUE_CSV);
+    await p.waitForSelector('.stop');
+    record(
+      'generic profile import of Per 2 / Per 3 stops does not open the past-due review pop-up',
+      (await p.locator('#past-due-review-modal').count()) === 0 &&
+        (await p.locator('text=Make sure you review these stops').count()) === 0 &&
+        (await p.locator('.stop').count()) >= 4
+    );
+    const genericNotes = (await p.locator('.stop', { hasText: 'Pine Dental Clinic' }).innerText()).toLowerCase();
+    const genericOrder = ['access', 'account', 'billing', 'products', 'history'].map((label) => genericNotes.indexOf(label));
+    record(
+      'generic stop cards still render structured notes in scan order without a past-due highlight requirement',
+      genericOrder.every((n, i) => n >= 0 && (i === 0 || n > genericOrder[i - 1])) &&
+        genericNotes.includes('front desk signs') &&
+        genericNotes.includes('99001002') &&
+        genericNotes.includes('leave at back door') === false,
+      genericNotes.slice(0, 220)
+    );
+    record('generic past-due QA has zero console errors', errors.length === 0, errors.join(' | '));
+    await ctx.close();
+  }
+
+  {
+    const errors = [];
+    const fails = [];
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await ctx.addInitScript(() => { globalThis.__RA_ACCOUNT_BYPASS__ = false; });
+    const p = await ctx.newPage();
+    attachPageGuards(p, errors, fails);
+    await p.goto(base, { waitUntil: 'networkidle' });
+    await createCulliganAccount(p, 'culliganpastdue');
+    await p.click('[data-tab="settings"]');
+    await p.waitForSelector('#past-due-review-settings');
+    const culliganSettings = await p.locator('#past-due-review-settings').innerText();
+    record(
+      'Culligan test profile past-due review defaults on with threshold 2',
+      (await p.locator('#past-due-enabled').isChecked()) === true &&
+        (await p.inputValue('#past-due-threshold')) === '2' &&
+        /Culligan Test Profile/.test(culliganSettings),
+      culliganSettings.slice(0, 180)
+    );
+    await p.click('[data-tab="route"]');
+    await importCsv(p, PAST_DUE_CSV);
+    await p.waitForSelector('#past-due-review-modal');
+    const modal = await p.locator('#past-due-review-modal').innerText();
+    record(
+      'Culligan CSV import opens Make sure you review these stops with account numbers',
+      modal.includes('Make sure you review these stops') &&
+        modal.includes('99001002') &&
+        modal.includes('99001003') &&
+        modal.includes('Per 2') &&
+        modal.includes('Per 3') &&
+        modal.includes('Pine Dental Clinic') &&
+        modal.includes('Maple Street Library') &&
+        !modal.includes('99001001'),
+      modal.slice(0, 260)
+    );
+    const pineRow = p.locator('.past-due-row', { hasText: '99001002' });
+    const mapleRow = p.locator('.past-due-row', { hasText: '99001003' });
+    await pineRow.locator('[data-action="past-due-keep"]').click();
+    await mapleRow.locator('[data-action="past-due-skip"]').click();
+    await p.click('[data-action="past-due-done"]');
+    await p.waitForSelector('#past-due-review-modal', { state: 'detached' });
+    const pineCard = p.locator('.stop', { hasText: 'Pine Dental Clinic' });
+    const mapleCard = p.locator('.stop', { hasText: 'Maple Street Library' });
+    record(
+      'Keep leaves a flagged stop on the route with a past-due badge and Skip marks the other skipped',
+      (await pineCard.locator('.badge.past-due').count()) === 1 &&
+        (await mapleCard.locator('.badge.skipped').count()) === 1 &&
+        (await pineCard.innerText()).includes('99001002')
+    );
+    const pineNotes = await pineCard.locator('.stop-notes').innerText();
+    const pineNotesLower = pineNotes.toLowerCase();
+    const noteOrder = ['access', 'account', 'billing', 'products', 'history'].map((label) => pineNotesLower.indexOf(label));
+    const phoneHref = await pineCard.locator('.stop-phone').getAttribute('href');
+    record(
+      'structured stop notes render cleanly in consistent order and keep the raw billing text',
+      noteOrder.every((n, i) => n >= 0 && (i === 0 || n > noteOrder[i - 1])) &&
+        pineNotes.includes('Front desk signs') &&
+        pineNotes.includes('99001002') &&
+        pineNotes.includes('Per 2') &&
+        pineNotes.includes('148.60') &&
+        pineNotes.includes('5G-PUR') &&
+        /^tel:/.test(phoneHref || ''),
+      pineNotes + ' href=' + phoneHref
+    );
+    const rawNotes = await pineCard.locator('.stop-notes').getAttribute('data-raw-notes');
+    record('raw stop note text is preserved on the card', /Acct 99001002/.test(rawNotes || '') && /Per 2/.test(rawNotes || ''), rawNotes);
+
+    await p.click('[data-tab="settings"]');
+    await p.fill('#past-due-threshold', '3');
+    await p.click('[data-action="save-past-due-review"]');
+    await p.waitForTimeout(200);
+    await p.reload({ waitUntil: 'networkidle' });
+    if (await p.locator('[data-action="auth-signin"]').count()) {
+      await p.fill('#auth-username', 'culliganpastdue');
+      await p.fill('#auth-pass', 'culligan-pass');
+      await p.click('[data-action="auth-signin"]');
+    }
+    if (await p.locator('#unlock-pass').count()) {
+      await p.fill('#unlock-pass', 'culligan-pass');
+      await p.click('[data-action="unlock-passphrase"]');
+    }
+    await p.waitForSelector('[data-tab="settings"]', { timeout: 15000, state: 'visible' });
+    await p.click('[data-tab="settings"]');
+    await p.waitForSelector('#past-due-threshold');
+    record(
+      'past-due threshold 3 persists across reload',
+      (await p.inputValue('#past-due-threshold')) === '3' && (await p.locator('#past-due-enabled').isChecked()) === true
+    );
+    await p.click('[data-tab="route"]');
+    await importCsv(p, PAST_DUE_CSV);
+    await p.waitForSelector('#past-due-review-modal');
+    const thresholdModal = await p.locator('#past-due-review-modal').innerText();
+    record(
+      'threshold 3 flags Per 3 stops and leaves Per 2 off the review list',
+      thresholdModal.includes('99001003') &&
+        thresholdModal.includes('Per 3') &&
+        !thresholdModal.includes('99001002') &&
+        !thresholdModal.includes('Pine Dental Clinic'),
+      thresholdModal.slice(0, 220)
+    );
+    await p.click('[data-action="past-due-done"]');
+    await p.click('[data-tab="settings"]');
+    await p.fill('#past-due-threshold', '4');
+    await p.click('[data-action="save-past-due-review"]');
+    await p.click('[data-tab="route"]');
+    await importCsv(p, PAST_DUE_CSV);
+    await p.waitForTimeout(300);
+    record(
+      'threshold 4 does not open the review pop-up for Per 2 / Per 3 stops',
+      (await p.locator('#past-due-review-modal').count()) === 0
+    );
+
+    const csvPath = path.join('/tmp', 'fictional-past-due-route.csv');
+    fs.writeFileSync(csvPath, PAST_DUE_CSV);
+    await p.click('[data-tab="settings"]');
+    await p.fill('#past-due-threshold', '2');
+    await p.click('[data-action="save-past-due-review"]');
+    await p.click('[data-tab="route"]');
+    await p.click('[data-action="import"]');
+    await p.waitForSelector('#import-file', { state: 'attached' });
+    await p.setInputFiles('#import-file', csvPath);
+    await p.waitForFunction(() => (document.querySelector('#import-text') || {}).value.includes('99001002'));
+    await p.check('#import-replace');
+    await p.click('[data-action="do-import"]');
+    await p.waitForSelector('#past-due-review-modal');
+    record(
+      'CSV file upload opens the past-due review pop-up',
+      (await p.locator('#past-due-review-modal').innerText()).includes('Make sure you review these stops')
+    );
+    await p.click('[data-action="past-due-done"]');
+    fs.unlinkSync(csvPath);
+    record('Culligan past-due QA has zero console errors', errors.length === 0, errors.join(' | '));
+    record('Culligan past-due QA has zero broken relative paths', fails.length === 0, fails.join(' | '));
+    await ctx.close();
+  }
+
+  {
+    const errors = [];
+    const fails = [];
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const p = await ctx.newPage();
+    attachPageGuards(p, errors, fails);
+    await p.goto(base, { waitUntil: 'networkidle' });
+    await p.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
+    await importCsv(p, PAST_DUE_CSV);
+    await p.waitForSelector('#past-due-review-modal');
+    const fieldModal = await p.locator('#past-due-review-modal').innerText();
+    record(
+      'Field Test profile opens the past-due review pop-up on CSV import',
+      fieldModal.includes('Make sure you review these stops') && fieldModal.includes('99001002'),
+      fieldModal.slice(0, 180)
+    );
+    await p.click('[data-action="past-due-done"]');
+    record('Field Test past-due QA has zero console errors', errors.length === 0, errors.join(' | '));
+    await ctx.close();
+  }
 } catch (err) {
   record('browser QA run', false, String(err && err.stack || err));
 } finally {
