@@ -43,6 +43,13 @@ const {
   base64ToBytes
 } = await import('../src/crypto.js');
 const { makeProfileId, REGISTRY_KEY, MIN_ACCOUNT_PASSPHRASE_LENGTH } = await import('../src/accounts.js');
+const {
+  TEST_RUN_ACCOUNT_BYPASS,
+  isAccountBypassEnabled,
+  LOCAL_TEST_CLIENT_NAME,
+  LOCAL_TEST_PROFILE_ID,
+  LOCAL_TEST_SESSION_KEY
+} = await import('../src/config.js');
 const { PBKDF2_ITERATIONS, LEGACY_PBKDF2_ITERATIONS } = await import('../src/crypto.js');
 const { lockoutBackoffMs, LOCKOUT_KEY } = await import('../src/lockout.js');
 const { csvCell } = await import('../src/xlsxExport.js');
@@ -1904,7 +1911,8 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.7\.0/);
+  assert.match(sw, /route-assistant-app-v2\.8\.0/);
+  assert.match(sw, /src\/config\.js/);
   assert.match(sw, /src\/navigation\.js/);
 });
 
@@ -1938,6 +1946,111 @@ await check('apostrophe addresses encode as %27 and keep Navigate URLs safe', ()
   const iosDefault = buildNavigationUrl(stop, 'default', 'ios');
   assert.match(iosDefault, /^https:\/\/maps\.apple\.com\/\?daddr=/);
   assert.equal(iosDefault.includes('%27'), true);
+});
+
+await check('field-test account bypass flag defaults on and can be overridden for tests', () => {
+  assert.equal(TEST_RUN_ACCOUNT_BYPASS, true);
+  assert.equal(isAccountBypassEnabled(), true);
+  globalThis.__RA_ACCOUNT_BYPASS__ = false;
+  assert.equal(isAccountBypassEnabled(), false);
+  globalThis.__RA_ACCOUNT_BYPASS__ = true;
+  assert.equal(isAccountBypassEnabled(), true);
+  delete globalThis.__RA_ACCOUNT_BYPASS__;
+  assert.equal(isAccountBypassEnabled(), true);
+});
+
+await check('local Field Test session persists route data without creating an account', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  assert.equal(Store.needsLogin(), true);
+  const started = await Store.startLocalTestSession();
+  assert.equal(started.profileId, LOCAL_TEST_PROFILE_ID);
+  assert.equal(Store.isLocalTestSession(), true);
+  assert.equal(Store.needsLogin(), false);
+  assert.equal(Store.isSignedIn(), true);
+  assert.equal(Store.isLocked(), false);
+  assert.equal(Store.isAdmin(), false);
+  assert.equal(Store.hasAccounts(), false);
+  assert.equal(Store.get().profile.clientName, LOCAL_TEST_CLIENT_NAME);
+  assert.equal(Store.get().profile.isTestProfile, true);
+  assert.equal(Store.get().profile.useProductSpecifics, true);
+  assert.equal(Store.get().settings.billingPlan.tierId, 'tier2_ptt');
+  assert.equal(isLiveVoiceTier(Store.get().settings.billingPlan.tierId), false);
+
+  const date = todayKey();
+  Store.update((st) => {
+    st.days[date] = {
+      date,
+      stops: [{
+        id: 'st_field', stopNumber: 'T1', code: 'T1', customerName: 'Oak St Bakery', name: 'Oak St Bakery',
+        address: '120 Oak St', notes: 'Use side door', tags: ['5-Gallon Purified Water'], status: 'pending',
+        counts: {}, bottleReturns: 0, logNote: ''
+      }],
+      phase: 'before',
+      phaseTimes: {}
+    };
+    st.settings.preferredNavApp = 'waze';
+    st.profile.quietModeHintSeen = true;
+  });
+  Store.logStopResult(date, 'st_field', {
+    status: 'done',
+    counts: { it_5g_purified: 2 },
+    logNote: 'Left at dock'
+  });
+  await Store.flush();
+
+  const raw = [];
+  for (let i = 0; i < localStorage.length; i++) raw.push(localStorage.getItem(localStorage.key(i)) || '');
+  const joined = raw.join('\n');
+  assert.equal(joined.includes('Oak St Bakery'), false);
+  assert.equal(joined.includes('Use side door'), false);
+  assert.equal(joined.includes('Left at dock'), false);
+  assert.ok(localStorage.getItem(LOCAL_TEST_SESSION_KEY));
+  assert.equal(localStorage.getItem(REGISTRY_KEY), null);
+
+  assert.equal(Store.lockSession(), false);
+  assert.equal(Store.lock(), false);
+  Store.logout();
+  assert.equal(Store.isLocalTestSession(), true);
+  assert.equal(Store.needsLogin(), false);
+  assert.equal(Store.get().settings.preferredNavApp, 'waze');
+
+  await Store.initEncrypted();
+  assert.equal(Store.needsLogin(), true);
+  await Store.startLocalTestSession();
+  assert.equal(Store.get().profile.clientName, LOCAL_TEST_CLIENT_NAME);
+  assert.equal(Store.get().settings.preferredNavApp, 'waze');
+  assert.equal(Store.get().profile.quietModeHintSeen, true);
+  const restored = Store.getDay(date);
+  assert.equal(restored.stops[0].customerName, 'Oak St Bakery');
+  assert.equal(restored.stops[0].notes, 'Use side door');
+  assert.equal(restored.stops[0].logNote, 'Left at dock');
+  assert.equal(Store.hasAccounts(), false);
+});
+
+await check('bypass-disabled account flow still creates, isolates, and signs in', async () => {
+  globalThis.__RA_ACCOUNT_BYPASS__ = false;
+  assert.equal(isAccountBypassEnabled(), false);
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  assert.equal(Store.needsLogin(), true);
+  assert.equal(Store.isLocalTestSession(), false);
+  await Store.createAccount({
+    username: 'field-driver',
+    passphrase: 'field-driver-pass',
+    profile: { clientName: 'Field Test', useProductSpecifics: false }
+  });
+  assert.equal(Store.needsLogin(), false);
+  assert.equal(Store.isLocalTestSession(), false);
+  assert.equal(Store.isAdmin(), true);
+  assert.equal(Store.hasAccounts(), true);
+  Store.lockSession();
+  assert.equal(Store.isLocked(), true);
+  await Store.login('field-driver', 'field-driver-pass');
+  assert.equal(Store.isSignedIn(), true);
+  Store.logout();
+  assert.equal(Store.needsLogin(), true);
+  delete globalThis.__RA_ACCOUNT_BYPASS__;
 });
 
 console.log('\n' + passed + ' unit checks passed');

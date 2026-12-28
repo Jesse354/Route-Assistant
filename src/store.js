@@ -23,9 +23,19 @@ import {
   exportRawKey,
   importAesKey,
   hashUsername,
+  generateAesKey,
+  wrapAesKey,
+  unwrapAesKey,
+  bytesToBase64,
   PBKDF2_ITERATIONS,
   LEGACY_PBKDF2_ITERATIONS
 } from './crypto.js';
+import {
+  LOCAL_TEST_CLIENT_NAME,
+  LOCAL_TEST_PROFILE_ID,
+  LOCAL_TEST_SESSION_KEY,
+  LOCAL_TEST_WRAP_KEY
+} from './config.js';
 import {
   registerAccount,
   authenticateAccount,
@@ -450,6 +460,7 @@ let activeRole = null;
 let mustChangePassphrase = false;
 let signedIn = false;
 let locked = true;
+let localTestSession = false;
 let persistQueue = Promise.resolve();
 const listeners = new Set();
 const optimizeSnapshots = new Map();
@@ -558,6 +569,49 @@ function clearLegacyV1Keys() {
   } catch (_) {}
 }
 
+function localTestProfile(profileId) {
+  return {
+    profileId,
+    clientName: LOCAL_TEST_CLIENT_NAME,
+    useProductSpecifics: true,
+    productDisplayMode: 'names',
+    isTestProfile: true,
+    products: cloneCulliganProducts(),
+    billingPlan: defaultBillingPlan()
+  };
+}
+
+function indexedDbAvailable() {
+  try {
+    return typeof indexedDB !== 'undefined' && indexedDB !== null;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function getLocalTestWrappingKey() {
+  // Device keys live in IndexedDB. Node unit tests have no IndexedDB, and
+  // getOrCreateDeviceKey() would otherwise mint a new in-memory key on every call.
+  if (indexedDbAvailable()) {
+    const deviceKey = await getOrCreateDeviceKey();
+    if (deviceKey) return deviceKey;
+  }
+  if (typeof localStorage === 'undefined' || !isCryptoAvailable()) return null;
+  let rawB64 = null;
+  try { rawB64 = localStorage.getItem(LOCAL_TEST_WRAP_KEY); } catch (_) { rawB64 = null; }
+  if (!rawB64) {
+    const raw = new Uint8Array(32);
+    crypto.getRandomValues(raw);
+    rawB64 = bytesToBase64(raw);
+    try { localStorage.setItem(LOCAL_TEST_WRAP_KEY, rawB64); } catch (_) {}
+  }
+  try {
+    return await importAesKey(base64ToBytes(rawB64), false);
+  } catch (_) {
+    return null;
+  }
+}
+
 function normKey(s) {
   return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
@@ -574,12 +628,13 @@ export const Store = {
   isLocked() { return locked; },
   isSignedIn() { return signedIn && !locked; },
   needsLogin() { return !signedIn; },
-  hasPin() { return !!readPinMeta(); },
+  isLocalTestSession() { return localTestSession === true; },
+  hasPin() { return localTestSession ? false : !!readPinMeta(); },
   activeProfileId() { return activeProfileId; },
   activeUsername() { return activeUsername; },
   activeClientId() { return activeClientId; },
   activeRole() { return activeRole; },
-  isAdmin() { return activeRole === ROLE_ADMIN; },
+  isAdmin() { return localTestSession ? false : activeRole === ROLE_ADMIN; },
   mustChangePassphrase() { return mustChangePassphrase === true; },
   async authLockoutRemainingMs(username) {
     const accountKey = username
@@ -607,6 +662,7 @@ export const Store = {
     activeClientId = null;
     activeRole = null;
     mustChangePassphrase = false;
+    localTestSession = false;
     clearMemorySecrets();
     return {
       locked: true,
@@ -617,7 +673,70 @@ export const Store = {
     };
   },
 
+  /**
+   * Open or resume the passwordless Field Test session used while
+   * TEST_RUN_ACCOUNT_BYPASS is enabled. Does not create an account registry entry.
+   */
+  async startLocalTestSession() {
+    const wrappingKey = await getLocalTestWrappingKey();
+    if (!wrappingKey) throw new Error('Local test session encryption is unavailable');
+
+    let meta = readJsonKey(LOCAL_TEST_SESSION_KEY);
+    let profileId = (meta && meta.profileId) || LOCAL_TEST_PROFILE_ID;
+    let vaultKey = null;
+    if (meta && meta.wrappedDek) {
+      try {
+        vaultKey = await unwrapAesKey(meta.wrappedDek, wrappingKey, true);
+      } catch (_) {
+        vaultKey = null;
+      }
+    }
+    if (!vaultKey) {
+      vaultKey = await generateAesKey(true);
+      profileId = LOCAL_TEST_PROFILE_ID;
+      meta = {
+        v: 1,
+        profileId,
+        wrappedDek: await wrapAesKey(vaultKey, wrappingKey)
+      };
+      writeJsonKey(LOCAL_TEST_SESSION_KEY, meta);
+    }
+
+    const existingEnv = readJsonKey(clientStateKey(profileId)) || await readIdbMirror(clientStateKey(profileId));
+    let next;
+    if (existingEnv && existingEnv.ct) {
+      try {
+        next = await loadClientPartition(profileId, vaultKey);
+      } catch (_) {
+        next = createDefaultState(localTestProfile(profileId));
+      }
+    } else {
+      next = createDefaultState(localTestProfile(profileId));
+    }
+    next.profile.profileId = profileId;
+    next.profile.isTestProfile = true;
+    if (!next.profile.clientName) next.profile.clientName = LOCAL_TEST_CLIENT_NAME;
+
+    activeProfileId = profileId;
+    activeUsernameHash = null;
+    activeUsername = null;
+    activeClientId = null;
+    activeRole = ROLE_DRIVER;
+    activeCryptoKey = vaultKey;
+    activeAdminKey = null;
+    mustChangePassphrase = false;
+    localTestSession = true;
+    signedIn = true;
+    locked = false;
+    state = normalizeState(next, localTestProfile(profileId));
+    persist();
+    await persistQueue;
+    notify();
+    return { profileId, clientName: state.profile.clientName };
+  },
+
   async createAccount({ username, passphrase, profile }) {
+    localTestSession = false;
     const created = await registerAccount({ username, passphrase });
     activeProfileId = created.profileId;
     activeUsernameHash = created.hash;
@@ -639,6 +758,7 @@ export const Store = {
   },
 
   async login(username, passphrase) {
+    localTestSession = false;
     const lookup = await findAccountByUsername(username);
     const accountKey = (lookup && lookup.hash) || await hashUsername(username);
     assertAuthNotLockedOut(accountKey);
@@ -697,6 +817,7 @@ export const Store = {
   },
 
   async migrateLegacyToCulligan({ username, passphrase, legacyPin } = {}) {
+    localTestSession = false;
     const migrated = await decryptLegacyV1(legacyPin);
     const created = await registerAccount({ username, passphrase });
     activeProfileId = created.profileId;
@@ -735,9 +856,15 @@ export const Store = {
   },
 
   logout() {
+    if (localTestSession) {
+      persist();
+      notify();
+      return true;
+    }
     persistQueue = persistQueue.then(() => {}).catch(() => {});
     signedIn = false;
     locked = true;
+    localTestSession = false;
     activeProfileId = null;
     activeUsernameHash = null;
     activeUsername = null;
@@ -820,6 +947,7 @@ export const Store = {
   },
 
   lock() {
+    if (localTestSession) return false;
     if (!signedIn) return false;
     if (!readPinMeta()) return Store.lockSession();
     persist();
@@ -844,6 +972,7 @@ export const Store = {
 
   /** Purge the in-memory AES key and lock, even when no PIN is set. */
   lockSession() {
+    if (localTestSession) return false;
     if (!signedIn) return false;
     persist();
     locked = true;
@@ -909,6 +1038,7 @@ export const Store = {
     mustChangePassphrase = false;
     signedIn = false;
     locked = true;
+    localTestSession = false;
     optimizeSnapshots.clear();
     await cryptographicWipeAll([IDB_NAME]);
     state = createDefaultState();
