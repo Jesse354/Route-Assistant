@@ -183,6 +183,18 @@ export function navigationAnchorAttrs(url) {
   };
 }
 
+/**
+ * popup: https opens in a new tab.
+ * same-window: custom scheme (geo:, copilot://, truckerpath://) during a direct user gesture.
+ * defer: custom scheme outside a user gesture — caller shows the one-tap banner and must not call window.open.
+ * blocked: URL is not on the navigation allowlist.
+ */
+export function navigationLaunchKind(url, { userGesture = false } = {}) {
+  if (!isSafeNavigationUrl(url)) return 'blocked';
+  if (/^https:\/\//i.test(url)) return 'popup';
+  return userGesture ? 'same-window' : 'defer';
+}
+
 /** First pending stop in current route order. Does not wrap. */
 export function firstPendingStop(stops) {
   return (Array.isArray(stops) ? stops : []).find((s) => s && s.status === 'pending') || null;

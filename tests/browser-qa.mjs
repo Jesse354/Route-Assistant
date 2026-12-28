@@ -349,6 +349,215 @@ async function installNavOpenStub(ctx) {
   });
 }
 
+async function installSchemeHandoffStub(ctx) {
+  await ctx.addInitScript(() => {
+    window.__qaSchemeHandoffs = [];
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      const href = String(this.getAttribute('href') || '');
+      if (/^https?:/i.test(href)) return origClick.apply(this, arguments);
+      window.__qaSchemeHandoffs.push({
+        href,
+        target: this.getAttribute('target'),
+        rel: this.getAttribute('rel') || ''
+      });
+    };
+  });
+}
+
+async function readAutoNavProbe(p) {
+  return p.evaluate(() => {
+    const link = document.querySelector('#auto-nav-banner:not([hidden]) .auto-nav-banner-go');
+    return {
+      opens: window.__qaNavOpens || [],
+      handoffs: window.__qaSchemeHandoffs || [],
+      href: link ? link.getAttribute('href') : '',
+      target: link ? link.getAttribute('target') : null,
+      rel: link ? link.getAttribute('rel') : '',
+      text: link ? link.textContent : '',
+      banner: document.querySelectorAll('#auto-nav-banner:not([hidden])').length
+    };
+  });
+}
+
+async function runCustomSchemeAutoNavQa(label, viewport, { userAgent, navApp, schemePrefix }) {
+  const errors = [];
+  const fails = [];
+  const ctx = await browser.newContext({
+    viewport,
+    userAgent,
+    acceptDownloads: true,
+    isMobile: viewport.width < 800,
+    hasTouch: viewport.width < 800
+  });
+  await installNavOpenStub(ctx);
+  await installSchemeHandoffStub(ctx);
+  await ctx.addInitScript(() => {
+    globalThis.__RA_ACCOUNT_BYPASS__ = false;
+  });
+  const p = await ctx.newPage();
+  attachPageGuards(p, errors, fails);
+  await p.goto(base, { waitUntil: 'networkidle' });
+  await createCulliganAccount(p, label + 'scheme');
+  await p.click('[data-action="load-sample"]');
+  await p.waitForSelector('.stop');
+  await p.click('[data-tab="settings"]');
+  await p.waitForSelector('#preferred-nav-app');
+  if (navApp !== 'default') await p.selectOption('#preferred-nav-app', navApp);
+  const selectedNav = await p.inputValue('#preferred-nav-app');
+  await p.click('[data-tab="route"]');
+  await p.waitForSelector('.next-card [data-action="complete"]');
+  await p.evaluate(() => {
+    window.__qaNavOpens = [];
+    window.__qaSchemeHandoffs = [];
+    window.__qaNavOpenBlocked = false;
+  });
+  await completeNextStop(p);
+  const manual = await readAutoNavProbe(p);
+  const handoff = manual.handoffs[0] || {};
+  record(
+    label + ' manual custom-scheme completion hands off in the same window',
+    selectedNav === navApp &&
+      manual.opens.length === 0 &&
+      manual.handoffs.length === 1 &&
+      String(handoff.href || '').startsWith(schemePrefix) &&
+      handoff.target == null &&
+      handoff.rel === 'noopener noreferrer' &&
+      manual.banner === 0 &&
+      decodeURIComponent(handoff.href || '').includes('410 Pine Ave') &&
+      !(handoff.href || '').includes('Pine Dental') &&
+      !(handoff.href || '').includes('Oak St Bakery'),
+    JSON.stringify({ selectedNav, manual })
+  );
+
+  await p.evaluate(() => {
+    window.__qaNavOpens = [];
+    window.__qaSchemeHandoffs = [];
+    window.__qaNavOpenBlocked = false;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (url, opts) => {
+      const u = String(url || '');
+      if (u.includes('/health')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, configured: true }) });
+      }
+      if (u.includes('/api/voice-parse')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ action: 'complete', counts: {}, bottleReturns: null, logNote: '', speak: 'Logged the stop.' })
+        });
+      }
+      return origFetch(url, opts);
+    };
+    const stream = { getTracks: () => [{ stop() {} }] };
+    navigator.mediaDevices.getUserMedia = async () => stream;
+    class FakeAudio {
+      constructor() { this.destination = {}; this.currentTime = 0; this.sampleRate = 48000; }
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createAnalyser() { return { fftSize: 2048, getByteTimeDomainData(arr) { arr.fill(128); } }; }
+      close() { return Promise.resolve(); }
+    }
+    window.AudioContext = FakeAudio;
+    window.webkitAudioContext = FakeAudio;
+    class FakeRec {
+      start() {
+        setTimeout(() => {
+          if (this.onresult) this.onresult({ results: [[{ transcript: 'completed this stop' }]] });
+          if (this.onend) this.onend();
+        }, 30);
+      }
+      stop() {}
+    }
+    window.SpeechRecognition = FakeRec;
+    window.webkitSpeechRecognition = FakeRec;
+  });
+  await p.click('#voice-fab');
+  await p.waitForSelector('#auto-nav-banner:not([hidden])', { timeout: 8000 });
+  const ptt = await readAutoNavProbe(p);
+  record(
+    label + ' async push-to-talk custom scheme returns false and shows the fallback banner',
+    ptt.opens.length === 0 &&
+      ptt.handoffs.length === 0 &&
+      ptt.banner === 1 &&
+      ptt.target == null &&
+      String(ptt.href || '').startsWith(schemePrefix) &&
+      ptt.rel === 'noopener noreferrer' &&
+      decodeURIComponent(ptt.href || '').includes('75 Maple St') &&
+      !/Pine Dental|Maple Street Library|Oak St Bakery/.test(ptt.href || '') &&
+      !/Pine Dental|Maple Street Library|Oak St Bakery/.test(ptt.text || ''),
+    JSON.stringify(ptt)
+  );
+  await p.screenshot({ path: '/opt/cursor/artifacts/' + label + '_custom_scheme_autonav_banner.png' });
+  await p.click('#auto-nav-banner .auto-nav-banner-dismiss');
+
+  await enableLiveVoiceTier(p, 'tier3_light');
+  await installLiveVoiceMock(p);
+  await p.click('[data-action="live-voice-start"]');
+  await p.waitForSelector('#live-voice-bar:not([hidden])');
+  const stopId = await p.locator('.stop').evaluateAll((els) => {
+    const pending = els.find((el) => !el.classList.contains('done') && !el.classList.contains('attempted') && !el.classList.contains('skipped'));
+    return pending ? pending.getAttribute('data-stop-id') : '';
+  });
+  await p.evaluate(() => {
+    window.__qaNavOpens = [];
+    window.__qaSchemeHandoffs = [];
+    window.__qaNavOpenBlocked = false;
+  });
+  await p.evaluate((id) => {
+    window.__qaLiveVoice.ws.onmessage({
+      data: JSON.stringify({
+        type: 'response.function_call_arguments.done',
+        name: 'mark_stop_status',
+        call_id: 'call_scheme_async',
+        arguments: JSON.stringify({ stopId: id, status: 'delivered' })
+      })
+    });
+  }, stopId);
+  await p.waitForSelector('#auto-nav-banner:not([hidden])', { timeout: 8000 });
+  const live = await readAutoNavProbe(p);
+  record(
+    label + ' async Live Voice custom scheme returns false and shows the fallback banner',
+    live.opens.length === 0 &&
+      live.handoffs.length === 0 &&
+      live.banner === 1 &&
+      live.target == null &&
+      String(live.href || '').startsWith(schemePrefix) &&
+      live.rel === 'noopener noreferrer' &&
+      !/Oak St Bakery|Pine Dental|Maple Street Library/.test(live.href || '') &&
+      !/Oak St Bakery|Pine Dental|Maple Street Library/.test(live.text || ''),
+    JSON.stringify(live)
+  );
+  await p.click('#auto-nav-banner .auto-nav-banner-dismiss');
+  await p.click('[data-action="live-voice-end"]');
+  await p.waitForSelector('#live-voice-bar', { state: 'hidden' });
+
+  await p.click('[data-tab="settings"]');
+  await p.selectOption('#preferred-nav-app', 'google_maps');
+  await p.click('[data-tab="route"]');
+  await p.evaluate(() => {
+    window.__qaNavOpens = [];
+    window.__qaSchemeHandoffs = [];
+    window.__qaNavOpenBlocked = true;
+  });
+  await completeNextStop(p);
+  await p.waitForSelector('#auto-nav-banner:not([hidden])');
+  const httpsBanner = await readAutoNavProbe(p);
+  record(
+    label + ' https fallback banner keeps target _blank',
+    httpsBanner.opens.length === 1 &&
+      httpsBanner.opens[0].target === '_blank' &&
+      httpsBanner.target === '_blank' &&
+      /^https:\/\/www\.google\.com\/maps\//.test(httpsBanner.href || '') &&
+      httpsBanner.rel === 'noopener noreferrer' &&
+      httpsBanner.handoffs.length === 0,
+    JSON.stringify(httpsBanner)
+  );
+
+  record(label + ' custom-scheme auto-nav QA has zero console errors', errors.length === 0, errors.join(' | '));
+  record(label + ' custom-scheme auto-nav QA has zero broken relative paths', fails.length === 0, fails.join(' | '));
+  await ctx.close();
+}
+
 async function completeNextStop(p) {
   await p.locator('.next-card [data-action="complete"]').click();
   await p.waitForSelector('[data-action="save-complete"]');
@@ -1432,6 +1641,16 @@ try {
 
   await runAutoNavigateQa('mobile', { width: 390, height: 844 }, { isMobile: true, hasTouch: true });
   await runAutoNavigateQa('desktop', { width: 1280, height: 800 });
+  await runCustomSchemeAutoNavQa('mobile', { width: 390, height: 844 }, {
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+    navApp: 'default',
+    schemePrefix: 'geo:'
+  });
+  await runCustomSchemeAutoNavQa('desktop', { width: 1280, height: 800 }, {
+    userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    navApp: 'copilot',
+    schemePrefix: 'copilot://'
+  });
 
   const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
   await installNavOpenStub(desktop);
