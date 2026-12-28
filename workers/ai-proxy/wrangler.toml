@@ -9,3 +9,9 @@ class_name = "VoiceQuotaDO"
 [[migrations]]
 tag = "v1-voice-quota"
 new_sqlite_classes = ["VoiceQuotaDO"]
+
+# Workers Builds runs `wrangler preview` on PR branches. Previews do not inherit
+# production bindings, and this Worker reads VOICE_QUOTA from env.
+[[previews.durable_objects.bindings]]
+name = "VOICE_QUOTA"
+class_name = "VoiceQuotaDO"
