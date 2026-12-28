@@ -44,6 +44,10 @@ await check('GET /health reports configured state without leaking secrets', asyn
 await check('CORS allows localhost and rejects unknown origins', async () => {
   const local = await worker.fetch(req('/health', { origin: 'http://localhost:8080' }), {});
   assert.equal(local.headers.get('Access-Control-Allow-Origin'), 'http://localhost:8080');
+  const capacitorAndroid = await worker.fetch(req('/health', { origin: 'https://localhost' }), {});
+  assert.equal(capacitorAndroid.headers.get('Access-Control-Allow-Origin'), 'https://localhost');
+  const capacitorIos = await worker.fetch(req('/health', { origin: 'capacitor://localhost' }), {});
+  assert.equal(capacitorIos.headers.get('Access-Control-Allow-Origin'), 'capacitor://localhost');
   const blocked = await worker.fetch(req('/health', { origin: 'https://evil.example' }), {});
   assert.equal(blocked.headers.get('Access-Control-Allow-Origin'), null);
 });

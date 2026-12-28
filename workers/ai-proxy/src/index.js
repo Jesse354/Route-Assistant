@@ -48,7 +48,11 @@ function isAllowedOrigin(origin) {
   if (origin === ALLOWED_GITHUB_ORIGIN || origin === ALLOWED_GROK_APP_ORIGIN) return true;
   try {
     const url = new URL(origin);
-    return url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+    if (url.protocol === 'capacitor:' && url.hostname === 'localhost') return true;
+    if (url.hostname === 'localhost' || url.hostname === '127.0.0.1') {
+      return url.protocol === 'http:' || url.protocol === 'https:';
+    }
+    return false;
   } catch (_) {
     return false;
   }
