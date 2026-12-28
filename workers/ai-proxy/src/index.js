@@ -493,13 +493,13 @@ async function handleManifestScan(request, env) {
   } catch (err) {
     if (err && err.code === 'UNCONFIGURED') return unconfiguredResponse();
     if (err && err.code === 'TIMEOUT') {
-      return jsonResponse({ error: 'Manifest scan timed out. The vision helper took too long. Retry this page.', code: 'TIMEOUT' }, 504);
+      return jsonResponse({ error: 'Manifest scan timed out. The scan helper took too long. Retry this page.', code: 'TIMEOUT' }, 504);
     }
     if (err && Number.isInteger(err.status) && err.status >= 400 && err.status < 500) {
-      return upstreamFailure('The vision helper rejected that manifest scan.', err);
+      return upstreamFailure('The scan helper rejected that manifest scan.', err);
     }
     if (err && Number.isInteger(err.status) && err.status >= 500) {
-      return upstreamFailure('The vision helper had a server error while scanning that photo.', err);
+      return upstreamFailure('The scan helper had a server error while scanning that photo.', err);
     }
     return upstreamFailure('Could not scan that manifest photo right now.', err);
   }

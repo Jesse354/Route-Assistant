@@ -1710,9 +1710,10 @@ function scanPageListHtml() {
 function scanSheet() {
   stopCameraTracks();
   const queued = scanState.pages.length;
+  const queuedCount = scanState.pages.filter((p) => p.status === 'queued').length;
   const failed = failedManifestPages(scanState.pages);
   const extracted = extractedManifestStopCount(scanState.pages);
-  const canScan = queued > 0 && !scanState.busy && scanState.pages.some((p) => p.status !== 'done');
+  const canScan = !scanState.busy && queuedCount > 0;
   openSheet('<h2>Scan Manifest</h2>' +
     '<p class="muted small">Take Photo opens the camera. Upload Photo can pick one or more pictures. Add more pages before or after a scan. Photos are sent only to the scan helper and are not stored.</p>' +
     scanPageListHtml() +
@@ -1723,9 +1724,9 @@ function scanSheet() {
     '<div class="scan-actions">' +
       (scanState.busy ? '' : '<button class="btn" data-action="take-manifest-photo">' + (queued ? 'Add page photo' : 'Take Photo') + '</button>') +
       (scanState.busy ? '' : '<button class="btn ghost" data-action="upload-manifest-photo">' + (queued ? 'Add more pages' : 'Upload Photo') + '</button>') +
-      (canScan ? '<button class="btn" data-action="scan-manifest-pages">Scan ' + queued + ' page' + (queued === 1 ? '' : 's') + '</button>' : '') +
+      (canScan ? '<button class="btn" data-action="scan-manifest-pages">Scan ' + queuedCount + ' page' + (queuedCount === 1 ? '' : 's') + '</button>' : '') +
       (!scanState.busy && failed.length ? '<button class="btn outline" data-action="retry-scan">Retry failed page' + (failed.length === 1 ? '' : 's') + '</button>' : '') +
-      (!scanState.busy && extracted && failed.length ? '<button class="btn" data-action="import-scanned-stops">Import ' + extracted + ' scanned stop' + (extracted === 1 ? '' : 's') + '</button>' : '') +
+      (!scanState.busy && extracted > 0 ? '<button class="btn" data-action="import-scanned-stops">Import ' + extracted + ' scanned stop' + (extracted === 1 ? '' : 's') + '</button>' : '') +
     '</div>' +
     '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Close</button></div>');
 }

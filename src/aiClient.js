@@ -26,31 +26,31 @@ function isOffline() {
 }
 
 export function aiErrorMessage(err) {
-  if (!err) return 'The AI helper could not finish that request. Try again, or log the stop by hand.';
+  if (!err) return 'The scan helper could not finish that request. Try again, or log the stop by hand.';
   if (err.code === 'UNCONFIGURED' || (err.status === 503 && err.code !== 'UPSTREAM')) return AI_UNCONFIGURED_MESSAGE;
   if (err.code === 'CANCELED') return 'Canceled.';
   if (err.code === 'TIMEOUT' || err.status === 504 || (err.name === 'AbortError' && err.code !== 'CANCELED')) {
-    return 'That request timed out. The AI helper took too long to respond. Try again.';
+    return 'That request timed out. The scan helper took too long to respond. Try again.';
   }
   if (err.code === 'OFFLINE' || isOffline()) {
     return 'You appear to be offline. Reconnect and try again.';
   }
   if (err.code === 'NETWORK') {
-    return 'Could not reach the AI helper. Check your connection and try again.';
+    return 'Could not reach the scan helper. Check your connection and try again.';
   }
   const status = Number(err.status);
   const upstream = Number(err.upstreamStatus);
   if (status === 400 || status === 413 || status === 415 || status === 422) {
-    return (err.message ? String(err.message) : 'The AI helper rejected that request.') + ' (HTTP ' + status + ')';
+    return (err.message ? String(err.message) : 'The scan helper rejected that request.') + ' (HTTP ' + status + ')';
   }
   if (status >= 400 && status < 500) {
-    return (err.message ? String(err.message) : 'The AI helper rejected that request.') + ' (HTTP ' + status + ')';
+    return (err.message ? String(err.message) : 'The scan helper rejected that request.') + ' (HTTP ' + status + ')';
   }
   if (status >= 500) {
     const extra = Number.isInteger(upstream) ? ', upstream HTTP ' + upstream : '';
-    return (err.message ? String(err.message) : 'The AI helper had a server error.') + ' (HTTP ' + status + extra + ')';
+    return (err.message ? String(err.message) : 'The scan helper had a server error.') + ' (HTTP ' + status + extra + ')';
   }
-  return err.message ? String(err.message) : 'The AI helper could not finish that request. Try again, or log the stop by hand.';
+  return err.message ? String(err.message) : 'The scan helper could not finish that request. Try again, or log the stop by hand.';
 }
 
 function sleep(ms, sleepImpl) {
@@ -58,12 +58,19 @@ function sleep(ms, sleepImpl) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isTransientAiError(err) {
+export function isTransientAiError(err) {
   if (!err) return false;
-  if (err.code === 'CANCELED' || err.code === 'UNCONFIGURED' || err.code === 'UNREADABLE') return false;
-  if (err.code === 'TIMEOUT' || err.code === 'NETWORK' || err.code === 'OFFLINE') return true;
+  if (err.code === 'CANCELED' || err.code === 'UNCONFIGURED' || err.code === 'UNREADABLE' || err.code === 'OFFLINE') return false;
+  if (err.code === 'TIMEOUT' || err.code === 'NETWORK') return true;
   const status = Number(err.status);
-  return status === 408 || status === 429 || status === 502 || status === 504;
+  if (status === 502) {
+    const upstream = err.upstreamStatus;
+    if (Number.isInteger(upstream) && upstream >= 400 && upstream < 500 && upstream !== 408 && upstream !== 429) {
+      return false;
+    }
+    return true;
+  }
+  return status === 408 || status === 429 || status === 503 || status === 504;
 }
 
 async function requestJson(path, { method = 'GET', body = null, timeoutMs = AI_TIMEOUT_MS, fetchImpl = fetch } = {}) {
@@ -87,7 +94,7 @@ async function requestJson(path, { method = 'GET', body = null, timeoutMs = AI_T
   } catch (err) {
     if ((err && err.name === 'AbortError') || timedOut) {
       const abortErr = new Error(timedOut
-        ? 'That request timed out. The AI helper took too long to respond. Try again.'
+        ? 'That request timed out. The scan helper took too long to respond. Try again.'
         : 'Canceled.');
       abortErr.name = 'AbortError';
       abortErr.code = timedOut ? 'TIMEOUT' : 'CANCELED';
@@ -96,7 +103,7 @@ async function requestJson(path, { method = 'GET', body = null, timeoutMs = AI_T
     const offline = isOffline();
     const netErr = new Error(offline
       ? 'You appear to be offline. Reconnect and try again.'
-      : 'Could not reach the AI helper. Check your connection and try again.');
+      : 'Could not reach the scan helper. Check your connection and try again.');
     netErr.code = offline ? 'OFFLINE' : 'NETWORK';
     throw netErr;
   } finally {
@@ -127,8 +134,8 @@ async function requestJson(path, { method = 'GET', body = null, timeoutMs = AI_T
     const timeout = resp.status === 504 || (data && data.code === 'TIMEOUT');
     const err = new Error(
       timeout
-        ? ((data && data.error) || 'That request timed out. The AI helper took too long to respond. Try again.')
-        : ((data && (data.error || data.detail)) || 'The AI helper could not finish that request.')
+        ? ((data && data.error) || 'That request timed out. The scan helper took too long to respond. Try again.')
+        : ((data && (data.error || data.detail)) || 'The scan helper could not finish that request.')
     );
     err.status = resp.status;
     err.code = timeout ? 'TIMEOUT' : (data && data.code);

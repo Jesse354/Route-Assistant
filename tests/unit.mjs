@@ -81,6 +81,7 @@ const {
   parseVoiceMemo,
   scanManifestPhoto,
   aiErrorMessage,
+  isTransientAiError,
   AI_UNCONFIGURED_MESSAGE,
   AI_TIMEOUT_MS,
   MANIFEST_SCAN_TIMEOUT_MS
@@ -378,8 +379,9 @@ await check('AI error messages distinguish timeout, offline, network, and HTTP f
   assert.match(aiErrorMessage({ code: 'OFFLINE' }), /offline/i);
   assert.match(aiErrorMessage({ code: 'NETWORK' }), /connection/i);
   assert.match(aiErrorMessage({ status: 400, message: 'Choose a JPEG, PNG, or WebP photo.' }), /HTTP 400/);
-  assert.match(aiErrorMessage({ status: 502, code: 'UPSTREAM', upstreamStatus: 429, message: 'The vision helper rejected that manifest scan.' }), /HTTP 502/);
-  assert.match(aiErrorMessage({ status: 502, code: 'UPSTREAM', upstreamStatus: 429, message: 'The vision helper rejected that manifest scan.' }), /upstream HTTP 429/);
+  assert.match(aiErrorMessage({ status: 502, code: 'UPSTREAM', upstreamStatus: 429, message: 'The scan helper rejected that manifest scan.' }), /HTTP 502/);
+  assert.match(aiErrorMessage({ status: 502, code: 'UPSTREAM', upstreamStatus: 429, message: 'The scan helper rejected that manifest scan.' }), /upstream HTTP 429/);
+  assert.match(aiErrorMessage({ code: 'NETWORK' }), /scan helper/i);
   assert.match(aiErrorMessage({ status: 504, code: 'TIMEOUT' }), /timed out/i);
 
   await assert.rejects(
@@ -418,7 +420,7 @@ await check('manifest scan retries transient timeout then succeeds', async () =>
         return {
           ok: false,
           status: 504,
-          json: async () => ({ code: 'TIMEOUT', error: 'Manifest scan timed out. The vision helper took too long. Retry this page.' })
+          json: async () => ({ code: 'TIMEOUT', error: 'Manifest scan timed out. The scan helper took too long. Retry this page.' })
         };
       }
       return {
@@ -432,6 +434,39 @@ await check('manifest scan retries transient timeout then succeeds', async () =>
   assert.equal(result.stops[0].customerName, 'Test Mart');
   assert.equal(isTransientScanError({ code: 'TIMEOUT' }), true);
   assert.equal(isTransientScanError({ code: 'UNREADABLE', status: 422 }), false);
+});
+
+await check('transient scan retries skip offline and hard upstream 4xx failures', async () => {
+  assert.equal(isTransientAiError({ code: 'OFFLINE' }), false);
+  assert.equal(isTransientAiError({ status: 502, code: 'UPSTREAM', upstreamStatus: 400 }), false);
+  assert.equal(isTransientAiError({ status: 502, code: 'UPSTREAM', upstreamStatus: 401 }), false);
+  assert.equal(isTransientAiError({ status: 502, code: 'UPSTREAM', upstreamStatus: 403 }), false);
+  assert.equal(isTransientAiError({ status: 408 }), true);
+  assert.equal(isTransientAiError({ status: 429 }), true);
+  assert.equal(isTransientAiError({ status: 503, code: 'UPSTREAM' }), true);
+  assert.equal(isTransientAiError({ code: 'TIMEOUT' }), true);
+  assert.equal(isTransientAiError({ status: 504, code: 'TIMEOUT' }), true);
+  assert.equal(isTransientAiError({ status: 502, code: 'UPSTREAM', upstreamStatus: 408 }), true);
+  assert.equal(isTransientAiError({ status: 502, code: 'UPSTREAM', upstreamStatus: 429 }), true);
+
+  let calls = 0;
+  await assert.rejects(
+    () => scanManifestPhoto('data:image/jpeg;base64,abc', {
+      retries: 2,
+      retryDelayMs: 1,
+      sleepImpl: async () => {},
+      fetchImpl: async () => {
+        calls += 1;
+        return {
+          ok: false,
+          status: 502,
+          json: async () => ({ code: 'UPSTREAM', error: 'The scan helper rejected that manifest scan.', upstreamStatus: 401 })
+        };
+      }
+    }),
+    (err) => err.status === 502 && err.upstreamStatus === 401
+  );
+  assert.equal(calls, 1);
 });
 
 await check('multi-page manifest stops merge in page order and keep failed pages retryable', () => {
@@ -2050,7 +2085,7 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.11\.1/);
+  assert.match(sw, /route-assistant-app-v2\.11\.2/);
   assert.match(sw, /src\/locationPin\.js/);
   assert.match(sw, /src\/manifestScan\.js/);
   assert.match(sw, /src\/stopNotes\.js/);

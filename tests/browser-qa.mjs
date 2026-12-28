@@ -1533,7 +1533,7 @@ try {
         await route.fulfill({
           status: 504,
           headers: cors,
-          body: JSON.stringify({ code: 'TIMEOUT', error: 'Manifest scan timed out. The vision helper took too long. Retry this page.' })
+          body: JSON.stringify({ code: 'TIMEOUT', error: 'Manifest scan timed out. The scan helper took too long. Retry this page.' })
         });
         return;
       }
@@ -1644,6 +1644,12 @@ try {
     /Page 1/.test(failCopy) && /Scanned/.test(failCopy) && /Page 2 of 2 failed/.test(failCopy) && /timed out/i.test(failCopy) && /Retry failed page/.test(failCopy) && /Import 1 scanned stop/.test(failCopy) && /0\/10/.test(routeAfterPartial),
     failCopy
   );
+  record(
+    'partial failure with no queued pages shows Retry without a duplicate Scan button',
+    (await page.locator('[data-action="retry-scan"]').count()) === 1 &&
+      (await page.locator('[data-action="scan-manifest-pages"]').count()) === 0 &&
+      !/Scan \d+ pages?/.test(failCopy)
+  );
 
   scanMock.failPages = new Set();
   await page.click('[data-action="retry-scan"]');
@@ -1652,6 +1658,36 @@ try {
   record(
     'retrying the failed page imports merged stops without dropping the successful page',
     /Alpha Mart/.test(afterRetry) && /Bravo Shop/.test(afterRetry)
+  );
+
+  scanMock.calls = [];
+  scanMock.successes = 0;
+  scanMock.failPages = new Set([2, 3, 4]);
+  scanMock.hold = null;
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const removeFailChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await removeFailChooser).setFiles([page1, page2]);
+  await page.click('[data-action="scan-manifest-pages"]');
+  await page.waitForSelector('[data-action="retry-scan"]', { timeout: 20000 });
+  await page.click('[data-action="remove-manifest-page"][data-index="1"]');
+  await page.waitForSelector('[data-action="import-scanned-stops"]');
+  const afterRemoveCopy = await page.locator('.sheet').innerText();
+  record(
+    'removing a failed page after partial success keeps the Import scanned stops button',
+    /Import 1 scanned stop/.test(afterRemoveCopy) &&
+      (await page.locator('[data-action="import-scanned-stops"]').count()) === 1 &&
+      (await page.locator('[data-action="retry-scan"]').count()) === 0 &&
+      (await page.locator('.scan-page').count()) === 1,
+    afterRemoveCopy
+  );
+  await page.click('[data-action="import-scanned-stops"]');
+  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 8000 });
+  const afterRemoveImport = await page.locator('#app-view').innerText();
+  record(
+    'Import scanned stops still works after the failed page is removed',
+    /Alpha Mart/.test(afterRemoveImport)
   );
 
   const overflowScan = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
