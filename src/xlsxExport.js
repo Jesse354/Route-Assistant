@@ -4,6 +4,7 @@
 import { STOP_STATUS_LABELS, sumDeliveredPieces, toNumOrNull } from './store.js';
 import { productLabel, stopNumberOf, customerNameOf, returnsEnabled } from './profile.js';
 import { computeDayDeliverySummary } from './pay.js';
+import { parseStopNoteDetails } from './stopNotes.js';
 
 function xmlEsc(v) {
   return String(v == null ? '' : v)
@@ -413,9 +414,53 @@ export function buildDailyXlsxBytes(day, state) {
   ]);
 }
 
+const PLAIN_NEGATIVE_NUMBER = /^-\d+(?:\.\d+)?$/;
+
+function escapeRegExp(value) {
+  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function accountNumberOf(stop) {
+  if (!stop || typeof stop !== 'object') return '';
+  const dedicated = String(stop.accountNumber || stop.account || '').trim();
+  if (dedicated) return dedicated;
+  const fromNotes = parseStopNoteDetails(stop).accountNumber;
+  if (fromNotes) return fromNotes;
+  return parseStopNoteDetails({ notes: stop.logNote || '' }).accountNumber || '';
+}
+
+function stripParsedAccount(text, account) {
+  let s = String(text || '');
+  if (!account) return s.trim();
+  const labeled = new RegExp('\\b(?:acct|account)\\s*(?:#|no\\.?|number)?\\s*[:#]?\\s*' + escapeRegExp(account) + '\\b', 'i');
+  s = s.replace(labeled, ' ');
+  return s
+    .replace(/\s*\|\s*\|\s*/g, ' | ')
+    .replace(/^\s*[|,;:\-]+\s*|\s*[|,;:\-]+\s*$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function csvNotesOf(stop) {
+  const account = accountNumberOf(stop);
+  const logNote = stripParsedAccount(stop && stop.logNote, account);
+  const notes = stripParsedAccount(stop && stop.notes, account);
+  return [logNote, notes].filter(Boolean).join(' | ');
+}
+
+function qtyOf(counts, id) {
+  return Math.max(0, Math.floor(Number(counts && counts[id]) || 0));
+}
+
+function bottleReturnsOf(stop) {
+  const n = toNumOrNull(stop && stop.bottleReturns);
+  return n == null ? 0 : Math.trunc(n);
+}
+
 export function csvCell(v) {
   let s = String(v == null ? '' : v);
-  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  // Plain signed decimals stay numeric so spreadsheet SUM() formulas keep working.
+  if (!PLAIN_NEGATIVE_NUMBER.test(s) && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
   return '"' + s.replace(/"/g, '""') + '"';
 }
 
@@ -430,7 +475,7 @@ export function buildDailyCsv(day, state) {
   const mode = profileOf(state).productDisplayMode || 'names';
   const stops = (day && Array.isArray(day.stops)) ? day.stops : [];
   const header = [
-    'Date', 'Stop Number', 'Customer Name', 'Address',
+    'Date', 'Stop Number', 'Account #', 'Customer Name', 'Address',
     ...(productsOn ? itemTypes.map((t) => productLabel(t, mode)) : []),
     ...(productsOn ? retItems.map((t) => productLabel(t, mode) + ' Returns') : []),
     ...(productsOn && returnsEnabled(itemTypes) ? ['Bottle Returns'] : []),
@@ -438,27 +483,33 @@ export function buildDailyCsv(day, state) {
     'Clock Time', 'Status', 'Notes'
   ];
   const rows = [header.map(csvCell).join(',')];
+  const productTotals = itemTypes.map(() => 0);
+  const returnTotals = retItems.map(() => 0);
+  let bottleReturnTotal = 0;
   for (const s of stops) {
     const counts = s.counts || {};
     const pieces = sumDeliveredPieces(counts, itemTypes);
+    if (productsOn) {
+      // Match computeDayDeliverySummary(): only delivered stops contribute to piece totals.
+      if (s.status === 'done') {
+        itemTypes.forEach((t, ti) => { productTotals[ti] += qtyOf(counts, t.id); });
+      }
+      retItems.forEach((t, ti) => { returnTotals[ti] += s.status === 'done' ? -qtyOf(counts, t.id) : 0; });
+      if (returnsEnabled(itemTypes)) bottleReturnTotal += bottleReturnsOf(s);
+    }
     const line = [
       csvCell((day && day.date) || ''),
       csvStopNumber(stopNumberOf(s)),
+      csvCell(accountNumberOf(s)),
       csvCell(customerNameOf(s)),
       csvCell(s.address || ''),
-      ...(productsOn ? itemTypes.map((t) => csvCell(Math.max(0, Math.floor(Number(counts[t.id]) || 0)))) : []),
-      ...(productsOn ? retItems.map((t) => {
-        const qty = Math.max(0, Math.floor(Number(counts[t.id]) || 0));
-        return csvCell(s.status === 'done' ? -qty : 0);
-      }) : []),
-      ...(productsOn && returnsEnabled(itemTypes) ? [csvCell((() => {
-        const n = toNumOrNull(s.bottleReturns);
-        return n == null ? 0 : Math.trunc(n);
-      })())] : []),
+      ...(productsOn ? itemTypes.map((t) => csvCell(qtyOf(counts, t.id))) : []),
+      ...(productsOn ? retItems.map((t) => csvCell(s.status === 'done' ? -qtyOf(counts, t.id) : 0)) : []),
+      ...(productsOn && returnsEnabled(itemTypes) ? [csvCell(bottleReturnsOf(s))] : []),
       ...(productsOn ? [csvCell(pieces)] : []),
       csvCell(fmtClock(s.statusAt)),
       csvCell(STOP_STATUS_LABELS[s.status] || s.status || 'Pending'),
-      csvCell([s.logNote, s.notes].filter(Boolean).join(' | '))
+      csvCell(csvNotesOf(s))
     ];
     rows.push(line.join(','));
   }
@@ -473,7 +524,18 @@ export function buildDailyCsv(day, state) {
   rows.push([csvCell('Delivered stops'), csvCell(summary.doneStops)].join(','));
   rows.push([csvCell('Attempted stops'), csvCell(summary.attemptedStops)].join(','));
   rows.push([csvCell('Skipped stops'), csvCell(summary.skippedStops)].join(','));
-  if (productsOn) rows.push([csvCell('Total pieces'), csvCell(summary.pieces)].join(','));
+  if (productsOn) {
+    rows.push([csvCell('Total pieces'), csvCell(summary.pieces)].join(','));
+    itemTypes.forEach((t, ti) => {
+      rows.push([csvCell(productLabel(t, mode)), csvCell(productTotals[ti])].join(','));
+    });
+    retItems.forEach((t, ti) => {
+      rows.push([csvCell(productLabel(t, mode) + ' Returns'), csvCell(returnTotals[ti])].join(','));
+    });
+    if (returnsEnabled(itemTypes)) {
+      rows.push([csvCell('Bottle Returns'), csvCell(bottleReturnTotal)].join(','));
+    }
+  }
   return rows.join('\r\n') + '\r\n';
 }
 
