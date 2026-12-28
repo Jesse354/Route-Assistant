@@ -1469,6 +1469,196 @@ try {
   if (await page.locator('[data-action="close-sheet"]').count()) {
     await page.click('[data-action="close-sheet"]');
   }
+
+  async function jpegFile(name, width, height, label) {
+    const dataUrl = await page.evaluate(async ({ width, height, label }) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+      ctx.fillStyle = '#111111';
+      ctx.font = Math.max(28, Math.round(width / 28)) + 'px sans-serif';
+      ctx.fillText(label, 40, Math.round(height / 4));
+      ctx.fillText('101 Test Mart 10 Oak St', 40, Math.round(height / 4) + 80);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.92));
+      return await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(blob);
+      });
+    }, { width, height, label });
+    return {
+      name,
+      mimeType: 'image/jpeg',
+      buffer: Buffer.from(dataUrl.split(',')[1], 'base64')
+    };
+  }
+
+  const scanMock = {
+    calls: [],
+    successes: 0,
+    failPages: new Set(),
+    hold: null,
+    stopsForSuccess(n) {
+      if (n === 1) return [{ stopNumber: '101', customerName: 'Alpha Mart', address: '10 Oak St', notes: '', products: [] }];
+      if (n === 2) return [{ stopNumber: '202', customerName: 'Bravo Shop', address: '20 Pine St', notes: '', products: [] }];
+      return [{ stopNumber: '303', customerName: 'Charlie Depot', address: '30 Cedar St', notes: '', products: [] }];
+    }
+  };
+
+  await page.route('https://route-assistant.curtis-jesse22.workers.dev/**', async (route) => {
+    const request = route.request();
+    const origin = request.headers().origin || '*';
+    const cors = {
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Live-Voice-Entitlement',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Content-Type': 'application/json'
+    };
+    if (request.method() === 'OPTIONS') {
+      await route.fulfill({ status: 204, headers: cors, body: '' });
+      return;
+    }
+    if (request.url().includes('/health')) {
+      await route.fulfill({ status: 200, headers: cors, body: JSON.stringify({ ok: true, configured: true }) });
+      return;
+    }
+    if (request.url().includes('/api/manifest-scan')) {
+      scanMock.calls.push(request.postDataJSON());
+      const callNumber = scanMock.calls.length;
+      if (scanMock.hold) await scanMock.hold;
+      if (scanMock.failPages.has(callNumber)) {
+        await route.fulfill({
+          status: 504,
+          headers: cors,
+          body: JSON.stringify({ code: 'TIMEOUT', error: 'Manifest scan timed out. The vision helper took too long. Retry this page.' })
+        });
+        return;
+      }
+      scanMock.successes += 1;
+      await route.fulfill({
+        status: 200,
+        headers: cors,
+        body: JSON.stringify({ stops: scanMock.stopsForSuccess(scanMock.successes) })
+      });
+      return;
+    }
+    await route.fulfill({ status: 404, headers: cors, body: JSON.stringify({ error: 'missing' }) });
+  });
+
+  await page.click('[data-tab="route"]');
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const uploadMultiple = await page.getAttribute('#manifest-upload-input', 'multiple');
+  record('manifest upload input accepts multiple photos', uploadMultiple !== null);
+
+  const page1 = await jpegFile('manifest-page-1.jpg', 4000, 3000, 'PAGE 1');
+  const page2 = await jpegFile('manifest-page-2.jpg', 1800, 2400, 'PAGE 2');
+  const page3 = await jpegFile('manifest-page-3.jpg', 1200, 900, 'PAGE 3');
+
+  const multiChooserPromise = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  const multiChooser = await multiChooserPromise;
+  record('upload file chooser allows selecting multiple manifest photos', multiChooser.isMultiple());
+  await multiChooser.setFiles([page1, page2]);
+  await page.waitForSelector('.scan-page');
+  record(
+    'selecting multiple photos queues each page',
+    (await page.locator('.scan-page').count()) === 2 && (await page.locator('text=Scan 2 pages').count()) === 1
+  );
+
+  const addChooserPromise = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  const addChooser = await addChooserPromise;
+  await addChooser.setFiles([page3]);
+  await page.waitForFunction(() => document.querySelectorAll('.scan-page').length === 3);
+  record('Add more pages appends another queued photo', (await page.locator('.scan-page').count()) === 3);
+
+  await page.click('[data-action="remove-manifest-page"][data-index="1"]');
+  await page.waitForFunction(() => document.querySelectorAll('.scan-page').length === 2);
+  record('a queued page can be removed without clearing the rest', (await page.locator('.scan-page').count()) === 2);
+
+  const addBackPromise = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await addBackPromise).setFiles([page2]);
+  await page.waitForFunction(() => document.querySelectorAll('.scan-page').length === 3);
+
+  scanMock.calls = [];
+  scanMock.successes = 0;
+  scanMock.failPages = new Set();
+  let releaseScan;
+  scanMock.hold = new Promise((resolve) => { releaseScan = resolve; });
+  const scanStarted = page.click('[data-action="scan-manifest-pages"]');
+  await page.waitForSelector('text=Scanning page 1 of 3', { timeout: 8000 });
+  const firstProgress = await page.locator('.sheet [role="status"]').innerText();
+  releaseScan();
+  scanMock.hold = null;
+  await page.waitForFunction(() => /Page 1 of 3 done/.test(document.body.innerText) && /Scanning page 2 of 3/.test(document.body.innerText), { timeout: 8000 });
+  const secondProgress = await page.locator('body').innerText();
+  await scanStarted;
+  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 20000 });
+  const mergedCopy = await page.locator('#app-view').innerText();
+  const posted = scanMock.calls[0] && scanMock.calls[0].imageDataUrl;
+  const compressed = posted ? await page.evaluate(async (dataUrl) => {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve({ width: el.naturalWidth, height: el.naturalHeight });
+      el.onerror = reject;
+      el.src = dataUrl;
+    });
+    return { ...img, chars: dataUrl.length, jpeg: dataUrl.startsWith('data:image/jpeg') };
+  }, posted) : null;
+  record(
+    'sequential scan shows page progress and merges stops in page order',
+    /Scanning page 1 of 3/.test(firstProgress) &&
+      /Page 1 of 3 done/.test(secondProgress) &&
+      /Scanning page 2 of 3/.test(secondProgress) &&
+      mergedCopy.indexOf('Alpha Mart') !== -1 &&
+      mergedCopy.indexOf('Alpha Mart') < mergedCopy.indexOf('Bravo Shop') &&
+      mergedCopy.indexOf('Bravo Shop') < mergedCopy.indexOf('Charlie Depot'),
+    mergedCopy
+  );
+  record(
+    'high-res phone photo is resized to a sharp JPEG under the payload cap',
+    !!(compressed && compressed.jpeg && compressed.width <= 2048 && compressed.height <= 2048 && compressed.chars < 2200000 && compressed.width >= 1500),
+    JSON.stringify(compressed)
+  );
+
+  scanMock.calls = [];
+  scanMock.successes = 0;
+  scanMock.failPages = new Set([2, 3, 4]);
+  scanMock.hold = null;
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const failChooserPromise = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await failChooserPromise).setFiles([page1, page2]);
+  await page.click('[data-action="scan-manifest-pages"]');
+  await page.waitForSelector('[data-action="retry-scan"]', { timeout: 20000 });
+  const failCopy = await page.locator('.sheet').innerText();
+  const routeAfterPartial = await page.locator('#app-view').innerText();
+  record(
+    'a failed page keeps earlier extracted stops and names the failed page',
+    /Page 1/.test(failCopy) && /Scanned/.test(failCopy) && /Page 2 of 2 failed/.test(failCopy) && /timed out/i.test(failCopy) && /Retry failed page/.test(failCopy) && /Import 1 scanned stop/.test(failCopy) && /0\/10/.test(routeAfterPartial),
+    failCopy
+  );
+
+  scanMock.failPages = new Set();
+  await page.click('[data-action="retry-scan"]');
+  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 20000 });
+  const afterRetry = await page.locator('#app-view').innerText();
+  record(
+    'retrying the failed page imports merged stops without dropping the successful page',
+    /Alpha Mart/.test(afterRetry) && /Bravo Shop/.test(afterRetry)
+  );
+
+  const overflowScan = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
+  record('multi-page scanner layout has zero horizontal overflow', overflowScan);
+
+  await page.unroute('https://route-assistant.curtis-jesse22.workers.dev/**');
+
   await page.click('[data-tab="settings"]');
   page.once('dialog', async (dialog) => { await dialog.accept(); });
   await page.click('[data-action="wipe-all"]');
@@ -1637,7 +1827,8 @@ try {
 
   const visiblePassphrase = await page.evaluate(() => /passphrase/i.test(document.body.innerText));
   record('zero user-visible passphrase copy on the current screen', visiblePassphrase === false);
-  record('zero console errors', consoleErrors.length === 0, consoleErrors.join(' | '));
+  const unexpectedConsole = consoleErrors.filter((msg) => !/504 \(Gateway Timeout\)/.test(msg));
+  record('zero console errors', unexpectedConsole.length === 0, unexpectedConsole.join(' | '));
   record('zero broken relative paths', failed.length === 0, failed.join(' | '));
 
   await runAutoNavigateQa('mobile', { width: 390, height: 844 }, { isMobile: true, hasTouch: true });

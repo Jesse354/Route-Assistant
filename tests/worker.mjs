@@ -48,8 +48,18 @@ await check('CORS allows localhost and rejects unknown origins', async () => {
   assert.equal(capacitorAndroid.headers.get('Access-Control-Allow-Origin'), 'https://localhost');
   const capacitorIos = await worker.fetch(req('/health', { origin: 'capacitor://localhost' }), {});
   assert.equal(capacitorIos.headers.get('Access-Control-Allow-Origin'), 'capacitor://localhost');
+  const androidScan = await worker.fetch(req('/api/manifest-scan', { method: 'OPTIONS', origin: 'https://localhost' }), {});
+  assert.equal(androidScan.status, 204);
+  assert.equal(androidScan.headers.get('Access-Control-Allow-Origin'), 'https://localhost');
+  const iosScan = await worker.fetch(req('/api/manifest-scan', { method: 'OPTIONS', origin: 'capacitor://localhost' }), {});
+  assert.equal(iosScan.status, 204);
+  assert.equal(iosScan.headers.get('Access-Control-Allow-Origin'), 'capacitor://localhost');
+  const httpLocal = await worker.fetch(req('/api/manifest-scan', { method: 'OPTIONS', origin: 'http://localhost' }), {});
+  assert.equal(httpLocal.headers.get('Access-Control-Allow-Origin'), 'http://localhost');
   const blocked = await worker.fetch(req('/health', { origin: 'https://evil.example' }), {});
   assert.equal(blocked.headers.get('Access-Control-Allow-Origin'), null);
+  const blockedLocal = await worker.fetch(req('/health', { origin: 'https://localhost.evil.example' }), {});
+  assert.equal(blockedLocal.headers.get('Access-Control-Allow-Origin'), null);
 });
 
 await check('CORS allows the Grok app origin and rejects lookalikes', async () => {
@@ -253,6 +263,95 @@ await check('manifest-scan rejects non-image payloads', async () => {
     body: { imageDataUrl: 'not-an-image' }
   }), { XAI_API_KEY: 'test-key-not-real' });
   assert.equal(res.status, 400);
+});
+
+await check('manifest-scan uses a long vision timeout and high-detail image payload', async () => {
+  const original = globalThis.fetch;
+  let sawDetail = '';
+  let sawMaxTokens = 0;
+  globalThis.fetch = async (_url, opts) => {
+    const payload = JSON.parse(opts.body);
+    const image = payload.messages[1].content.find((part) => part.type === 'image_url');
+    sawDetail = image && image.image_url && image.image_url.detail;
+    sawMaxTokens = payload.max_tokens;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({
+          stops: [{ stopNumber: '101', customerName: 'Test Mart', address: '10 Oak St', notes: '', products: [] }]
+        }) } }]
+      })
+    };
+  };
+  try {
+    const res = await worker.fetch(req('/api/manifest-scan', {
+      method: 'POST',
+      origin: 'https://localhost',
+      body: { imageDataUrl: 'data:image/jpeg;base64,abc' }
+    }), { XAI_API_KEY: 'test-key-not-real' });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://localhost');
+    assert.equal(sawDetail, 'high');
+    assert.equal(sawMaxTokens >= 2000, true);
+    const data = await res.json();
+    assert.equal(data.stops[0].stopNumber, '101');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('manifest-scan timeout and upstream 4xx/5xx stay distinguishable', async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = (_url, opts) => new Promise((_, reject) => {
+    opts.signal.addEventListener('abort', () => {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      reject(err);
+    });
+  });
+  try {
+    const timed = await worker.fetch(req('/api/manifest-scan', {
+      method: 'POST',
+      body: { imageDataUrl: 'data:image/jpeg;base64,abc' }
+    }), { XAI_API_KEY: 'test-key-not-real', XAI_VISION_TIMEOUT_MS: 40 });
+    assert.equal(timed.status, 504);
+    const timedBody = await timed.json();
+    assert.equal(timedBody.code, 'TIMEOUT');
+    assert.match(timedBody.error, /timed out/i);
+
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 429,
+      json: async () => ({ error: 'rate-secret' })
+    });
+    const rejected = await worker.fetch(req('/api/manifest-scan', {
+      method: 'POST',
+      body: { imageDataUrl: 'data:image/jpeg;base64,abc' }
+    }), { XAI_API_KEY: 'test-key-not-real' });
+    assert.equal(rejected.status, 502);
+    const rejectedBody = await rejected.json();
+    assert.equal(rejectedBody.code, 'UPSTREAM');
+    assert.equal(rejectedBody.upstreamStatus, 429);
+    assert.match(rejectedBody.error, /rejected/i);
+    assert.equal(JSON.stringify(rejectedBody).includes('rate-secret'), false);
+
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 503,
+      json: async () => ({ error: 'upstream-down' })
+    });
+    const down = await worker.fetch(req('/api/manifest-scan', {
+      method: 'POST',
+      body: { imageDataUrl: 'data:image/jpeg;base64,abc' }
+    }), { XAI_API_KEY: 'test-key-not-real' });
+    assert.equal(down.status, 502);
+    const downBody = await down.json();
+    assert.equal(downBody.upstreamStatus, 503);
+    assert.match(downBody.error, /server error/i);
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 function b64url(bytes) {

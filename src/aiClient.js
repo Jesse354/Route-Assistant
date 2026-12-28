@@ -3,6 +3,8 @@
 
 export const AI_PROXY_BASE = 'https://route-assistant.curtis-jesse22.workers.dev';
 export const AI_TIMEOUT_MS = 30000;
+export const MANIFEST_SCAN_TIMEOUT_MS = 90000;
+export const MANIFEST_SCAN_RETRIES = 2;
 export const AI_UNCONFIGURED_MESSAGE =
   'Voice memo and manifest scan will turn on once the server key is added. Everything else works offline.';
 
@@ -15,15 +17,53 @@ export function abortAiRequest() {
   }
 }
 
+function isOffline() {
+  try {
+    return typeof navigator !== 'undefined' && navigator.onLine === false;
+  } catch (_) {
+    return false;
+  }
+}
+
 export function aiErrorMessage(err) {
   if (!err) return 'The AI helper could not finish that request. Try again, or log the stop by hand.';
-  if (err.code === 'UNCONFIGURED' || err.status === 503) return AI_UNCONFIGURED_MESSAGE;
-  if (err.name === 'AbortError' || err.code === 'TIMEOUT') {
-    return err.code === 'CANCELED'
-      ? 'Canceled.'
-      : 'That request timed out. Check your connection and try again.';
+  if (err.code === 'UNCONFIGURED' || (err.status === 503 && err.code !== 'UPSTREAM')) return AI_UNCONFIGURED_MESSAGE;
+  if (err.code === 'CANCELED') return 'Canceled.';
+  if (err.code === 'TIMEOUT' || err.status === 504 || (err.name === 'AbortError' && err.code !== 'CANCELED')) {
+    return 'That request timed out. The AI helper took too long to respond. Try again.';
+  }
+  if (err.code === 'OFFLINE' || isOffline()) {
+    return 'You appear to be offline. Reconnect and try again.';
+  }
+  if (err.code === 'NETWORK') {
+    return 'Could not reach the AI helper. Check your connection and try again.';
+  }
+  const status = Number(err.status);
+  const upstream = Number(err.upstreamStatus);
+  if (status === 400 || status === 413 || status === 415 || status === 422) {
+    return (err.message ? String(err.message) : 'The AI helper rejected that request.') + ' (HTTP ' + status + ')';
+  }
+  if (status >= 400 && status < 500) {
+    return (err.message ? String(err.message) : 'The AI helper rejected that request.') + ' (HTTP ' + status + ')';
+  }
+  if (status >= 500) {
+    const extra = Number.isInteger(upstream) ? ', upstream HTTP ' + upstream : '';
+    return (err.message ? String(err.message) : 'The AI helper had a server error.') + ' (HTTP ' + status + extra + ')';
   }
   return err.message ? String(err.message) : 'The AI helper could not finish that request. Try again, or log the stop by hand.';
+}
+
+function sleep(ms, sleepImpl) {
+  if (typeof sleepImpl === 'function') return sleepImpl(ms);
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientAiError(err) {
+  if (!err) return false;
+  if (err.code === 'CANCELED' || err.code === 'UNCONFIGURED' || err.code === 'UNREADABLE') return false;
+  if (err.code === 'TIMEOUT' || err.code === 'NETWORK' || err.code === 'OFFLINE') return true;
+  const status = Number(err.status);
+  return status === 408 || status === 429 || status === 502 || status === 504;
 }
 
 async function requestJson(path, { method = 'GET', body = null, timeoutMs = AI_TIMEOUT_MS, fetchImpl = fetch } = {}) {
@@ -46,12 +86,19 @@ async function requestJson(path, { method = 'GET', body = null, timeoutMs = AI_T
     });
   } catch (err) {
     if ((err && err.name === 'AbortError') || timedOut) {
-      const abortErr = new Error(timedOut ? 'That request timed out. Check your connection and try again.' : 'Canceled.');
+      const abortErr = new Error(timedOut
+        ? 'That request timed out. The AI helper took too long to respond. Try again.'
+        : 'Canceled.');
       abortErr.name = 'AbortError';
       abortErr.code = timedOut ? 'TIMEOUT' : 'CANCELED';
       throw abortErr;
     }
-    throw new Error('Could not reach the AI helper. Check your connection and try again.');
+    const offline = isOffline();
+    const netErr = new Error(offline
+      ? 'You appear to be offline. Reconnect and try again.'
+      : 'Could not reach the AI helper. Check your connection and try again.');
+    netErr.code = offline ? 'OFFLINE' : 'NETWORK';
+    throw netErr;
   } finally {
     clearTimeout(timer);
     if (activeController === controller) activeController = null;
@@ -64,23 +111,35 @@ async function requestJson(path, { method = 'GET', body = null, timeoutMs = AI_T
     data = null;
   }
 
-  if (resp.status === 503 || (data && data.code === 'UNCONFIGURED')) {
+  if (resp.status === 503 && !(data && data.code === 'UPSTREAM')) {
     const err = new Error(AI_UNCONFIGURED_MESSAGE);
-    err.code = 'UNCONFIGURED';
+    err.code = (data && data.code) || 'UNCONFIGURED';
     err.status = 503;
     throw err;
   }
+  if (data && data.code === 'UNCONFIGURED') {
+    const err = new Error(AI_UNCONFIGURED_MESSAGE);
+    err.code = 'UNCONFIGURED';
+    err.status = resp.status || 503;
+    throw err;
+  }
   if (!resp.ok) {
-    const err = new Error((data && (data.error || data.detail)) || 'The AI helper could not finish that request.');
+    const timeout = resp.status === 504 || (data && data.code === 'TIMEOUT');
+    const err = new Error(
+      timeout
+        ? ((data && data.error) || 'That request timed out. The AI helper took too long to respond. Try again.')
+        : ((data && (data.error || data.detail)) || 'The AI helper could not finish that request.')
+    );
     err.status = resp.status;
-    err.code = data && data.code;
+    err.code = timeout ? 'TIMEOUT' : (data && data.code);
+    if (data && Number.isInteger(data.upstreamStatus)) err.upstreamStatus = data.upstreamStatus;
     throw err;
   }
   return data || {};
 }
 
 export async function fetchAiHealth(opts = {}) {
-  return requestJson('/health', { method: 'GET', ...opts });
+  return requestJson('/health', { method: 'GET', timeoutMs: 15000, ...opts });
 }
 
 export async function parseVoiceMemo(payload, opts = {}) {
@@ -88,12 +147,33 @@ export async function parseVoiceMemo(payload, opts = {}) {
 }
 
 export async function scanManifestPhoto(imageDataUrl, opts = {}) {
-  const { itemTypes, useProductSpecifics, productDisplayMode, ...rest } = opts;
-  return requestJson('/api/manifest-scan', {
-    method: 'POST',
-    body: { imageDataUrl, itemTypes, useProductSpecifics, productDisplayMode },
+  const {
+    itemTypes,
+    useProductSpecifics,
+    productDisplayMode,
+    retries = MANIFEST_SCAN_RETRIES,
+    retryDelayMs = 800,
+    sleepImpl,
+    timeoutMs = MANIFEST_SCAN_TIMEOUT_MS,
     ...rest
-  });
+  } = opts;
+  const attempts = Math.max(0, Number(retries) || 0) + 1;
+  let lastErr = null;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      return await requestJson('/api/manifest-scan', {
+        method: 'POST',
+        body: { imageDataUrl, itemTypes, useProductSpecifics, productDisplayMode },
+        timeoutMs,
+        ...rest
+      });
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientAiError(err) || attempt === attempts - 1) throw err;
+      await sleep(retryDelayMs * Math.pow(2, attempt), sleepImpl);
+    }
+  }
+  throw lastErr;
 }
 
 export function validateImageDataUrl(value) {
