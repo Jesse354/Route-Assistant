@@ -146,7 +146,116 @@ async function createCulliganAccount(p, username = 'culliganqa') {
   await p.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
 }
 
+async function attachPageGuards(p, errors, fails) {
+  p.on('console', (msg) => {
+    if (msg.type() === 'error') errors.push(msg.text());
+  });
+  p.on('pageerror', (err) => errors.push(String(err)));
+  p.on('requestfailed', (req) => fails.push(req.url() + ' ' + req.failure()?.errorText));
+  p.on('response', (res) => {
+    if (res.status() >= 400 && res.url().startsWith(base.slice(0, -1))) fails.push(res.status() + ' ' + res.url());
+  });
+}
+
+async function runBypassEnabledViewport(label, viewport, extras = {}) {
+  const errors = [];
+  const fails = [];
+  const ctx = await browser.newContext({
+    viewport,
+    acceptDownloads: true,
+    ...extras
+  });
+  const p = await ctx.newPage();
+  attachPageGuards(p, errors, fails);
+  await p.goto(base, { waitUntil: 'networkidle' });
+  await p.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
+  const body = await p.locator('body').innerText();
+  const authCount = await p.locator('#auth-root').innerText();
+  record(
+    label + ' bypass opens Field Test workspace with no login gate',
+    (await p.locator('[data-action="auth-signin"]').count()) === 0 &&
+      (await p.locator('[data-action="auth-mode"]').count()) === 0 &&
+      !/Sign In|Create Account|Client Admin|Admin Unlock/i.test(authCount) &&
+      /Field Test/.test(await p.locator('#topbar-app-name').innerText()) &&
+      (await p.locator('[data-action="load-sample"]').count()) === 1,
+    body.slice(0, 180)
+  );
+  record(label + ' bypass hides Log out and Lock controls',
+    (await p.locator('#logout-btn').isHidden()) && (await p.locator('#lock-now-btn').isHidden())
+  );
+  await p.click('[data-action="load-sample"]');
+  await p.waitForSelector('.stop');
+  await p.click('[data-tab="settings"]');
+  await p.waitForSelector('#preferred-nav-app');
+  const settingsCopy = await p.locator('#app-view').innerText();
+  record(
+    label + ' bypass settings hide Sign out, Lock Now, PIN, Team / Admins, and Client Admin',
+    (await p.locator('[data-action="logout"]:visible').count()) === 0 &&
+      (await p.locator('[data-action="lock-now"]:visible').count()) === 0 &&
+      (await p.locator('[data-action="set-pin"]').count()) === 0 &&
+      (await p.locator('[data-action="team-add"]').count()) === 0 &&
+      !/Team \/ Admins|Admin audit log|Admin Unlock/i.test(settingsCopy) &&
+      /Local Test Mode/.test(settingsCopy),
+    settingsCopy.slice(0, 220)
+  );
+  await p.selectOption('#preferred-nav-app', 'google_maps');
+  await p.locator('.stop, [data-action="load-sample"]').first().waitFor({ timeout: 5000 }).catch(() => {});
+  await p.click('[data-tab="route"]');
+  await p.waitForSelector('.stop');
+  const notesBtn = p.locator('[data-action="edit-stop"]').first();
+  if (await notesBtn.count()) {
+    await notesBtn.click();
+    await p.waitForSelector('#f-notes');
+    await p.fill('#f-notes', 'Field test note');
+    await p.click('[data-action="save-stop"]');
+  }
+  await p.evaluate(() => {
+    document.dispatchEvent(new Event('ra-qa-expire-autolock'));
+  });
+  await p.waitForTimeout(200);
+  record(
+    label + ' bypass auto-lock does not open a login or lock screen',
+    (await p.locator('.lock-screen').count()) === 0 &&
+      (await p.locator('[data-action="auth-signin"]').count()) === 0 &&
+      (await p.locator('.stop').count()) > 0
+  );
+  await p.reload({ waitUntil: 'networkidle' });
+  await p.waitForSelector('.stop', { timeout: 15000 });
+  await p.click('[data-tab="settings"]');
+  await p.waitForSelector('#preferred-nav-app');
+  record(
+    label + ' bypass reloads stops, notes, and Preferred Navigation App',
+    (await p.inputValue('#preferred-nav-app')) === 'google_maps'
+  );
+  await p.click('[data-tab="route"]');
+  const routeCopy = await p.locator('#app-view').innerText();
+  record(label + ' bypass persisted sample stops and notes', /Oak St Bakery/.test(routeCopy) && /Field test note/.test(routeCopy), routeCopy.slice(0, 160));
+  record(label + ' bypass default plan hides Start Live Voice', (await p.locator('[data-action="live-voice-start"]').count()) === 0);
+  await p.click('[data-action="scan-manifest"]');
+  await p.waitForTimeout(400);
+  const scanCopy = await p.locator('body').innerText();
+  record(
+    label + ' bypass manifest scan degrades cleanly without an account entitlement',
+    /Take Photo|Upload Photo|manifest|AI voice|server key|offline/i.test(scanCopy)
+  );
+  await p.keyboard.press('Escape').catch(() => {});
+  const closeSheet = p.locator('[data-action="close-sheet"]');
+  if (await closeSheet.count()) await closeSheet.first().click().catch(() => {});
+  const overflow = await p.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
+  record(label + ' bypass has zero horizontal overflow', overflow);
+  record(label + ' bypass has zero console errors', errors.length === 0, errors.join(' | '));
+  record(label + ' bypass has zero broken relative paths', fails.length === 0, fails.join(' | '));
+  await p.screenshot({ path: '/opt/cursor/artifacts/' + label.replace(/\s+/g, '_') + '_bypass_workspace.png', fullPage: true });
+  await ctx.close();
+}
+
 try {
+  await runBypassEnabledViewport('mobile', { width: 390, height: 844 }, { isMobile: true, hasTouch: true });
+  await runBypassEnabledViewport('desktop', { width: 1280, height: 800 });
+
+  await context.addInitScript(() => {
+    globalThis.__RA_ACCOUNT_BYPASS__ = false;
+  });
   await page.goto(base, { waitUntil: 'networkidle' });
   await page.waitForSelector('#auth-root');
   const signInVisible = await page.locator('text=Sign In').count();
@@ -367,14 +476,26 @@ try {
   await installLiveVoiceMock(page);
   await startBtn.click();
   await page.waitForSelector('#live-voice-bar:not([hidden])');
+  await page.waitForFunction(() => {
+    const quiet = document.querySelector('[data-action="live-voice-quiet"]');
+    const end = document.querySelector('[data-action="live-voice-end"]');
+    return !!(quiet && end && quiet.getBoundingClientRect().height >= 52 && end.getBoundingClientRect().height >= 52);
+  });
   const listening = await page.locator('#live-voice-bar').innerText();
-  const quietBox = await page.locator('[data-action="live-voice-quiet"]').boundingBox();
-  const endBox = await page.locator('[data-action="live-voice-end"]').boundingBox();
+  const liveVoiceSizes = await page.evaluate(() => {
+    const quiet = document.querySelector('[data-action="live-voice-quiet"]');
+    const end = document.querySelector('[data-action="live-voice-end"]');
+    return {
+      quiet: quiet ? quiet.getBoundingClientRect().height : 0,
+      end: end ? end.getBoundingClientRect().height : 0
+    };
+  });
   record(
     'Start Live Voice shows Listening with Quiet and End Call thumb controls',
-    /Listening/.test(listening) && quietBox && endBox && quietBox.height >= 52 && endBox.height >= 52,
-    listening
+    /Listening/.test(listening) && liveVoiceSizes.quiet >= 52 && liveVoiceSizes.end >= 52,
+    listening + ' quiet=' + liveVoiceSizes.quiet + ' end=' + liveVoiceSizes.end
   );
+  await page.waitForFunction(() => /Talking to a customer/.test((document.querySelector('#quiet-mode-hint') || {}).innerText || ''));
   const firstHint = await page.locator('#quiet-mode-hint').innerText();
   const localHintSpoken = await page.evaluate(() => window.__qaSpokenHint === true);
   record(
@@ -1069,6 +1190,9 @@ try {
   record('zero broken relative paths', failed.length === 0, failed.join(' | '));
 
   const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
+  await desktop.addInitScript(() => {
+    globalThis.__RA_ACCOUNT_BYPASS__ = false;
+  });
   const desk = await desktop.newPage();
   await desk.goto(base, { waitUntil: 'networkidle' });
   await desk.click('[data-action="auth-mode"][data-mode="create"]');

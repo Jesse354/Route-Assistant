@@ -65,6 +65,7 @@ import {
   buildNavigationUrl,
   navigationAnchorAttrs
 } from './navigation.js';
+import { isAccountBypassEnabled } from './config.js';
 
 const TABS = ['route', 'history', 'reminders', 'settings'];
 let currentTab = 'route';
@@ -269,7 +270,14 @@ function renderLockScreen() {
     root.innerHTML = '';
     document.body.classList.remove('app-locked');
     const lockBtn = $('#lock-now-btn');
-    if (lockBtn) lockBtn.hidden = Store.needsLogin();
+    if (lockBtn) lockBtn.hidden = Store.needsLogin() || Store.isLocalTestSession();
+    return;
+  }
+  if (Store.isLocalTestSession()) {
+    root.innerHTML = '';
+    document.body.classList.remove('app-locked');
+    const lockBtn = $('#lock-now-btn');
+    if (lockBtn) lockBtn.hidden = true;
     return;
   }
   document.body.classList.add('app-locked');
@@ -362,7 +370,9 @@ function setChromeVisible(on) {
   const logoutBtn = $('#logout-btn');
   if (nav) nav.hidden = !on;
   if (fab) fab.hidden = !on || Store.isLocked();
-  if (logoutBtn) logoutBtn.hidden = !on;
+  if (logoutBtn) logoutBtn.hidden = !on || Store.isLocalTestSession();
+  const lockBtn = $('#lock-now-btn');
+  if (lockBtn) lockBtn.hidden = !on || Store.needsLogin() || Store.isLocalTestSession();
   if (!on) {
     const bar = $('#live-voice-bar');
     if (bar) { bar.hidden = true; bar.innerHTML = ''; }
@@ -480,9 +490,16 @@ function renderSetupSteps() {
 function render() {
   paintStaticIcons();
   renderLockScreen();
-  if (Store.needsLogin()) {
+  if (Store.needsLogin() && !isAccountBypassEnabled()) {
     $('#lock-root').innerHTML = '';
     renderAuthScreen();
+    return;
+  }
+  if (Store.needsLogin() && isAccountBypassEnabled()) {
+    $('#lock-root').innerHTML = '';
+    const authRoot = $('#auth-root');
+    if (authRoot) authRoot.innerHTML = '';
+    view().innerHTML = '<div class="card"><p class="muted">Local Test Mode could not open this session. Reload the app to try again.</p></div>';
     return;
   }
   document.body.classList.remove('auth-open');
@@ -494,7 +511,7 @@ function render() {
     setChromeVisible(false);
     return;
   }
-  if (Store.mustChangePassphrase()) {
+  if (Store.mustChangePassphrase() && !Store.isLocalTestSession()) {
     view().innerHTML = '<div class="card"><h2>Set a new password</h2>' +
       '<p class="muted small">An admin reset this account. Choose a new password of at least 8 characters. Your encrypted stops stay intact.</p>' +
       '<label for="temp-pass">Temporary password</label><input id="temp-pass" type="password" autocomplete="current-password" />' +
@@ -836,7 +853,7 @@ function renderSettings() {
   const s = state().settings;
   const p = profile();
   let html = '<div class="card"><h2>Client profile</h2>' +
-    '<p class="muted small">Signed in to this client profile only.</p>' +
+    '<p class="muted small">' + (Store.isLocalTestSession() ? 'Local Test Mode keeps this Field Test session on this device only.' : 'Signed in to this client profile only.') + '</p>' +
     '<label for="client-name">Client name</label><input id="client-name" value="' + esc(p.clientName || '') + '" />' +
     (p.isTestProfile ? '<p class="notice">This is a testing profile for Monday route checks. It is not an official corporate account.</p>' : '') +
     '<label class="check-row"><input type="checkbox" id="use-products"' + (p.useProductSpecifics ? ' checked' : '') + ' /> Track product specifics</label>' +
@@ -874,13 +891,26 @@ function renderSettings() {
 
   const billingPlan = normalizeBillingPlan(billingDraft || s.billingPlan);
   const canEditBilling = Store.isAdmin();
-  html += '<div class="card" id="billing-schedule"><h2>Billing Schedule</h2>' +
-    billingScheduleHtml(billingPlan, { prefix: '', editable: canEditBilling }) +
-    (canEditBilling
-      ? '<button class="btn ghost sm mt-8" data-action="save-billing">Save billing plan</button>'
-      : '<p class="muted small">Client admins can change the billing plan.</p>') +
-    '</div>';
+  if (!Store.isLocalTestSession()) {
+    html += '<div class="card" id="billing-schedule"><h2>Billing Schedule</h2>' +
+      billingScheduleHtml(billingPlan, { prefix: '', editable: canEditBilling }) +
+      (canEditBilling
+        ? '<button class="btn ghost sm mt-8" data-action="save-billing">Save billing plan</button>'
+        : '<p class="muted small">Client admins can change the billing plan.</p>') +
+      '</div>';
+  } else {
+    html += '<div class="card" id="billing-schedule"><h2>Billing Schedule</h2>' +
+      '<p class="muted small">Local Test Mode uses the default on-device plan. Manifests, stop logging, navigation, and offline tools stay available. Live Voice stays off unless a paid entitlement is configured after accounts are restored.</p>' +
+      '</div>';
+  }
 
+  if (Store.isLocalTestSession()) {
+    html += '<div class="card"><h2>Security</h2>' +
+      '<p class="muted small">Local Test Mode is on. This session stays on this device with no login, password, or account setup. The app stays unlocked for the field test.</p>' +
+      '<label class="check-row"><input type="checkbox" id="privacy-blur"' + (s.security.privacyBlur !== false ? ' checked' : '') + ' /> Privacy blur when the app is in the background</label>' +
+      '<button class="btn ghost sm mt-8" data-action="save-security">Save security</button>' +
+    '</div>';
+  } else {
   html += '<div class="card"><h2>Security</h2>' +
     '<p class="muted small">This client\'s route data is encrypted with its own key. Account passwords require at least 8 characters. Brief switches to Maps keep you signed in; auto-lock waits for the timeout below. Privacy blur still hides route data immediately in the app switcher.</p>' +
     '<p class="muted small">' + (Store.hasPin() ? 'PIN lock is on.' : 'PIN lock is off.') + '</p>' +
@@ -898,6 +928,7 @@ function renderSettings() {
     '<button class="btn ghost block mt-8" data-action="lock-now">Lock Now</button>' +
     '<button class="btn ghost block mt-8" data-action="logout">Sign out</button>' +
   '</div>';
+  }
   if (Store.isAdmin()) {
     html += '<div class="card"><h2>Team / Admins</h2>' +
       '<p class="muted small">Admins can add drivers or additional admins for this client only. Each client must keep at least one admin.</p>';
@@ -1144,6 +1175,7 @@ function clearSessionBuffers() {
 }
 
 function logoutNow() {
+  if (Store.isLocalTestSession() || isAccountBypassEnabled()) return;
   clearSessionBuffers();
   Store.logout();
   currentTab = 'route';
@@ -1829,6 +1861,7 @@ function currentAutoLockMinutes() {
 }
 
 function lockNow() {
+  if (Store.isLocalTestSession() || isAccountBypassEnabled()) return;
   clearSessionBuffers();
   Store.lockSession();
   pinBuffer = '';
@@ -1838,6 +1871,7 @@ function lockNow() {
 }
 
 function maybeLockIfTimeoutExpired() {
+  if (Store.isLocalTestSession() || isAccountBypassEnabled()) return false;
   if (Store.needsLogin() || Store.isLocked()) return false;
   if (!autoLockDue({
     now: Date.now(),
@@ -2110,7 +2144,7 @@ async function handleAuthAction(a, el) {
 
 document.addEventListener('click', async (e) => {
   bumpActivity();
-  if (Store.needsLogin()) {
+  if (Store.needsLogin() && !isAccountBypassEnabled()) {
     const el = e.target.closest('[data-action]');
     if (el) await handleAuthAction(el.dataset.action, el);
     return;
@@ -2612,8 +2646,8 @@ document.addEventListener('click', async (e) => {
   }
   if (a === 'save-security') {
     Store.update((st) => {
-      st.settings.security.autoLockMinutes = normalizeAutoLockMinutes($('#auto-lock').value);
-      st.settings.security.privacyBlur = $('#privacy-blur').checked;
+      if ($('#auto-lock')) st.settings.security.autoLockMinutes = normalizeAutoLockMinutes($('#auto-lock').value);
+      if ($('#privacy-blur')) st.settings.security.privacyBlur = $('#privacy-blur').checked;
     });
     toast('Security settings saved');
     return;
@@ -2684,7 +2718,7 @@ document.addEventListener('click', async (e) => {
 
 document.addEventListener('change', (e) => {
   bumpActivity();
-  if (Store.needsLogin()) {
+  if (Store.needsLogin() && !isAccountBypassEnabled()) {
     const el = e.target;
     if (el.id === 'setup-product-file' && el.files && el.files[0]) {
       parseProductFile(el.files[0]).then((parsed) => {
@@ -2948,6 +2982,11 @@ document.addEventListener('ra-qa-expire-autolock', () => {
 
 (async function init() {
   await Store.initEncrypted();
+  if (isAccountBypassEnabled()) {
+    try {
+      await Store.startLocalTestSession();
+    } catch (_) {}
+  }
   paintStaticIcons();
   scheduleAutoLock();
   setupDraft = defaultSetupDraft();

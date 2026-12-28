@@ -1,4 +1,4 @@
-const CACHE_NAME = 'route-assistant-app-v2.7.0';
+const CACHE_NAME = 'route-assistant-app-v2.8.0';
 const APP_SHELL = [
   './',
   './index.html',
@@ -9,6 +9,7 @@ const APP_SHELL = [
   './icons/icon-192.png',
   './icons/icon-512.png',
   './src/app.js',
+  './src/config.js',
   './src/store.js',
   './src/crypto.js',
   './src/icons.js',
