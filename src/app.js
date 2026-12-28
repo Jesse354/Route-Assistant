@@ -63,7 +63,12 @@ import {
   normalizeNavApp,
   detectNavPlatform,
   buildNavigationUrl,
-  navigationAnchorAttrs
+  navigationAnchorAttrs,
+  isSafeNavigationUrl,
+  shouldTriggerAutoNavigate,
+  autoNavigateTarget,
+  autoNavigateBannerLabel,
+  normalizeAutoNavigateNextStop
 } from './navigation.js';
 import { isAccountBypassEnabled } from './config.js';
 
@@ -262,6 +267,7 @@ function paintStaticIcons() {
 function applyPrivacyBlur(on) {
   const enabled = state().settings.security && state().settings.security.privacyBlur !== false;
   document.body.classList.toggle('privacy-blur', !!(on && (enabled || Store.isLocked())));
+  refreshAutoNavBannerLabel();
 }
 
 function renderLockScreen() {
@@ -508,6 +514,7 @@ function render() {
   if (Store.isLocked()) {
     view().innerHTML = '';
     $('#reminder-banner').hidden = true;
+    hideAutoNavBanner();
     setChromeVisible(false);
     return;
   }
@@ -583,6 +590,90 @@ function statusBadge(s) {
 
 function preferredNavApp() {
   return normalizeNavApp(state().settings && state().settings.preferredNavApp);
+}
+
+function autoNavigateNextStopEnabled() {
+  return normalizeAutoNavigateNextStop(state().settings && state().settings.autoNavigateNextStop);
+}
+
+let autoNavBannerStop = null;
+
+function hideAutoNavBanner() {
+  autoNavBannerStop = null;
+  document.body.classList.remove('auto-nav-banner-open');
+  const el = $('#auto-nav-banner');
+  if (!el) return;
+  el.hidden = true;
+  el.replaceChildren();
+}
+
+function refreshAutoNavBannerLabel() {
+  const el = $('#auto-nav-banner');
+  const link = el && el.querySelector('.auto-nav-banner-go');
+  if (!link || !autoNavBannerStop) return;
+  link.textContent = autoNavigateBannerLabel(autoNavBannerStop, {
+    privacyBlurred: document.body.classList.contains('privacy-blur')
+  });
+}
+
+function showAutoNavBanner(stop, url) {
+  const el = $('#auto-nav-banner');
+  const attrs = navigationAnchorAttrs(url);
+  if (!el || !stop || !attrs || !isSafeNavigationUrl(attrs.href)) {
+    hideAutoNavBanner();
+    return;
+  }
+  autoNavBannerStop = stop;
+  el.hidden = false;
+  document.body.classList.add('auto-nav-banner-open');
+  el.replaceChildren();
+  const link = document.createElement('a');
+  link.className = 'auto-nav-banner-go';
+  link.href = attrs.href;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.dataset.action = 'auto-nav-go';
+  link.textContent = autoNavigateBannerLabel(stop, {
+    privacyBlurred: document.body.classList.contains('privacy-blur')
+  });
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.className = 'auto-nav-banner-dismiss';
+  dismiss.dataset.action = 'dismiss-auto-nav';
+  dismiss.setAttribute('aria-label', 'Dismiss navigation prompt');
+  dismiss.textContent = '✕';
+  el.append(link, dismiss);
+}
+
+function tryLaunchNavigation(url) {
+  if (!isSafeNavigationUrl(url)) return false;
+  try {
+    // Omit the noopener window feature so a blocked popup can be detected (noopener makes window.open return null).
+    const win = window.open(url, '_blank');
+    if (!win) return false;
+    try { win.opener = null; } catch (_) {}
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function maybeAutoNavigateAfterCompletion(previousStatus, nextStatus) {
+  hideAutoNavBanner();
+  if (!shouldTriggerAutoNavigate({
+    previousStatus,
+    nextStatus,
+    enabled: autoNavigateNextStopEnabled(),
+    signedIn: Store.isSignedIn(),
+    locked: Store.isLocked() || Store.needsLogin()
+  })) return;
+  const dayState = Store.getDay(selectedDate, false);
+  const next = autoNavigateTarget(dayState && dayState.stops);
+  if (!next) return;
+  const url = buildNavigationUrl(next, preferredNavApp(), detectNavPlatform());
+  if (!url || !isSafeNavigationUrl(url)) return;
+  if (tryLaunchNavigation(url)) return;
+  showAutoNavBanner(next, url);
 }
 
 function navigateButtonHtml(stop) {
@@ -879,6 +970,13 @@ function renderSettings() {
     '<select id="preferred-nav-app">' +
       NAV_APP_IDS.map((id) => '<option value="' + esc(id) + '"' + (navApp === id ? ' selected' : '') + '>' + esc(NAV_APPS[id].label) + '</option>').join('') +
     '</select>' +
+    '<button type="button" class="settings-switch-row" id="auto-navigate-next-stop" data-action="toggle-auto-navigate" role="switch" aria-checked="' + (autoNavigateNextStopEnabled() ? 'true' : 'false') + '">' +
+      '<span class="settings-switch-copy">' +
+        '<span class="settings-switch-label">Auto-navigate to next stop</span>' +
+        '<span class="settings-switch-sub">Opens your nav app right after a stop is completed</span>' +
+      '</span>' +
+      '<span class="settings-switch-ui" aria-hidden="true"></span>' +
+    '</button>' +
     '<p class="muted small">Tapping Navigate on any stop sends only the destination address or coordinates, never customer names or notes. If a commercial truck GPS app isn\'t installed on this device, switch to System Default or Google/Apple Maps.</p>' +
   '</div>';
 
@@ -979,6 +1077,7 @@ function openTeamActionSheet() {
 }
 
 function openSheet(html) {
+  hideAutoNavBanner();
   const root = $('#sheet-root');
   root.innerHTML = '<div class="sheet-backdrop" data-action="sheet-backdrop"><div class="sheet" role="dialog" aria-modal="true">' + html + '</div></div>';
 }
@@ -1085,6 +1184,7 @@ async function startLiveVoiceFromUi() {
       }
       if (name === 'get_next_stop' || name === 'get_route_summary') return;
       if (name === 'undo_last_voice_action') {
+        hideAutoNavBanner();
         toast('Last change undone');
         render();
         return;
@@ -1096,6 +1196,12 @@ async function startLiveVoiceFromUi() {
       };
       showLiveVoiceActionToast(labels[name] || 'Route updated');
       render();
+      if (name === 'mark_stop_status') {
+        maybeAutoNavigateAfterCompletion(
+          toolResult.previousStatus,
+          toolResult.status === 'delivered' ? 'done' : toolResult.status
+        );
+      }
     },
     onFallback: (info) => {
       const msg = info && info.code === 'QUOTA_EXHAUSTED'
@@ -1649,6 +1755,7 @@ async function finishVoiceMemo(transcript) {
       if (item) counts[item.id] = Math.max(0, Math.floor(Number(qty) || 0));
     }
     const action = parsed.action || 'complete';
+    const previousStatus = stop.status;
     if (action === 'skip') {
       Store.logStopResult(selectedDate, stop.id, { status: 'skipped', logNote: parsed.logNote || text });
     } else if (action === 'attempted') {
@@ -1673,6 +1780,9 @@ async function finishVoiceMemo(transcript) {
     speak(spoken);
     toast('Voice memo logged');
     render();
+    if (action !== 'skip' && action !== 'attempted' && action !== 'note') {
+      maybeAutoNavigateAfterCompletion(previousStatus, 'done');
+    }
   } catch (err) {
     toast(aiErrorMessage(err));
     speak(aiErrorMessage(err));
@@ -2212,8 +2322,8 @@ document.addEventListener('click', async (e) => {
   }
 
   const nav = e.target.closest('.nav-btn');
-  if (nav) { currentTab = nav.dataset.tab; optimizeStatus = ''; render(); window.scrollTo(0, 0); return; }
-  if (e.target.closest('#reminder-banner')) { currentTab = 'reminders'; render(); return; }
+  if (nav) { hideAutoNavBanner(); currentTab = nav.dataset.tab; optimizeStatus = ''; render(); window.scrollTo(0, 0); return; }
+  if (e.target.closest('#reminder-banner')) { hideAutoNavBanner(); currentTab = 'reminders'; render(); return; }
 
   const el = e.target.closest('[data-action]');
   if (!el) return;
@@ -2311,6 +2421,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (a === 'live-voice-undo') {
+    hideAutoNavBanner();
     const undone = undoLastLiveVoiceAction();
     const toastEl = $('#live-voice-toast');
     if (toastEl) { toastEl.hidden = true; toastEl.innerHTML = ''; }
@@ -2438,6 +2549,7 @@ document.addEventListener('click', async (e) => {
   if (a === 'save-complete') {
     const s = findStop(id);
     if (!s) { closeSheet(); return; }
+    const previousStatus = s.status;
     const counts = useProducts() ? countsFromRows() : {};
     const note = sanitizeText($('#c-note').value, 500);
     Store.logStopResult(selectedDate, id, {
@@ -2448,22 +2560,41 @@ document.addEventListener('click', async (e) => {
       logNote: note
     });
     closeSheet(); render(); toast('Logged at ' + fmtTime(findStop(id) && findStop(id).statusAt));
+    maybeAutoNavigateAfterCompletion(previousStatus, 'done');
     return;
   }
   if (a === 'save-attempted') {
+    hideAutoNavBanner();
     const note = sanitizeText(($('#c-note') && $('#c-note').value) || '', 500);
     Store.logStopResult(selectedDate, id, { status: 'attempted', logNote: note });
     closeSheet(); render(); toast('Marked attempted');
     return;
   }
   if (a === 'skip') {
+    hideAutoNavBanner();
     Store.logStopResult(selectedDate, id, { status: 'skipped' });
     render(); toast('Skipped');
     return;
   }
   if (a === 'undo') {
+    hideAutoNavBanner();
     Store.undoStopStatus(selectedDate, id);
     render(); toast('Back to pending');
+    return;
+  }
+  if (a === 'toggle-auto-navigate') {
+    const next = !autoNavigateNextStopEnabled();
+    Store.update((st) => { st.settings.autoNavigateNextStop = next; });
+    if (!next) hideAutoNavBanner();
+    render();
+    return;
+  }
+  if (a === 'dismiss-auto-nav') {
+    hideAutoNavBanner();
+    return;
+  }
+  if (a === 'auto-nav-go') {
+    setTimeout(hideAutoNavBanner, 0);
     return;
   }
   if (a === 'move-up') { moveStop(id, -1); return; }
@@ -2731,7 +2862,7 @@ document.addEventListener('change', (e) => {
   }
   if (Store.isLocked()) return;
   const el = e.target;
-  if (el.id === 'route-date' && el.value) { selectedDate = el.value; optimizeStatus = ''; render(); return; }
+  if (el.id === 'route-date' && el.value) { hideAutoNavBanner(); selectedDate = el.value; optimizeStatus = ''; render(); return; }
   if (el.id === 'history-date') { historyDate = el.value; render(); return; }
   if (el.id === 'de-same') { $('#de-fields').hidden = el.checked; return; }
   if (el.id === 'lunch-min') {
