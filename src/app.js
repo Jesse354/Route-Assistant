@@ -64,6 +64,7 @@ import {
   detectNavPlatform,
   buildNavigationUrl,
   navigationAnchorAttrs,
+  navigationLaunchKind,
   isSafeNavigationUrl,
   shouldTriggerAutoNavigate,
   autoNavigateTarget,
@@ -630,7 +631,7 @@ function showAutoNavBanner(stop, url) {
   const link = document.createElement('a');
   link.className = 'auto-nav-banner-go';
   link.href = attrs.href;
-  link.target = '_blank';
+  if (attrs.target) link.target = attrs.target;
   link.rel = 'noopener noreferrer';
   link.dataset.action = 'auto-nav-go';
   link.textContent = autoNavigateBannerLabel(stop, {
@@ -645,10 +646,36 @@ function showAutoNavBanner(stop, url) {
   el.append(link, dismiss);
 }
 
-function tryLaunchNavigation(url) {
-  if (!isSafeNavigationUrl(url)) return false;
+function handoffCustomSchemeNavigation(url) {
+  let link = null;
   try {
-    // Omit the noopener window feature so a blocked popup can be detected (noopener makes window.open return null).
+    link = document.createElement('a');
+    link.href = url;
+    link.rel = 'noopener noreferrer';
+    document.body.appendChild(link);
+    link.click();
+    return true;
+  } catch (_) {
+    try {
+      window.location.assign(url);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  } finally {
+    if (link && link.parentNode) link.parentNode.removeChild(link);
+  }
+}
+
+function tryLaunchNavigation(url, { userGesture = false } = {}) {
+  const kind = navigationLaunchKind(url, { userGesture });
+  if (kind === 'blocked' || kind === 'defer') return false;
+  if (kind === 'same-window') return handoffCustomSchemeNavigation(url);
+  try {
+    // https:// only. Chrome returns null for
+    // window.open(url, '_blank', 'noopener,noreferrer') even when the tab opens,
+    // so a blocked popup cannot be told apart from success. Open without that
+    // feature string, then sever opener. Custom schemes never reach this call.
     const win = window.open(url, '_blank');
     if (!win) return false;
     try { win.opener = null; } catch (_) {}
@@ -658,7 +685,7 @@ function tryLaunchNavigation(url) {
   }
 }
 
-function maybeAutoNavigateAfterCompletion(previousStatus, nextStatus) {
+function maybeAutoNavigateAfterCompletion(previousStatus, nextStatus, { userGesture = false } = {}) {
   hideAutoNavBanner();
   if (!shouldTriggerAutoNavigate({
     previousStatus,
@@ -672,7 +699,7 @@ function maybeAutoNavigateAfterCompletion(previousStatus, nextStatus) {
   if (!next) return;
   const url = buildNavigationUrl(next, preferredNavApp(), detectNavPlatform());
   if (!url || !isSafeNavigationUrl(url)) return;
-  if (tryLaunchNavigation(url)) return;
+  if (tryLaunchNavigation(url, { userGesture })) return;
   showAutoNavBanner(next, url);
 }
 
@@ -2560,7 +2587,7 @@ document.addEventListener('click', async (e) => {
       logNote: note
     });
     closeSheet(); render(); toast('Logged at ' + fmtTime(findStop(id) && findStop(id).statusAt));
-    maybeAutoNavigateAfterCompletion(previousStatus, 'done');
+    maybeAutoNavigateAfterCompletion(previousStatus, 'done', { userGesture: true });
     return;
   }
   if (a === 'save-attempted') {

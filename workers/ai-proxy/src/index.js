@@ -13,6 +13,7 @@ import {
 export { VoiceQuotaDO };
 
 const ALLOWED_GITHUB_ORIGIN = 'https://jesse354.github.io';
+const ALLOWED_GROK_APP_ORIGIN = 'https://route-assistant.apps.grok.bot';
 const XAI_CHAT_URL = 'https://api.x.ai/v1/chat/completions';
 const XAI_CLIENT_SECRETS_URL = 'https://api.x.ai/v1/realtime/client_secrets';
 const DEFAULT_MODEL = 'grok-4.3';
@@ -31,9 +32,20 @@ function jsonResponse(body, status = 200, extraHeaders = {}) {
   });
 }
 
+function xaiApiKey(env) {
+  if (!env) return '';
+  return String(env.XAI_API_KEY || '').trim();
+}
+
+function upstreamFailure(message, err) {
+  const body = { error: message, code: 'UPSTREAM' };
+  if (err && Number.isInteger(err.status)) body.upstreamStatus = err.status;
+  return jsonResponse(body, 502);
+}
+
 function isAllowedOrigin(origin) {
   if (!origin) return false;
-  if (origin === ALLOWED_GITHUB_ORIGIN) return true;
+  if (origin === ALLOWED_GITHUB_ORIGIN || origin === ALLOWED_GROK_APP_ORIGIN) return true;
   try {
     const url = new URL(origin);
     return url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
@@ -110,7 +122,8 @@ function validateImageDataUrl(value) {
 }
 
 async function callXai(env, messages, { json = true } = {}) {
-  if (!env.XAI_API_KEY) {
+  const apiKey = xaiApiKey(env);
+  if (!apiKey) {
     const err = new Error('UNCONFIGURED');
     err.code = 'UNCONFIGURED';
     throw err;
@@ -123,7 +136,7 @@ async function callXai(env, messages, { json = true } = {}) {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${env.XAI_API_KEY}`
+        Authorization: `Bearer ${apiKey}`
       },
       signal: controller.signal,
       body: JSON.stringify({
@@ -191,6 +204,12 @@ async function readJsonBody(request) {
 }
 
 async function mintXaiClientSecret(env) {
+  const apiKey = xaiApiKey(env);
+  if (!apiKey) {
+    const err = new Error('UNCONFIGURED');
+    err.code = 'UNCONFIGURED';
+    throw err;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs(env));
   try {
@@ -198,7 +217,7 @@ async function mintXaiClientSecret(env) {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${env.XAI_API_KEY}`
+        Authorization: `Bearer ${apiKey}`
       },
       signal: controller.signal,
       body: JSON.stringify({ expires_after: { seconds: CONNECT_TTL_SEC } })
@@ -227,7 +246,7 @@ async function mintXaiClientSecret(env) {
 }
 
 async function handleVoiceSession(request, env) {
-  if (!env.XAI_API_KEY) return unconfiguredResponse();
+  if (!xaiApiKey(env)) return unconfiguredResponse();
   if (!env.ENTITLEMENT_PUBLIC_KEY) {
     return jsonResponse({ error: 'Live Voice is not configured on this worker yet.', code: 'UNCONFIGURED' }, 503);
   }
@@ -294,7 +313,7 @@ async function handleVoiceSession(request, env) {
     if (err && err.code === 'TIMEOUT') {
       return jsonResponse({ error: 'Live Voice session timed out. Try again.', code: 'TIMEOUT' }, 504);
     }
-    return jsonResponse({ error: 'Could not start Live Voice right now.', code: 'UPSTREAM' }, 502);
+    return upstreamFailure('Could not start Live Voice right now.', err);
   }
 }
 
@@ -324,7 +343,7 @@ async function handleVoiceSessionEnd(request, env) {
 }
 
 async function handleVoiceParse(request, env) {
-  if (!env.XAI_API_KEY) return unconfiguredResponse();
+  if (!xaiApiKey(env)) return unconfiguredResponse();
   let body;
   try {
     body = await request.json();
@@ -386,12 +405,12 @@ async function handleVoiceParse(request, env) {
     if (err && err.code === 'TIMEOUT') {
       return jsonResponse({ error: 'Voice parse timed out. Try again.', code: 'TIMEOUT' }, 504);
     }
-    return jsonResponse({ error: 'Could not parse that voice memo right now.', code: 'UPSTREAM' }, 502);
+    return upstreamFailure('Could not parse that voice memo right now.', err);
   }
 }
 
 async function handleManifestScan(request, env) {
-  if (!env.XAI_API_KEY) return unconfiguredResponse();
+  if (!xaiApiKey(env)) return unconfiguredResponse();
   let body;
   try {
     body = await request.json();
@@ -462,7 +481,7 @@ async function handleManifestScan(request, env) {
     if (err && err.code === 'TIMEOUT') {
       return jsonResponse({ error: 'Manifest scan timed out. Try again with a clearer photo.', code: 'TIMEOUT' }, 504);
     }
-    return jsonResponse({ error: 'Could not scan that manifest photo right now.', code: 'UPSTREAM' }, 502);
+    return upstreamFailure('Could not scan that manifest photo right now.', err);
   }
 }
 
@@ -479,7 +498,7 @@ export default {
       return withCors(jsonResponse({
         ok: true,
         service: 'route-assistant',
-        configured: Boolean(env && env.XAI_API_KEY)
+        configured: Boolean(xaiApiKey(env))
       }), request);
     }
 

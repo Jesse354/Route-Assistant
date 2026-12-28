@@ -68,6 +68,8 @@ const {
   NAV_APP_IDS,
   normalizeNavApp,
   buildNavigationUrl,
+  navigationAnchorAttrs,
+  navigationLaunchKind,
   canNavigateStop,
   isSafeNavigationUrl,
   sanitizeNavAddress,
@@ -1917,7 +1919,7 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.9\.0/);
+  assert.match(sw, /route-assistant-app-v2\.9\.1/);
   assert.match(sw, /src\/config\.js/);
   assert.match(sw, /src\/navigation\.js/);
 });
@@ -2052,9 +2054,50 @@ await check('auto-navigate defaults on, persists per profile, and ignores unsafe
   assert.match(app, /buildNavigationUrl\(next, preferredNavApp\(\), detectNavPlatform\(\)\)/);
   assert.match(app, /isSafeNavigationUrl\(url\)/);
   assert.match(app, /rel = 'noopener noreferrer'/);
-  assert.match(app, /target = '_blank'/);
+  assert.match(app, /if \(attrs\.target\) link\.target = attrs\.target/);
+  assert.equal(app.includes("link.target = '_blank'"), false);
+  const gestureLaunches = app.match(/maybeAutoNavigateAfterCompletion\([\s\S]*?userGesture:\s*true/g) || [];
+  assert.equal(gestureLaunches.length, 1);
   const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(html, /id="auto-nav-banner"/);
+});
+
+await check('auto-nav banner target and custom-scheme launch kind', async () => {
+  const https = buildNavigationUrl({ address: '410 Pine Ave' }, 'google_maps', 'web');
+  const geo = buildNavigationUrl({ lat: 43.6, lng: -116.2, address: '120 Oak St' }, 'default', 'android');
+  const copilot = buildNavigationUrl({ lat: 43.615, lng: -116.202 }, 'copilot', 'android');
+  const trucker = buildNavigationUrl({ lat: 43.6, lng: -116.2 }, 'trucker_path', 'android');
+  const waze = buildNavigationUrl({ address: '410 Pine Ave' }, 'waze', 'android');
+  assert.match(https, /^https:\/\//);
+  assert.match(geo, /^geo:/);
+  assert.match(copilot, /^copilot:\/\//);
+  assert.match(trucker, /^truckerpath:\/\//);
+  assert.match(waze, /^https:\/\//);
+
+  assert.equal(navigationAnchorAttrs(https).target, '_blank');
+  assert.equal(navigationAnchorAttrs(geo).target, '');
+  assert.equal(navigationAnchorAttrs(copilot).target, '');
+  assert.equal(navigationAnchorAttrs(trucker).target, '');
+  assert.equal(navigationAnchorAttrs(waze).target, '_blank');
+
+  assert.equal(navigationLaunchKind(https, { userGesture: true }), 'popup');
+  assert.equal(navigationLaunchKind(https, { userGesture: false }), 'popup');
+  assert.equal(navigationLaunchKind(waze, { userGesture: false }), 'popup');
+  for (const url of [geo, copilot, trucker]) {
+    assert.equal(navigationLaunchKind(url, { userGesture: true }), 'same-window', url);
+    assert.equal(navigationLaunchKind(url, { userGesture: false }), 'defer', url);
+  }
+  assert.equal(navigationLaunchKind('javascript:alert(1)'), 'blocked');
+  assert.equal(navigationLaunchKind(''), 'blocked');
+
+  const fs = await import('node:fs');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.match(app, /kind === 'blocked' \|\| kind === 'defer'\) return false/);
+  assert.match(app, /handoffCustomSchemeNavigation/);
+  assert.match(app, /window\.open\(url, '_blank'\)/);
+  assert.match(app, /userGesture: true/);
+  assert.match(app, /maybeAutoNavigateAfterCompletion\(\s*toolResult\.previousStatus/);
+  assert.match(app, /maybeAutoNavigateAfterCompletion\(previousStatus, 'done'\);/);
 });
 
 await check('field-test account bypass flag defaults on and can be overridden for tests', () => {

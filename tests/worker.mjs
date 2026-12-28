@@ -48,6 +48,72 @@ await check('CORS allows localhost and rejects unknown origins', async () => {
   assert.equal(blocked.headers.get('Access-Control-Allow-Origin'), null);
 });
 
+await check('CORS allows the Grok app origin and rejects lookalikes', async () => {
+  const origin = 'https://route-assistant.apps.grok.bot';
+  const res = await worker.fetch(req('/health', { origin }), {});
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), origin);
+  const preflight = await worker.fetch(req('/api/voice-parse', { method: 'OPTIONS', origin }), {});
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), origin);
+  for (const lookalike of [
+    'https://route-assistant.apps.grok.bot.evil.example',
+    'https://evil.route-assistant.apps.grok.bot',
+    'http://route-assistant.apps.grok.bot',
+    'https://route-assistant.apps.grok.bot/'
+  ]) {
+    const denied = await worker.fetch(req('/health', { origin: lookalike }), {});
+    assert.equal(denied.headers.get('Access-Control-Allow-Origin'), null, lookalike);
+  }
+});
+
+await check('health and voice-parse trim XAI_API_KEY whitespace', async () => {
+  const padded = await worker.fetch(req('/health'), { XAI_API_KEY: ' \n test-key-not-real \t' });
+  assert.equal(padded.status, 200);
+  const paddedBody = await padded.json();
+  assert.equal(paddedBody.configured, true);
+  assert.equal(JSON.stringify(paddedBody).includes('test-key-not-real'), false);
+
+  const blank = await worker.fetch(req('/health'), { XAI_API_KEY: ' \n\t ' });
+  assert.equal((await blank.json()).configured, false);
+
+  const original = globalThis.fetch;
+  let sawAuth = '';
+  let fetchCalls = 0;
+  globalThis.fetch = async (_url, opts) => {
+    fetchCalls += 1;
+    sawAuth = String(opts.headers.Authorization || '');
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({
+          action: 'note', counts: {}, bottleReturns: null, logNote: 'ok', speak: 'Noted.'
+        }) } }]
+      })
+    };
+  };
+  try {
+    const blankVoice = await worker.fetch(req('/api/voice-parse', {
+      method: 'POST',
+      body: { transcript: 'note this' }
+    }), { XAI_API_KEY: '\n  \t' });
+    assert.equal(blankVoice.status, 503);
+    assert.equal((await blankVoice.json()).code, 'UNCONFIGURED');
+    assert.equal(fetchCalls, 0);
+
+    const res = await worker.fetch(req('/api/voice-parse', {
+      method: 'POST',
+      body: { transcript: 'note this' }
+    }), { XAI_API_KEY: ' \n test-key-not-real \r\n' });
+    assert.equal(res.status, 200);
+    assert.equal(sawAuth, 'Bearer test-key-not-real');
+    assert.equal(JSON.stringify(await res.json()).includes('test-key-not-real'), false);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 await check('unconfigured voice and manifest endpoints return 503', async () => {
   const voice = await worker.fetch(req('/api/voice-parse', { method: 'POST', body: { transcript: 'done' } }), {});
   assert.equal(voice.status, 503);
@@ -92,6 +158,64 @@ await check('voice-parse forwards to xAI and returns structured JSON', async () 
     assert.equal(data.action, 'complete');
     assert.equal(data.counts['50lb Salt'], 2);
     assert.equal(sawAuth, true);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('non-OK xAI status returns 502 with numeric upstreamStatus and no echoed secrets', async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const status of [401, 403, 404, 429]) {
+      globalThis.fetch = async () => ({
+        ok: false,
+        status,
+        json: async () => ({ error: 'upstream-secret-body', api_key: 'should-not-leak' })
+      });
+      const res = await worker.fetch(req('/api/voice-parse', {
+        method: 'POST',
+        body: { transcript: 'driver said gate code 1234' }
+      }), { XAI_API_KEY: 'test-key-not-real' });
+      assert.equal(res.status, 502);
+      const data = await res.json();
+      assert.equal(data.code, 'UPSTREAM');
+      assert.equal(data.upstreamStatus, status);
+      const raw = JSON.stringify(data);
+      assert.equal(raw.includes('test-key-not-real'), false);
+      assert.equal(raw.includes('upstream-secret-body'), false);
+      assert.equal(raw.includes('should-not-leak'), false);
+      assert.equal(raw.includes('gate code'), false);
+      assert.equal(raw.includes('Authorization'), false);
+    }
+
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: 'bad key body' })
+    });
+    const scan = await worker.fetch(req('/api/manifest-scan', {
+      method: 'POST',
+      body: { imageDataUrl: 'data:image/jpeg;base64,abc' }
+    }), { XAI_API_KEY: 'test-key-not-real' });
+    assert.equal(scan.status, 502);
+    const scanBody = await scan.json();
+    assert.equal(scanBody.code, 'UPSTREAM');
+    assert.equal(scanBody.upstreamStatus, 401);
+    assert.equal(JSON.stringify(scanBody).includes('bad key body'), false);
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ choices: [{ message: { content: 'not json' } }] })
+    });
+    const parsed = await worker.fetch(req('/api/voice-parse', {
+      method: 'POST',
+      body: { transcript: 'hello there' }
+    }), { XAI_API_KEY: 'test-key-not-real' });
+    assert.equal(parsed.status, 502);
+    const parsedBody = await parsed.json();
+    assert.equal(parsedBody.code, 'UPSTREAM');
+    assert.equal(Object.prototype.hasOwnProperty.call(parsedBody, 'upstreamStatus'), false);
   } finally {
     globalThis.fetch = original;
   }
@@ -317,6 +441,37 @@ await check('voice session returns QUOTA_EXHAUSTED when remaining time is gone',
     const body = await exhausted.json();
     assert.equal(body.code, 'QUOTA_EXHAUSTED');
     assert.equal(body.remainingSec, 0);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('voice session mint failure returns 502 upstreamStatus and trims the API key', async () => {
+  const { pair, pem } = await makeEntitlementPair();
+  const env = voiceEnv(pem, { XAI_API_KEY: ' \n test-key-not-real \n' });
+  const token = await signEntitlement(pair.privateKey, {
+    clientId: 'cli_up', accountId: 'acct_up', tierId: 'tier3_light', exp: Math.floor(Date.now() / 1000) + 600
+  });
+  const original = globalThis.fetch;
+  let sawAuth = '';
+  globalThis.fetch = async (_url, opts) => {
+    sawAuth = String(opts && opts.headers && opts.headers.Authorization || '');
+    return {
+      ok: false,
+      status: 403,
+      json: async () => ({ error: 'permission-secret', key: 'test-key-not-real' })
+    };
+  };
+  try {
+    const res = await worker.fetch(voiceReq('/voice/session', token), env);
+    assert.equal(res.status, 502);
+    const data = await res.json();
+    assert.equal(data.code, 'UPSTREAM');
+    assert.equal(data.upstreamStatus, 403);
+    const raw = JSON.stringify(data);
+    assert.equal(raw.includes('test-key-not-real'), false);
+    assert.equal(raw.includes('permission-secret'), false);
+    assert.equal(sawAuth, 'Bearer test-key-not-real');
   } finally {
     globalThis.fetch = original;
   }
