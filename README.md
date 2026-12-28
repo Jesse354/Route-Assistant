@@ -12,7 +12,9 @@ AI proxy: [https://route-assistant.curtis-jesse22.workers.dev/](https://route-as
 - **Daily Route Order** — ordered stops with stop code, name, address, access notes, item tags, and Will Call. Add stops manually, paste/import a list, scan a paper manifest, reorder, and Optimize Order with OpenStreetMap + OSRM driving times (offline fallback included). Undo Optimize restores the previous order.
 - **Preferred navigation app** — Settings stores a per-account Navigate target (System Default, Google Maps, Apple Maps, Waze, CoPilot, Hammer, or Trucker Path). One tap on a stop opens that app with only the destination address or coordinates.
 - **Custom GPS pins** — Save an exact lat/lng pin on any stop or on the depot with **Use Current Location**, pasted coordinates, or a Google Maps / Apple Maps link. Pins persist across future routes and PWA updates, show a Pin badge, and are used for Navigate and for Optimize Order coordinates without changing the routing algorithm.
-- **Saved depot and settings stay put** — A new build or service-worker update never clears the saved depot, profile, pins, or other client settings. Previous storage keys are migrated forward instead of being re-seeded.
+- **Saved depot and settings stay put** — A new build or service-worker update never clears the saved depot, profile, pins, past-due review settings, or other client settings. Previous storage keys are migrated forward instead of being re-seeded.
+- **Past-due period review** — Off by default on generic client profiles. On for the Culligan Test Profile and Field Test profile, with a configurable period threshold (default 2). After CSV, paste, or photo import, stops at or above the threshold open **Make sure you review these stops** with account numbers, Keep / Skip, and a past-due badge on kept stops.
+- **Structured stop notes** — Stop cards show Access Comment, Account # and Phone, Billing / Period / Balance, Product Codes / Freq / ETA, then History or leftover note text. Raw notes stay in stored data and exports.
 - **Auto-navigate to next stop** — Settings can open the preferred nav app after a stop is completed. If the browser blocks that launch, a one-tap banner offers Navigate using only the next stop address or coordinates.
 - **Single-row product logger** — product dropdown plus quantity steppers on one row, with `+` to add more products. Defaults: 5-Gallon Purified Water, 5-Gallon DI Water, 3-Gallon Purified Water, 1-Gallon DI Water, 50lb Salt, 40lb Salt.
 - **Bottle returns** — tracked separately from delivered pieces. Eligible water except 1-Gallon DI Water auto-fills a negative return count; a manual edit on that stop is kept.
@@ -52,6 +54,8 @@ route-assistant/
 │   ├── xlsxExport.js
 │   ├── aiClient.js
 │   ├── navigation.js
+│   ├── locationPin.js
+│   ├── stopNotes.js
 │   └── icons.js
 ├── workers/ai-proxy/
 ├── styles/app.css
