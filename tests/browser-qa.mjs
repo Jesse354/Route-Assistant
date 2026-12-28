@@ -52,6 +52,7 @@ const context = await browser.newContext({
   hasTouch: true,
   acceptDownloads: true
 });
+await installNavOpenStub(context);
 const page = await context.newPage();
 const consoleErrors = [];
 const failed = [];
@@ -129,6 +130,191 @@ async function enableLiveVoiceTier(p, tierId = 'tier3_light') {
   await p.click('[data-tab="route"]');
 }
 
+async function runAutoNavigateQa(label, viewport, extras = {}) {
+  const errors = [];
+  const fails = [];
+  const ctx = await browser.newContext({
+    viewport,
+    acceptDownloads: true,
+    ...extras
+  });
+  await installNavOpenStub(ctx);
+  await ctx.addInitScript(() => {
+    globalThis.__RA_ACCOUNT_BYPASS__ = false;
+  });
+  const p = await ctx.newPage();
+  attachPageGuards(p, errors, fails);
+  await p.goto(base, { waitUntil: 'networkidle' });
+  await createCulliganAccount(p, label === 'desktop' ? 'autonavdesk' : 'autonavqa');
+  await p.click('[data-action="load-sample"]');
+  await p.waitForSelector('.stop');
+  await p.click('[data-tab="settings"]');
+  await p.waitForSelector('#auto-navigate-next-stop');
+  const toggleBox = await p.locator('#auto-navigate-next-stop').boundingBox();
+  record(
+    label + ' Auto-navigate toggle defaults on and is at least 48px tall',
+    (await p.locator('#auto-navigate-next-stop').getAttribute('aria-checked')) === 'true' &&
+      toggleBox && toggleBox.height >= 48,
+    'height=' + (toggleBox && toggleBox.height)
+  );
+  await p.click('#lock-now-btn');
+  await p.waitForSelector('.lock-screen');
+  await p.fill('#unlock-pass', 'culligan-pass');
+  await p.click('[data-action="unlock-passphrase"]');
+  await p.waitForSelector('.lock-screen', { state: 'detached', timeout: 8000 });
+  await p.click('[data-tab="settings"]');
+  await p.waitForSelector('#auto-navigate-next-stop');
+  record(
+    label + ' Auto-navigate default persists across lock/unlock',
+    (await p.locator('#auto-navigate-next-stop').getAttribute('aria-checked')) === 'true'
+  );
+
+  await p.click('[data-tab="route"]');
+  await p.waitForSelector('.next-card [data-action="complete"]');
+  await p.evaluate(() => { window.__qaNavOpens = []; window.__qaNavOpenBlocked = false; });
+  await completeNextStop(p);
+  const launched = await p.evaluate(() => window.__qaNavOpens || []);
+  const firstLaunch = launched[0] || {};
+  record(
+    label + ' manual completion auto-launches the next pending stop with zero PII',
+    launched.length === 1 &&
+      /^https:\/\/www\.google\.com\/maps\/dir\/\?api=1&destination=|^https:\/\/maps\.apple\.com\/\?daddr=/.test(firstLaunch.url || '') &&
+      decodeURIComponent(firstLaunch.url || '').includes('410 Pine Ave') &&
+      !(firstLaunch.url || '').includes('Pine Dental') &&
+      !(firstLaunch.url || '').includes('Oak St Bakery') &&
+      firstLaunch.target === '_blank' &&
+      (await p.locator('#auto-nav-banner:not([hidden])').count()) === 0,
+    JSON.stringify(firstLaunch)
+  );
+
+  await p.evaluate(() => { window.__qaNavOpens = []; });
+  await p.locator('.stop.done [data-action="complete"]').first().click();
+  await p.waitForSelector('[data-action="save-complete"]');
+  await p.click('[data-action="save-complete"]');
+  await p.waitForSelector('[data-action="save-complete"]', { state: 'detached' });
+  record(
+    label + ' editing an already-completed stop does not auto-launch',
+    (await p.evaluate(() => (window.__qaNavOpens || []).length)) === 0 &&
+      (await p.locator('#auto-nav-banner:not([hidden])').count()) === 0
+  );
+
+  await p.evaluate(() => { window.__qaNavOpens = []; window.__qaNavOpenBlocked = true; });
+  await completeNextStop(p);
+  await p.waitForSelector('#auto-nav-banner:not([hidden])');
+  const bannerLink = p.locator('#auto-nav-banner .auto-nav-banner-go');
+  const bannerHref = await bannerLink.getAttribute('href');
+  const bannerRel = await bannerLink.getAttribute('rel');
+  const bannerTarget = await bannerLink.getAttribute('target');
+  const bannerText = await bannerLink.innerText();
+  const bannerBox = await bannerLink.boundingBox();
+  const dismissBox = await p.locator('#auto-nav-banner .auto-nav-banner-dismiss').boundingBox();
+  const fabBox = await p.locator('#voice-fab').boundingBox();
+  const navBox = await p.locator('.bottom-nav').boundingBox();
+  const bannerRoot = await p.locator('#auto-nav-banner').boundingBox();
+  record(
+    label + ' blocked popup shows a one-tap fallback banner with a safe noopener URL',
+    (await p.evaluate(() => (window.__qaNavOpens || []).length)) === 1 &&
+      bannerRel === 'noopener noreferrer' &&
+      bannerTarget === '_blank' &&
+      /^https:\/\//.test(bannerHref || '') &&
+      decodeURIComponent(bannerHref || '').includes('75 Maple St') &&
+      !(bannerHref || '').includes('Maple Street Library') &&
+      /^Navigate to 75 Maple St/.test(bannerText) &&
+      !/Maple Street Library/.test(bannerText) &&
+      bannerBox && bannerBox.height >= 52 &&
+      dismissBox && dismissBox.width >= 44 && dismissBox.height >= 44 &&
+      bannerRoot && fabBox && bannerRoot.x + bannerRoot.width <= fabBox.x + 1 &&
+      bannerRoot && fabBox && bannerRoot.y + bannerRoot.height <= fabBox.y + 1 &&
+      bannerRoot && navBox && bannerRoot.y + bannerRoot.height <= navBox.y + 1,
+    bannerText + ' | ' + bannerHref
+  );
+  await p.screenshot({ path: '/opt/cursor/artifacts/' + label + '_auto_nav_fallback.png' });
+  await p.click('#auto-nav-banner .auto-nav-banner-dismiss');
+  record(
+    label + ' fallback banner dismisses from the 44px close control',
+    (await p.locator('#auto-nav-banner:not([hidden])').count()) === 0
+  );
+
+  const followingStop = p.locator('.stop', { hasText: '28 Birch Ln' });
+  await followingStop.locator('[data-action="edit-stop"]').click();
+  await p.waitForSelector('#f-address');
+  await p.fill('#f-address', '');
+  await p.click('[data-action="save-stop"]');
+  await p.waitForSelector('[data-action="save-stop"]', { state: 'detached' });
+  await p.evaluate(() => { window.__qaNavOpens = []; window.__qaNavOpenBlocked = false; });
+  await completeNextStop(p);
+  record(
+    label + ' non-navigable next stop does not auto-launch or show a banner',
+    (await p.evaluate(() => (window.__qaNavOpens || []).length)) === 0 &&
+      (await p.locator('#auto-nav-banner:not([hidden])').count()) === 0
+  );
+
+  await p.click('[data-tab="settings"]');
+  await p.click('#auto-navigate-next-stop');
+  await p.waitForFunction(() => document.querySelector('#auto-navigate-next-stop') && document.querySelector('#auto-navigate-next-stop').getAttribute('aria-checked') === 'false');
+  await p.click('#lock-now-btn');
+  await p.waitForSelector('.lock-screen');
+  await p.fill('#unlock-pass', 'culligan-pass');
+  await p.click('[data-action="unlock-passphrase"]');
+  await p.waitForSelector('.lock-screen', { state: 'detached', timeout: 8000 });
+  await p.click('[data-tab="settings"]');
+  record(
+    label + ' Auto-navigate off persists across lock/unlock',
+    (await p.locator('#auto-navigate-next-stop').getAttribute('aria-checked')) === 'false'
+  );
+  await p.click('[data-tab="route"]');
+  await p.evaluate(() => { window.__qaNavOpens = []; window.__qaNavOpenBlocked = true; });
+  await completeNextStop(p);
+  record(
+    label + ' toggle off does not auto-launch or show a fallback banner',
+    (await p.evaluate(() => (window.__qaNavOpens || []).length)) === 0 &&
+      (await p.locator('#auto-nav-banner:not([hidden])').count()) === 0
+  );
+
+  await p.click('[data-tab="settings"]');
+  await p.click('#auto-navigate-next-stop');
+  await p.waitForFunction(() => document.querySelector('#auto-navigate-next-stop') && document.querySelector('#auto-navigate-next-stop').getAttribute('aria-checked') === 'true');
+  await p.click('[data-tab="route"]');
+  while (await p.locator('.next-card [data-action="complete"]').count()) {
+    const remaining = await p.locator('.stop:not(.done):not(.attempted):not(.skipped)').count();
+    await p.evaluate(() => { window.__qaNavOpens = []; window.__qaNavOpenBlocked = false; });
+    await completeNextStop(p);
+    if (remaining <= 1) {
+      record(
+        label + ' last pending stop does not auto-launch',
+        (await p.evaluate(() => (window.__qaNavOpens || []).length)) === 0 &&
+          (await p.locator('#auto-nav-banner:not([hidden])').count()) === 0
+      );
+      break;
+    }
+  }
+
+  await p.click('[data-action="add-stop"]');
+  await p.waitForSelector('#f-address');
+  await p.fill('#f-name', 'Sample Stop C');
+  await p.fill('#f-address', '9 Cedar Rd');
+  await p.click('[data-action="save-stop"]');
+  await p.click('[data-action="add-stop"]');
+  await p.waitForSelector('#f-address');
+  await p.fill('#f-name', "O'Brien Clinic");
+  await p.fill('#f-address', "123 O'Brien Rd, Coeur d'Alene, ID");
+  await p.click('[data-action="save-stop"]');
+  await p.evaluate(() => { window.__qaNavOpens = []; window.__qaNavOpenBlocked = false; });
+  await completeNextStop(p);
+  const apostropheLaunch = await p.evaluate(() => (window.__qaNavOpens || [])[0] || {});
+  record(
+    label + ' auto-navigate encodes apostrophe addresses as %27',
+    (apostropheLaunch.url || '').includes('%27') &&
+      !(apostropheLaunch.url || '').includes("'") &&
+      !(apostropheLaunch.url || '').includes("O'Brien Clinic"),
+    apostropheLaunch.url
+  );
+
+  record(label + ' auto-navigate QA has zero console errors', errors.length === 0, errors.join(' | '));
+  record(label + ' auto-navigate QA has zero broken relative paths', fails.length === 0, fails.join(' | '));
+  await ctx.close();
+}
+
 async function createCulliganAccount(p, username = 'culliganqa') {
   await p.waitForSelector('[data-action="auth-mode"]');
   await p.click('[data-action="auth-mode"][data-mode="create"]');
@@ -144,6 +330,30 @@ async function createCulliganAccount(p, username = 'culliganqa') {
   await p.waitForSelector('[data-action="setup-billing-cadence"]');
   await p.click('[data-action="setup-finish"]');
   await p.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
+}
+
+async function installNavOpenStub(ctx) {
+  await ctx.addInitScript(() => {
+    window.__qaNavOpens = [];
+    window.__qaNavOpenBlocked = false;
+    window.open = function (url, target, features) {
+      window.__qaNavOpens = window.__qaNavOpens || [];
+      window.__qaNavOpens.push({
+        url: String(url || ''),
+        target: String(target || ''),
+        features: String(features || '')
+      });
+      if (window.__qaNavOpenBlocked) return null;
+      return { closed: false, opener: null, close() { this.closed = true; } };
+    };
+  });
+}
+
+async function completeNextStop(p) {
+  await p.locator('.next-card [data-action="complete"]').click();
+  await p.waitForSelector('[data-action="save-complete"]');
+  await p.click('[data-action="save-complete"]');
+  await p.waitForSelector('[data-action="save-complete"]', { state: 'detached' });
 }
 
 async function attachPageGuards(p, errors, fails) {
@@ -165,6 +375,7 @@ async function runBypassEnabledViewport(label, viewport, extras = {}) {
     acceptDownloads: true,
     ...extras
   });
+  await installNavOpenStub(ctx);
   const p = await ctx.newPage();
   attachPageGuards(p, errors, fails);
   await p.goto(base, { waitUntil: 'networkidle' });
@@ -187,6 +398,18 @@ async function runBypassEnabledViewport(label, viewport, extras = {}) {
   await p.waitForSelector('.stop');
   await p.click('[data-tab="settings"]');
   await p.waitForSelector('#preferred-nav-app');
+  await p.waitForSelector('#auto-navigate-next-stop');
+  const autoNavDefault = await p.locator('#auto-navigate-next-stop').getAttribute('aria-checked');
+  const autoNavBox = await p.locator('#auto-navigate-next-stop').boundingBox();
+  const autoNavCopy = await p.locator('#navigation-settings').innerText();
+  record(
+    label + ' bypass Auto-navigate toggle defaults on under Preferred Navigation App',
+    autoNavDefault === 'true' &&
+      autoNavBox && autoNavBox.height >= 48 &&
+      /Auto-navigate to next stop/.test(autoNavCopy) &&
+      /Opens your nav app right after a stop is completed/.test(autoNavCopy),
+    'checked=' + autoNavDefault + ' height=' + (autoNavBox && autoNavBox.height)
+  );
   const settingsCopy = await p.locator('#app-view').innerText();
   record(
     label + ' bypass settings hide Sign out, Lock Now, PIN, Team / Admins, and Client Admin',
@@ -199,6 +422,8 @@ async function runBypassEnabledViewport(label, viewport, extras = {}) {
     settingsCopy.slice(0, 220)
   );
   await p.selectOption('#preferred-nav-app', 'google_maps');
+  await p.click('#auto-navigate-next-stop');
+  await p.waitForFunction(() => document.querySelector('#auto-navigate-next-stop') && document.querySelector('#auto-navigate-next-stop').getAttribute('aria-checked') === 'false');
   await p.locator('.stop, [data-action="load-sample"]').first().waitFor({ timeout: 5000 }).catch(() => {});
   await p.click('[data-tab="route"]');
   await p.waitForSelector('.stop');
@@ -227,6 +452,12 @@ async function runBypassEnabledViewport(label, viewport, extras = {}) {
     label + ' bypass reloads stops, notes, and Preferred Navigation App',
     (await p.inputValue('#preferred-nav-app')) === 'google_maps'
   );
+  record(
+    label + ' bypass persists Auto-navigate toggle off across reload',
+    (await p.locator('#auto-navigate-next-stop').getAttribute('aria-checked')) === 'false'
+  );
+  await p.click('#auto-navigate-next-stop');
+  await p.waitForFunction(() => document.querySelector('#auto-navigate-next-stop') && document.querySelector('#auto-navigate-next-stop').getAttribute('aria-checked') === 'true');
   await p.click('[data-tab="route"]');
   const routeCopy = await p.locator('#app-view').innerText();
   record(label + ' bypass persisted sample stops and notes', /Oak St Bakery/.test(routeCopy) && /Field test note/.test(routeCopy), routeCopy.slice(0, 160));
@@ -513,6 +744,7 @@ try {
   record('Live Voice bar shows Speaking', /Speaking/.test(await page.locator('#live-voice-bar').innerText()));
 
   const firstStopId = await page.locator('.stop').first().getAttribute('data-stop-id');
+  await page.evaluate(() => { window.__qaNavOpens = []; window.__qaNavOpenBlocked = false; });
   await page.evaluate((stopId) => {
     window.__qaLiveVoice.ws.onmessage({
       data: JSON.stringify({
@@ -526,10 +758,19 @@ try {
   await page.waitForSelector('#live-voice-toast:not([hidden])');
   const actionToast = await page.locator('#live-voice-toast').innerText();
   const updatingOrDelivered = await page.locator('#live-voice-bar').innerText();
+  const liveVoiceLaunch = await page.evaluate(() => (window.__qaNavOpens || [])[0] || {});
   record(
     'mocked voice stop mutation shows Updating or confirmation with Undo and no Will Call',
     (/Updating/.test(updatingOrDelivered) || /Stop updated/.test(actionToast)) && /Undo/.test(actionToast) && !/Will Call/i.test(actionToast),
     actionToast + ' | ' + updatingOrDelivered
+  );
+  record(
+    'Live Voice completion auto-launches the next pending stop with zero PII',
+    /^https:\/\/www\.google\.com\/maps\/dir\/\?api=1&destination=/.test(liveVoiceLaunch.url || '') &&
+      decodeURIComponent(liveVoiceLaunch.url || '').includes('410 Pine Ave') &&
+      !(liveVoiceLaunch.url || '').includes('Pine Dental') &&
+      liveVoiceLaunch.target === '_blank',
+    liveVoiceLaunch.url
   );
   await page.click('[data-action="live-voice-undo"]');
   await page.waitForTimeout(100);
@@ -1189,7 +1430,11 @@ try {
   record('zero console errors', consoleErrors.length === 0, consoleErrors.join(' | '));
   record('zero broken relative paths', failed.length === 0, failed.join(' | '));
 
+  await runAutoNavigateQa('mobile', { width: 390, height: 844 }, { isMobile: true, hasTouch: true });
+  await runAutoNavigateQa('desktop', { width: 1280, height: 800 });
+
   const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true });
+  await installNavOpenStub(desktop);
   await desktop.addInitScript(() => {
     globalThis.__RA_ACCOUNT_BYPASS__ = false;
   });

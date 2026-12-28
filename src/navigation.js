@@ -182,3 +182,43 @@ export function navigationAnchorAttrs(url) {
     target: https ? '_blank' : ''
   };
 }
+
+/** First pending stop in current route order. Does not wrap. */
+export function firstPendingStop(stops) {
+  return (Array.isArray(stops) ? stops : []).find((s) => s && s.status === 'pending') || null;
+}
+
+export function normalizeAutoNavigateNextStop(value) {
+  return value !== false;
+}
+
+/**
+ * Auto-navigate only on a live non-completed → completed transition.
+ * The app stores completed deliveries as status "done".
+ */
+export function shouldTriggerAutoNavigate({
+  previousStatus,
+  nextStatus,
+  enabled,
+  signedIn,
+  locked
+} = {}) {
+  if (normalizeAutoNavigateNextStop(enabled) !== true) return false;
+  if (signedIn !== true || locked === true) return false;
+  if (nextStatus !== 'done') return false;
+  if (previousStatus === 'done') return false;
+  return true;
+}
+
+/** Next pending stop if it can be navigated; otherwise null (do not skip ahead). */
+export function autoNavigateTarget(stops) {
+  const next = firstPendingStop(stops);
+  if (!next || !canNavigateStop(next)) return null;
+  return next;
+}
+
+export function autoNavigateBannerLabel(stop, { privacyBlurred = false } = {}) {
+  if (privacyBlurred) return 'Navigate to Next Stop';
+  const address = sanitizeNavAddress(stop && stop.address);
+  return address ? ('Navigate to ' + address) : 'Navigate to Next Stop';
+}

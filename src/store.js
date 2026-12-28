@@ -193,6 +193,7 @@ export function createDefaultState(profile = {}) {
       depotEnd: { label: '', address: '', lat: null, lng: null, sameAsStart: true },
       billingPlan: defaultBillingPlan(profile.billingPlan || profile),
       preferredNavApp: DEFAULT_NAV_APP,
+      autoNavigateNextStop: true,
       security: { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, privacyBlur: true }
     },
     days: {},
@@ -309,6 +310,7 @@ export function normalizeState(st, profileHint = {}) {
   s.security.autoLockMinutes = normalizeAutoLockMinutes(s.security.autoLockMinutes ?? DEFAULT_AUTO_LOCK_MINUTES);
   s.security.privacyBlur = s.security.privacyBlur !== false;
   s.preferredNavApp = normalizeNavApp(s.preferredNavApp);
+  s.autoNavigateNextStop = s.autoNavigateNextStop !== false;
 
   if (!st.days || typeof st.days !== 'object' || Array.isArray(st.days)) st.days = {};
   for (const [k, day] of Object.entries(st.days)) {

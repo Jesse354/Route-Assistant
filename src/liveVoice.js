@@ -405,6 +405,7 @@ export function dispatchLiveVoiceTool(name, rawArgs, ctx) {
       if (n == null || n < -QTY_MAX || n > QTY_MAX) return { ok: false, error: 'Returns must be an integer from -9999 to 9999.' };
       bottleReturns = n;
     }
+    const previousStatus = stop.status;
     pushUndo(ctx, snapshotMutation(ctx, stop));
     ctx.store.logStopResult(ctx.date, stop.id, {
       status,
@@ -416,6 +417,7 @@ export function dispatchLiveVoiceTool(name, rawArgs, ctx) {
     const next = nextPending((ctx.store.get().days[ctx.date] || {}).stops);
     return {
       ok: true,
+      previousStatus,
       status: status === 'done' ? 'delivered' : status,
       stop: untrustedStopFields(findRouteStop((ctx.store.get().days[ctx.date] || {}).stops, stop.id)),
       nextStop: untrustedStopFields(next),

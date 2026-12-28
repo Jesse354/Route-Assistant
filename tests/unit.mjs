@@ -71,7 +71,12 @@ const {
   canNavigateStop,
   isSafeNavigationUrl,
   sanitizeNavAddress,
-  encodeNavComponent
+  encodeNavComponent,
+  firstPendingStop,
+  shouldTriggerAutoNavigate,
+  autoNavigateTarget,
+  autoNavigateBannerLabel,
+  normalizeAutoNavigateNextStop
 } = await import('../src/navigation.js');
 
 async function signInCulligan(username = 'culligan-test') {
@@ -1544,6 +1549,7 @@ await check('mark_stop_status returns next stop without willCall and undo restor
     counts: { it_5g_purified: 2 }
   }, ctx);
   assert.equal(marked.ok, true);
+  assert.equal(marked.previousStatus, 'pending');
   assert.equal(marked.nextStop.stopNumber, 'T2');
   assert.equal(marked.nextStop.customerName, 'Pine Dental Clinic');
   assert.equal('willCall' in (marked.nextStop || {}), false);
@@ -1911,7 +1917,7 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.8\.0/);
+  assert.match(sw, /route-assistant-app-v2\.9\.0/);
   assert.match(sw, /src\/config\.js/);
   assert.match(sw, /src\/navigation\.js/);
 });
@@ -1948,6 +1954,109 @@ await check('apostrophe addresses encode as %27 and keep Navigate URLs safe', ()
   assert.equal(iosDefault.includes('%27'), true);
 });
 
+await check('auto-navigate defaults on, persists per profile, and ignores unsafe next stops', async () => {
+  assert.equal(normalizeAutoNavigateNextStop(undefined), true);
+  assert.equal(normalizeAutoNavigateNextStop(true), true);
+  assert.equal(normalizeAutoNavigateNextStop(false), false);
+
+  const missing = normalizeState({
+    settings: { preferredNavApp: 'waze', itemTypes: [], billingPlan: { tierId: 'tier1_text', cadence: 'monthly' } }
+  });
+  assert.equal(missing.settings.autoNavigateNextStop, true);
+
+  const disabled = normalizeState({
+    settings: { autoNavigateNextStop: false, itemTypes: [], billingPlan: { tierId: 'tier1_text', cadence: 'monthly' } }
+  });
+  assert.equal(disabled.settings.autoNavigateNextStop, false);
+
+  const stops = [
+    { id: 'a', status: 'done', address: '120 Oak St', customerName: 'Oak St Bakery' },
+    { id: 'b', status: 'pending', address: '410 Pine Ave', customerName: 'Pine Dental Clinic', notes: 'Front desk' },
+    { id: 'c', status: 'pending', address: '75 Maple St' }
+  ];
+  assert.equal(firstPendingStop(stops).id, 'b');
+  assert.equal(autoNavigateTarget(stops).id, 'b');
+  assert.equal(autoNavigateTarget([{ id: 'z', status: 'done', address: '1 Main' }]), null);
+  assert.equal(autoNavigateTarget([
+    { id: 'n1', status: 'pending', address: '', lat: null, lng: null, customerName: 'No Address' },
+    { id: 'n2', status: 'pending', address: '75 Maple St' }
+  ]), null);
+
+  assert.equal(shouldTriggerAutoNavigate({
+    previousStatus: 'pending', nextStatus: 'done', enabled: true, signedIn: true, locked: false
+  }), true);
+  assert.equal(shouldTriggerAutoNavigate({
+    previousStatus: 'attempted', nextStatus: 'done', enabled: true, signedIn: true, locked: false
+  }), true);
+  assert.equal(shouldTriggerAutoNavigate({
+    previousStatus: 'done', nextStatus: 'done', enabled: true, signedIn: true, locked: false
+  }), false);
+  assert.equal(shouldTriggerAutoNavigate({
+    previousStatus: 'pending', nextStatus: 'attempted', enabled: true, signedIn: true, locked: false
+  }), false);
+  assert.equal(shouldTriggerAutoNavigate({
+    previousStatus: 'pending', nextStatus: 'skipped', enabled: true, signedIn: true, locked: false
+  }), false);
+  assert.equal(shouldTriggerAutoNavigate({
+    previousStatus: 'pending', nextStatus: 'done', enabled: false, signedIn: true, locked: false
+  }), false);
+  assert.equal(shouldTriggerAutoNavigate({
+    previousStatus: 'pending', nextStatus: 'done', enabled: true, signedIn: false, locked: false
+  }), false);
+  assert.equal(shouldTriggerAutoNavigate({
+    previousStatus: 'pending', nextStatus: 'done', enabled: true, signedIn: true, locked: true
+  }), false);
+
+  const next = autoNavigateTarget(stops);
+  const url = buildNavigationUrl(next, 'google_maps', 'web');
+  assert.equal(isSafeNavigationUrl(url), true);
+  assert.equal(url.includes('410 Pine Ave') || url.includes(encodeURIComponent('410 Pine Ave')), true);
+  assert.equal(url.includes('Pine Dental Clinic'), false);
+  assert.equal(url.includes('Front desk'), false);
+  assert.equal(autoNavigateBannerLabel(next), 'Navigate to 410 Pine Ave');
+  assert.equal(autoNavigateBannerLabel({ lat: 43.6, lng: -116.2 }), 'Navigate to Next Stop');
+  assert.equal(autoNavigateBannerLabel(next, { privacyBlurred: true }), 'Navigate to Next Stop');
+  assert.equal(autoNavigateBannerLabel(next).includes('Pine Dental'), false);
+
+  const apostropheNext = { status: 'pending', address: "123 O'Brien Rd, Coeur d'Alene, ID", customerName: "O'Brien Clinic" };
+  const apostropheUrl = buildNavigationUrl(apostropheNext, 'google_maps', 'web');
+  assert.equal(isSafeNavigationUrl(apostropheUrl), true);
+  assert.equal(apostropheUrl.includes('%27'), true);
+  assert.equal(apostropheUrl.includes("'"), false);
+  assert.equal(autoNavigateBannerLabel(apostropheNext).includes("O'Brien Clinic"), false);
+
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'auto-nav-driver',
+    passphrase: 'auto-nav-driver-pass',
+    profile: { clientName: 'Sample Client', useProductSpecifics: false }
+  });
+  assert.equal(Store.get().settings.autoNavigateNextStop, true);
+  Store.update((st) => { st.settings.autoNavigateNextStop = false; });
+  await Store.flush();
+  const raw = [];
+  for (let i = 0; i < localStorage.length; i++) raw.push(localStorage.getItem(localStorage.key(i)) || '');
+  const joined = raw.join('\n');
+  assert.equal(joined.includes('autoNavigateNextStop'), false);
+  Store.lockSession();
+  await Store.login('auto-nav-driver', 'auto-nav-driver-pass');
+  assert.equal(Store.get().settings.autoNavigateNextStop, false);
+
+  const fs = await import('node:fs');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.match(app, /auto-navigate-next-stop/);
+  assert.match(app, /Auto-navigate to next stop/);
+  assert.match(app, /Opens your nav app right after a stop is completed/);
+  assert.match(app, /maybeAutoNavigateAfterCompletion/);
+  assert.match(app, /buildNavigationUrl\(next, preferredNavApp\(\), detectNavPlatform\(\)\)/);
+  assert.match(app, /isSafeNavigationUrl\(url\)/);
+  assert.match(app, /rel = 'noopener noreferrer'/);
+  assert.match(app, /target = '_blank'/);
+  const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /id="auto-nav-banner"/);
+});
+
 await check('field-test account bypass flag defaults on and can be overridden for tests', () => {
   assert.equal(TEST_RUN_ACCOUNT_BYPASS, true);
   assert.equal(isAccountBypassEnabled(), true);
@@ -1975,6 +2084,7 @@ await check('local Field Test session persists route data without creating an ac
   assert.equal(Store.get().profile.isTestProfile, true);
   assert.equal(Store.get().profile.useProductSpecifics, true);
   assert.equal(Store.get().settings.billingPlan.tierId, 'tier2_ptt');
+  assert.equal(Store.get().settings.autoNavigateNextStop, true);
   assert.equal(isLiveVoiceTier(Store.get().settings.billingPlan.tierId), false);
 
   const date = todayKey();
@@ -1990,6 +2100,7 @@ await check('local Field Test session persists route data without creating an ac
       phaseTimes: {}
     };
     st.settings.preferredNavApp = 'waze';
+    st.settings.autoNavigateNextStop = false;
     st.profile.quietModeHintSeen = true;
   });
   Store.logStopResult(date, 'st_field', {
@@ -2014,12 +2125,14 @@ await check('local Field Test session persists route data without creating an ac
   assert.equal(Store.isLocalTestSession(), true);
   assert.equal(Store.needsLogin(), false);
   assert.equal(Store.get().settings.preferredNavApp, 'waze');
+  assert.equal(Store.get().settings.autoNavigateNextStop, false);
 
   await Store.initEncrypted();
   assert.equal(Store.needsLogin(), true);
   await Store.startLocalTestSession();
   assert.equal(Store.get().profile.clientName, LOCAL_TEST_CLIENT_NAME);
   assert.equal(Store.get().settings.preferredNavApp, 'waze');
+  assert.equal(Store.get().settings.autoNavigateNextStop, false);
   assert.equal(Store.get().profile.quietModeHintSeen, true);
   const restored = Store.getDay(date);
   assert.equal(restored.stops[0].customerName, 'Oak St Bakery');
