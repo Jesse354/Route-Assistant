@@ -934,7 +934,7 @@ function billingScheduleHtml(plan, { prefix = '', editable = true } = {}) {
   const current = normalizeBillingPlan(plan || DEFAULT_BILLING_PLAN);
   const p = prefix || '';
   const disabled = editable ? '' : ' disabled';
-  let html = '<p class="muted small">Choose a Curtis Labs client plan and billing cadence. This records preference only.</p>' +
+  let html = '<p class="muted small">Choose a Rebel Codes client plan and billing cadence. This records preference only.</p>' +
     '<p class="choice-label">Billing cadence</p>' +
     '<div class="choice-grid" role="group" aria-label="Billing cadence">';
   for (const cadence of BILLING_CADENCES) {
