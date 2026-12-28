@@ -72,6 +72,13 @@ import {
   normalizeAutoNavigateNextStop
 } from './navigation.js';
 import { isAccountBypassEnabled } from './config.js';
+import {
+  applySavedPinToStop,
+  formatPinLabel,
+  hasCustomPin,
+  parseLocationPinInput,
+  pinFromObject
+} from './locationPin.js';
 
 const TABS = ['route', 'history', 'reminders', 'settings'];
 let currentTab = 'route';
@@ -185,6 +192,9 @@ function makeStop(p) {
     willCall: !!p.willCall,
     lat: toNumOrNull(p.lat),
     lng: toNumOrNull(p.lng),
+    pinSet: p.pinSet === true || p.hasCustomPin === true,
+    hasCustomPin: p.hasCustomPin === true || p.pinSet === true,
+    locationPin: p.locationPin && typeof p.locationPin === 'object' ? { lat: p.locationPin.lat, lng: p.locationPin.lng } : undefined,
     status: 'pending',
     statusAt: null,
     counts: {},
@@ -736,7 +746,8 @@ function stopCard(s, idx, isNext, total) {
     '<div class="stop-num" aria-label="Stop ' + (idx + 1) + '">' + (idx + 1) + '</div>' +
     '<div class="stop-body">' +
       '<div class="stop-name">' + esc(formatStopDisplay(s)) +
-        (s.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (isNext ? '<span class="badge next">Next</span>' : '') + statusBadge(s) + '</div>' +
+        (s.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (isNext ? '<span class="badge next">Next</span>' : '') +
+        (hasCustomPin(s) ? '<span class="badge pin">Pin</span>' : '') + statusBadge(s) + '</div>' +
       '<div class="stop-address">' + maps + '</div>' +
       (s.notes ? '<div class="stop-notes">' + esc(s.notes) + '</div>' : '') +
       (tags ? '<div class="chips">' + tags + '</div>' : '') +
@@ -804,7 +815,7 @@ function renderRoute() {
   if (nextIdx >= 0) {
     const n = stops[nextIdx];
     html += '<div class="card next-card"><div class="muted small">NEXT STOP &middot; #' + (nextIdx + 1) + '</div>' +
-      '<div class="stop-name">' + esc(formatStopDisplay(n)) + (n.willCall ? '<span class="badge willcall">Will Call</span>' : '') + '</div>' +
+      '<div class="stop-name">' + esc(formatStopDisplay(n)) + (n.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (hasCustomPin(n) ? '<span class="badge pin">Pin</span>' : '') + '</div>' +
       '<div class="stop-address">' + esc(n.address) + '</div>' +
       (n.notes ? '<div class="stop-notes">' + esc(n.notes) + '</div>' : '') +
       '<div class="stop-actions mt-10">' + navigateButtonHtml(n) +
@@ -927,7 +938,36 @@ function renderReminders() {
 function depotSummary(dp) {
   if (!dp || (!dp.address && !hasCoords(dp))) return '<span class="muted">Not set</span>';
   return esc(dp.label || dp.address || '') + (dp.address && dp.label ? ' <span class="muted small">' + esc(dp.address) + '</span>' : '') +
-    (hasCoords(dp) ? ' <span class="badge done">located</span>' : '');
+    (hasCustomPin(dp) ? ' <span class="badge pin">Pin</span>' : (hasCoords(dp) ? ' <span class="badge done">located</span>' : ''));
+}
+
+function pinEditorHtml(prefix, target) {
+  const pin = pinFromObject(target);
+  return '<div class="pin-editor" data-pin-prefix="' + prefix + '">' +
+    '<h3 class="pin-title">Exact GPS pin</h3>' +
+    '<p class="muted small">Use this when the street address is too vague for GPS. The pin is saved for future routes and app updates.</p>' +
+    (pin ? '<p class="pin-current">Saved pin: <b>' + esc(formatPinLabel(pin)) + '</b></p>' : '<p class="muted small">No custom pin saved.</p>') +
+    '<button type="button" class="btn outline block" data-action="pin-current-location" data-pin-target="' + prefix + '">Use Current Location</button>' +
+    '<label for="' + prefix + '-pin-paste">Paste lat, lng or a Maps link</label>' +
+    '<input id="' + prefix + '-pin-paste" placeholder="43.612345, -112.123456" value="' + (pin ? esc(formatPinLabel(pin)) : '') + '" />' +
+    '<div class="grid-2 mt-8">' +
+      '<button type="button" class="btn" data-action="pin-apply-paste" data-pin-target="' + prefix + '">Save pin</button>' +
+      '<button type="button" class="btn ghost" data-action="pin-clear" data-pin-target="' + prefix + '"' + (pin ? '' : ' disabled') + '>Clear pin</button>' +
+    '</div></div>';
+}
+
+function readCurrentPosition() {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation || typeof navigator.geolocation.getCurrentPosition !== 'function') {
+      reject(new Error('Location is not available on this device.'));
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+      () => reject(new Error('Could not read current location. Allow location access and try again.')),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+    );
+  });
 }
 
 function billingScheduleHtml(plan, { prefix = '', editable = true } = {}) {
@@ -1013,6 +1053,14 @@ function renderSettings() {
     '<button class="btn ghost sm mt-8" data-action="edit-depots">Edit depots</button>' +
     '<p class="muted small">Optimize Order looks up addresses and driving times when online, then falls back to on-device ordering if the network is unavailable.</p>' +
   '</div>';
+
+  if (Store.hasRecoverablePriorData()) {
+    html += '<div class="card" id="restore-prior-data"><h2>Restore saved depot</h2>' +
+      '<p class="muted small">A previous sign-in on this device still has encrypted route data. Enter that account once to bring back the saved depot, pins, and settings.</p>' +
+      '<label for="restore-prior-user">Username</label><input id="restore-prior-user" autocomplete="username" />' +
+      '<label for="restore-prior-pass">Password</label><input id="restore-prior-pass" type="password" autocomplete="current-password" />' +
+      '<button class="btn block mt-8" data-action="restore-prior-account">Restore saved data</button></div>';
+  }
 
   const billingPlan = normalizeBillingPlan(billingDraft || s.billingPlan);
   const canEditBilling = Store.isAdmin();
@@ -1325,18 +1373,20 @@ function sheetOpen() { return !!$('#sheet-root').innerHTML; }
 
 function stopFormSheet(stop) {
   const s = stop || makeStop({});
-  openSheet('<h2>' + (stop ? 'Edit stop' : 'Add stop') + '</h2>' +
+  const editing = !!(stop && stop.id);
+  openSheet('<h2>' + (editing ? 'Edit stop' : 'Add stop') + '</h2>' +
     '<div class="grid-2"><div><label for="f-code">Stop number</label><input id="f-code" value="' + esc(s.stopNumber || s.code) + '" /></div>' +
     (useProducts() ? '<div><label for="f-tags">Items / tags</label><input id="f-tags" value="' + esc((s.tags || []).join(', ')) + '" placeholder="Water, Salt" /></div>' : '<div></div>') + '</div>' +
     '<label for="f-name">Customer name</label><input id="f-name" value="' + esc(s.customerName || s.name) + '" />' +
     '<label for="f-address">Address</label><input id="f-address" value="' + esc(s.address) + '" />' +
     '<label for="f-notes">Access / delivery notes</label><textarea id="f-notes" enterkeyhint="done" class="notes-short">' + esc(s.notes) + '</textarea>' +
     '<label class="check-row"><input type="checkbox" id="f-willcall"' + (s.willCall ? ' checked' : '') + ' /> Will Call</label>' +
+    pinEditorHtml('stop', s) +
     '<details><summary class="muted small">Coordinates (optional)</summary><div class="grid-2"><div><label for="f-lat">Latitude</label><input id="f-lat" inputmode="decimal" value="' + (s.lat ?? '') + '" /></div>' +
     '<div><label for="f-lng">Longitude</label><input id="f-lng" inputmode="decimal" value="' + (s.lng ?? '') + '" /></div></div></details>' +
-    '<div class="sheet-actions">' + (stop ? '<button class="btn danger" data-action="delete-stop" data-id="' + s.id + '">Delete</button>' : '') +
+    '<div class="sheet-actions">' + (editing ? '<button class="btn danger" data-action="delete-stop" data-id="' + s.id + '">Delete</button>' : '') +
     '<button class="btn ghost" data-action="close-sheet">Cancel</button>' +
-    '<button class="btn" data-action="save-stop" data-id="' + (stop ? s.id : '') + '">Save</button></div>');
+    '<button class="btn" data-action="save-stop" data-id="' + (editing ? s.id : '') + '">Save</button></div>');
 }
 
 function importSheet() {
@@ -1496,6 +1546,39 @@ function itemSheet(t) {
     '<button class="btn ghost" data-action="close-sheet">Cancel</button><button class="btn" data-action="save-item" data-id="' + (t ? t.id : '') + '">Save</button></div>');
 }
 
+function readDepotDraftFromDom() {
+  if (!$('#ds-label')) return;
+  const read = (p) => ({
+    label: sanitizeText($('#' + p + '-label').value, 80),
+    address: sanitizeText($('#' + p + '-address').value, 240),
+    lat: toNumOrNull($('#' + p + '-lat').value),
+    lng: toNumOrNull($('#' + p + '-lng').value)
+  });
+  const ds = read('ds');
+  const same = $('#de-same') ? $('#de-same').checked : true;
+  const de = same ? { ...ds, sameAsStart: true } : { ...read('de'), sameAsStart: false };
+  Store.update((st) => {
+    const prevStartPin = pinFromObject(st.settings.depotStart);
+    const prevEndPin = pinFromObject(st.settings.depotEnd);
+    st.settings.depotStart = { ...st.settings.depotStart, ...ds };
+    st.settings.depotEnd = { ...st.settings.depotEnd, ...de };
+    if (prevStartPin) {
+      st.settings.depotStart.lat = prevStartPin.lat;
+      st.settings.depotStart.lng = prevStartPin.lng;
+      st.settings.depotStart.pinSet = true;
+      st.settings.depotStart.hasCustomPin = true;
+      st.settings.depotStart.locationPin = { ...prevStartPin };
+    }
+    if (!same && prevEndPin) {
+      st.settings.depotEnd.lat = prevEndPin.lat;
+      st.settings.depotEnd.lng = prevEndPin.lng;
+      st.settings.depotEnd.pinSet = true;
+      st.settings.depotEnd.hasCustomPin = true;
+      st.settings.depotEnd.locationPin = { ...prevEndPin };
+    }
+  });
+}
+
 function depotsSheet() {
   const s = state().settings;
   const f = (p, dp) => '<label for="' + p + '-label">Label</label><input id="' + p + '-label" value="' + esc(dp.label || '') + '" placeholder="e.g. Warehouse" />' +
@@ -1503,8 +1586,9 @@ function depotsSheet() {
     '<div class="grid-2"><div><label for="' + p + '-lat">Latitude (optional)</label><input id="' + p + '-lat" inputmode="decimal" value="' + (dp.lat ?? '') + '" /></div>' +
     '<div><label for="' + p + '-lng">Longitude (optional)</label><input id="' + p + '-lng" inputmode="decimal" value="' + (dp.lng ?? '') + '" /></div></div>';
   openSheet('<h2>Start / End depot</h2>' + f('ds', s.depotStart) +
+    pinEditorHtml('depot-start', s.depotStart) +
     '<hr class="sep" /><label class="check-row"><input type="checkbox" id="de-same"' + (s.depotEnd.sameAsStart ? ' checked' : '') + ' /> End at the same place as start</label>' +
-    '<div id="de-fields"' + (s.depotEnd.sameAsStart ? ' hidden' : '') + '>' + f('de', s.depotEnd) + '</div>' +
+    '<div id="de-fields"' + (s.depotEnd.sameAsStart ? ' hidden' : '') + '>' + f('de', s.depotEnd) + pinEditorHtml('depot-end', s.depotEnd) + '</div>' +
     '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Cancel</button><button class="btn" data-action="save-depots">Save</button></div>');
 }
 
@@ -1652,7 +1736,7 @@ function addStops(list, replace) {
     if (!st.days[selectedDate]) Store.getDay(selectedDate, true);
     const d = st.days[selectedDate];
     if (replace) d.stops = [];
-    for (const p of list) d.stops.push(makeStop(p));
+    for (const p of list) d.stops.push(applySavedPinToStop(makeStop(p), st.settings.locationPins || {}));
   });
 }
 
@@ -1663,13 +1747,18 @@ async function optimizeRoute() {
   if (pending.length < 2) { toast('Need at least 2 pending stops.'); return; }
   const settings = state().settings;
   const start = { ...settings.depotStart };
-  const end = settings.depotEnd.sameAsStart ? { ...settings.depotStart } : { ...settings.depotEnd };
+  const startPin = pinFromObject(start);
+  if (startPin) { start.lat = startPin.lat; start.lng = startPin.lng; }
+  const endSource = settings.depotEnd.sameAsStart ? settings.depotStart : settings.depotEnd;
+  const end = { ...endSource };
+  const endPin = pinFromObject(end);
+  if (endPin) { end.lat = endPin.lat; end.lng = endPin.lng; }
   Store.saveOptimizeSnapshot(selectedDate);
   optimizeBusy = true;
   optimizeStatus = 'Looking up roads and driving times…';
   render();
   try {
-    const copies = d.stops.map((s) => ({ ...s }));
+    const copies = d.stops.map((s) => applySavedPinToStop({ ...s }, settings.locationPins || {}));
     const result = await optimizeRoadRoute(copies, start, end, {
       geocodeCache: state().geocodeCache,
       onProgress: (p) => {
@@ -2472,9 +2561,17 @@ document.addEventListener('click', async (e) => {
       tags: ($('#f-tags') ? $('#f-tags').value : '').split(/[,;]/).map((t) => t.trim()).filter(Boolean), willCall: $('#f-willcall').checked,
       lat: toNumOrNull($('#f-lat').value), lng: toNumOrNull($('#f-lng').value)
     };
+    const pastedPin = parseLocationPinInput($('#stop-pin-paste') ? $('#stop-pin-paste').value : '');
+    if (pastedPin) {
+      p.lat = pastedPin.lat;
+      p.lng = pastedPin.lng;
+      p.pinSet = true;
+      p.hasCustomPin = true;
+      p.locationPin = pastedPin;
+    }
     if (!p.name.trim() && !p.address.trim()) { toast('Enter a name or address.'); return; }
     if (id) {
-      Store.update(() => {
+      Store.update((st) => {
         const s = findStop(id);
         if (!s) return;
         const addrChanged = s.address !== sanitizeText(p.address, 240);
@@ -2486,11 +2583,21 @@ document.addEventListener('click', async (e) => {
         s.notes = sanitizeText(p.notes, 500);
         s.tags = p.tags.map((t) => sanitizeText(t, 60)).filter(Boolean);
         s.willCall = !!p.willCall;
+        const keepPin = hasCustomPin(s) || !!pastedPin;
         s.lat = p.lat;
         s.lng = p.lng;
-        if (addrChanged && p.lat == null) { s.lat = null; s.lng = null; }
+        if (keepPin) applySavedPinToStop(s, st.settings.locationPins || {});
+        else if (addrChanged && p.lat == null) { s.lat = null; s.lng = null; }
       });
-    } else addStops([p], false);
+      if (pastedPin) Store.setStopLocationPin(id, pastedPin.lat, pastedPin.lng);
+    } else {
+      addStops([p], false);
+      if (pastedPin) {
+        const dayStops = (Store.getDay(selectedDate) || {}).stops || [];
+        const added = dayStops[dayStops.length - 1];
+        if (added) Store.setStopLocationPin(added.id, pastedPin.lat, pastedPin.lng);
+      }
+    }
     closeSheet(); render(); toast(id ? 'Stop saved' : 'Stop added');
     return;
   }
@@ -2731,13 +2838,109 @@ document.addEventListener('click', async (e) => {
     closeSheet(); render();
     return;
   }
+  if (a === 'pin-current-location' || a === 'pin-apply-paste' || a === 'pin-clear') {
+    const target = el.dataset.pinTarget;
+    try {
+      let pin = null;
+      if (a === 'pin-apply-paste') {
+        const input = $('#' + target + '-pin-paste');
+        pin = parseLocationPinInput(input ? input.value : '');
+        if (!pin) { toast('Paste lat, lng or a Maps link with coordinates.'); return; }
+      } else if (a === 'pin-current-location') {
+        toast('Reading current location…');
+        pin = await readCurrentPosition();
+      }
+      if (target === 'stop') {
+        const stopId = ($('[data-action="save-stop"]') && $('[data-action="save-stop"]').dataset.id) || '';
+        if (a === 'pin-clear') {
+          if (stopId) Store.clearStopLocationPin(stopId);
+          if ($('#f-lat')) $('#f-lat').value = '';
+          if ($('#f-lng')) $('#f-lng').value = '';
+          toast('Stop pin cleared');
+        } else {
+          if ($('#f-lat')) $('#f-lat').value = String(pin.lat);
+          if ($('#f-lng')) $('#f-lng').value = String(pin.lng);
+          if (stopId) Store.setStopLocationPin(stopId, pin.lat, pin.lng);
+          toast('Stop pin saved');
+        }
+        const draft = {
+          stopNumber: $('#f-code') ? $('#f-code').value : '',
+          customerName: $('#f-name') ? $('#f-name').value : '',
+          name: $('#f-name') ? $('#f-name').value : '',
+          address: $('#f-address') ? $('#f-address').value : '',
+          notes: $('#f-notes') ? $('#f-notes').value : '',
+          tags: ($('#f-tags') ? $('#f-tags').value : '').split(/[,;]/).map((t) => t.trim()).filter(Boolean),
+          willCall: $('#f-willcall') ? $('#f-willcall').checked : false,
+          lat: a === 'pin-clear' ? null : (pin ? pin.lat : toNumOrNull($('#f-lat') && $('#f-lat').value)),
+          lng: a === 'pin-clear' ? null : (pin ? pin.lng : toNumOrNull($('#f-lng') && $('#f-lng').value)),
+          pinSet: a !== 'pin-clear' && !!pin,
+          hasCustomPin: a !== 'pin-clear' && !!pin,
+          locationPin: a === 'pin-clear' ? null : pin
+        };
+        if (stopId) {
+          const existing = findStop(stopId) || {};
+          stopFormSheet({ ...existing, ...draft, id: stopId });
+        } else {
+          stopFormSheet({ ...draft, id: '' });
+        }
+        return;
+      }
+      const which = target === 'depot-end' ? 'end' : 'start';
+      readDepotDraftFromDom();
+      if (a === 'pin-clear') Store.clearDepotLocationPin(which);
+      else Store.setDepotLocationPin(which, pin.lat, pin.lng);
+      toast(a === 'pin-clear' ? 'Depot pin cleared' : 'Depot pin saved');
+      depotsSheet();
+    } catch (err) {
+      toast(err.message || 'Could not update the pin');
+    }
+    return;
+  }
+  if (a === 'restore-prior-account') {
+    const username = $('#restore-prior-user') ? $('#restore-prior-user').value : '';
+    const passphrase = $('#restore-prior-pass') ? $('#restore-prior-pass').value : '';
+    try {
+      await Store.restorePriorAccountIntoCurrentSession({ username, passphrase });
+      render();
+      toast('Saved depot and route data restored');
+    } catch (err) {
+      toast(err.message || 'Could not restore saved data');
+    }
+    return;
+  }
   if (a === 'edit-depots') { depotsSheet(); return; }
   if (a === 'save-depots') {
     const read = (p) => ({ label: sanitizeText($('#' + p + '-label').value, 80), address: sanitizeText($('#' + p + '-address').value, 240), lat: toNumOrNull($('#' + p + '-lat').value), lng: toNumOrNull($('#' + p + '-lng').value) });
     const ds = read('ds');
     const same = $('#de-same').checked;
     const de = same ? { ...ds, sameAsStart: true } : { ...read('de'), sameAsStart: false };
-    Store.update((st) => { st.settings.depotStart = ds; st.settings.depotEnd = de; });
+    Store.update((st) => {
+      const prevStartPin = pinFromObject(st.settings.depotStart);
+      const prevEndPin = pinFromObject(st.settings.depotEnd);
+      st.settings.depotStart = ds;
+      st.settings.depotEnd = de;
+      if (prevStartPin) applySavedPinToStop(st.settings.depotStart, {});
+      if (prevStartPin) {
+        st.settings.depotStart.lat = prevStartPin.lat;
+        st.settings.depotStart.lng = prevStartPin.lng;
+        st.settings.depotStart.pinSet = true;
+        st.settings.depotStart.hasCustomPin = true;
+        st.settings.depotStart.locationPin = { ...prevStartPin };
+      }
+      if (!same && prevEndPin) {
+        st.settings.depotEnd.lat = prevEndPin.lat;
+        st.settings.depotEnd.lng = prevEndPin.lng;
+        st.settings.depotEnd.pinSet = true;
+        st.settings.depotEnd.hasCustomPin = true;
+        st.settings.depotEnd.locationPin = { ...prevEndPin };
+      } else if (same && prevStartPin) {
+        st.settings.depotEnd.lat = prevStartPin.lat;
+        st.settings.depotEnd.lng = prevStartPin.lng;
+        st.settings.depotEnd.pinSet = true;
+        st.settings.depotEnd.hasCustomPin = true;
+        st.settings.depotEnd.locationPin = { ...prevStartPin };
+      }
+    });
     closeSheet(); render(); toast('Depots saved');
     return;
   }

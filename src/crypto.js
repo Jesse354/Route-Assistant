@@ -98,14 +98,25 @@ async function idbPutKey(id, key) {
   });
 }
 
+/** Read the existing device AES-256-GCM key. Never mints a replacement key. */
+export async function getExistingDeviceKey() {
+  const subtle = getSubtle();
+  if (!subtle) return null;
+  return idbGetKey(DEVICE_KEY_ID);
+}
+
 /** Generate or retrieve a non-extractable device AES-256-GCM key stored in IndexedDB. */
 export async function getOrCreateDeviceKey() {
   const subtle = getSubtle();
   if (!subtle) return null;
-  const existing = await idbGetKey(DEVICE_KEY_ID);
+  const existing = await getExistingDeviceKey();
   if (existing) return existing;
   const key = await subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-  await idbPutKey(DEVICE_KEY_ID, key);
+  const stored = await idbPutKey(DEVICE_KEY_ID, key);
+  if (!stored) {
+    const raced = await getExistingDeviceKey();
+    if (raced) return raced;
+  }
   return key;
 }
 

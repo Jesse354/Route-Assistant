@@ -48,8 +48,15 @@ const {
   isAccountBypassEnabled,
   LOCAL_TEST_CLIENT_NAME,
   LOCAL_TEST_PROFILE_ID,
-  LOCAL_TEST_SESSION_KEY
+  LOCAL_TEST_SESSION_KEY,
+  LOCAL_TEST_WRAP_KEY,
+  DEVICE_PREFS_KEY
 } = await import('../src/config.js');
+const {
+  parseLocationPinInput,
+  lookupLocationPin,
+  formatPinLabel
+} = await import('../src/locationPin.js');
 const { PBKDF2_ITERATIONS, LEGACY_PBKDF2_ITERATIONS } = await import('../src/crypto.js');
 const { lockoutBackoffMs, LOCKOUT_KEY } = await import('../src/lockout.js');
 const { csvCell } = await import('../src/xlsxExport.js');
@@ -1919,7 +1926,9 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.9\.2/);
+  assert.match(sw, /route-assistant-app-v2\.10\.0/);
+  assert.match(sw, /src\/locationPin\.js/);
+  assert.equal(/localStorage\.clear|indexedDB\.deleteDatabase/.test(sw), false);
   assert.match(sw, /src\/config\.js/);
   assert.match(sw, /src\/navigation\.js/);
 });
@@ -2207,6 +2216,241 @@ await check('bypass-disabled account flow still creates, isolates, and signs in'
   Store.logout();
   assert.equal(Store.needsLogin(), true);
   delete globalThis.__RA_ACCOUNT_BYPASS__;
+});
+
+const WATER_PLANT_DEPOT = {
+  label: 'Water plant',
+  address: 'Simplot Road Plant',
+  lat: 43.012345,
+  lng: -112.434567
+};
+
+await check('saved depot survives Field Test reload and a simulated PWA rebuild', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  Store.update((st) => {
+    st.settings.depotStart = { ...WATER_PLANT_DEPOT };
+    st.settings.depotEnd = { ...WATER_PLANT_DEPOT, sameAsStart: true };
+    st.settings.preferredNavApp = 'google_maps';
+    st.profile.quietModeHintSeen = true;
+  });
+  await Store.flush();
+  assert.equal(Store.get().settings.depotStart.label, 'Water plant');
+
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  assert.equal(Store.get().settings.depotStart.label, 'Water plant');
+  assert.equal(Store.get().settings.depotStart.address, 'Simplot Road Plant');
+  assert.equal(Store.get().settings.depotStart.lat, 43.012345);
+  assert.equal(Store.get().settings.depotStart.lng, -112.434567);
+  assert.equal(Store.get().settings.preferredNavApp, 'google_maps');
+  assert.equal(Store.get().profile.quietModeHintSeen, true);
+});
+
+await check('legacy string depot and schemaVersion 2 migrate without wiping the water plant', () => {
+  const migrated = normalizeState({
+    schemaVersion: 2,
+    settings: {
+      depotStart: 'Water plant, Simplot Road',
+      depotEnd: { address: 'Water plant, Simplot Road', sameAsStart: true }
+    },
+    days: {},
+    history: []
+  });
+  assert.equal(migrated.settings.depotStart.address, 'Water plant, Simplot Road');
+  assert.equal(migrated.settings.depotEnd.address, 'Water plant, Simplot Road');
+  assert.equal(migrated.schemaVersion, 3);
+});
+
+await check('failed Field Test unwrap never overwrites saved depot ciphertext', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  Store.update((st) => {
+    st.settings.depotStart = { ...WATER_PLANT_DEPOT };
+  });
+  await Store.flush();
+  const wrapBefore = localStorage.getItem(LOCAL_TEST_WRAP_KEY);
+  const stateKey = clientStateKey(LOCAL_TEST_PROFILE_ID);
+  const cipherBefore = localStorage.getItem(stateKey);
+  assert.ok(wrapBefore);
+  assert.ok(cipherBefore);
+
+  localStorage.setItem(LOCAL_TEST_WRAP_KEY, Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64'));
+  await Store.initEncrypted();
+  let failed = false;
+  try {
+    await Store.startLocalTestSession();
+  } catch (_) {
+    failed = true;
+  }
+  assert.equal(failed, true);
+  assert.equal(localStorage.getItem(stateKey), cipherBefore);
+
+  localStorage.setItem(LOCAL_TEST_WRAP_KEY, wrapBefore);
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  assert.equal(Store.get().settings.depotStart.label, 'Water plant');
+  assert.equal(Store.get().settings.depotStart.address, 'Simplot Road Plant');
+});
+
+await check('account depot is recovered into Field Test after a bypass upgrade', async () => {
+  globalThis.__RA_ACCOUNT_BYPASS__ = false;
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.createAccount({
+    username: 'depot-driver',
+    passphrase: 'depot-driver-pass',
+    profile: { clientName: 'Culligan', useProductSpecifics: true, products: DEFAULT_ITEM_TYPES }
+  });
+  Store.update((st) => {
+    st.settings.depotStart = { ...WATER_PLANT_DEPOT };
+    st.settings.depotEnd = { ...WATER_PLANT_DEPOT, sameAsStart: true };
+  });
+  await Store.flush();
+  Store.logout();
+
+  globalThis.__RA_ACCOUNT_BYPASS__ = true;
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  assert.equal(Store.get().settings.depotStart.label, 'Water plant');
+  assert.equal(Store.get().settings.depotStart.address, 'Simplot Road Plant');
+  delete globalThis.__RA_ACCOUNT_BYPASS__;
+});
+
+await check('device prefs sidecar restores a depot if the active partition is empty', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  Store.update((st) => {
+    st.settings.depotStart = { ...WATER_PLANT_DEPOT };
+  });
+  await Store.flush();
+  assert.ok(localStorage.getItem(DEVICE_PREFS_KEY));
+  const sidecar = localStorage.getItem(DEVICE_PREFS_KEY);
+  localStorage.removeItem(clientStateKey(LOCAL_TEST_PROFILE_ID));
+  localStorage.setItem(DEVICE_PREFS_KEY, sidecar);
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  assert.equal(Store.get().settings.depotStart.label, 'Water plant');
+  assert.equal(Store.get().settings.depotStart.address, 'Simplot Road Plant');
+});
+
+await check('parseLocationPinInput reads lat/lng pairs and Maps URLs', () => {
+  assert.deepEqual(parseLocationPinInput('43.123456, -112.654321'), { lat: 43.123456, lng: -112.654321 });
+  assert.deepEqual(parseLocationPinInput('https://www.google.com/maps/@43.111,-112.222,17z'), { lat: 43.111, lng: -112.222 });
+  assert.deepEqual(parseLocationPinInput('https://maps.apple.com/?ll=43.333,-112.444'), { lat: 43.333, lng: -112.444 });
+  assert.deepEqual(parseLocationPinInput('https://www.google.com/maps/dir/?api=1&destination=43.55,-112.66'), { lat: 43.55, lng: -112.66 });
+  assert.equal(parseLocationPinInput('Simplot Road'), null);
+});
+
+await check('stop pins save, update, clear, survive reload, and apply to a future route stop', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  const today = todayKey();
+  Store.update((st) => {
+    st.days[today] = {
+      date: today,
+      stops: [{
+        id: 'st_hall', stopNumber: 'FH-100', code: 'FH-100',
+        customerName: 'Fort Hall Gaming Commission', name: 'Fort Hall Gaming Commission',
+        address: 'Simplot Road', notes: '', tags: [], status: 'pending', counts: {}, bottleReturns: 0, logNote: ''
+      }],
+      phase: 'before',
+      phaseTimes: {}
+    };
+  });
+  Store.setStopLocationPin('st_hall', 43.0271, -112.4382);
+  await Store.flush();
+  assert.equal(Store.getDay(today).stops[0].pinSet, true);
+  assert.equal(Store.getDay(today).stops[0].lat, 43.0271);
+  assert.equal(lookupLocationPin(Store.get().settings.locationPins, Store.getDay(today).stops[0]).lng, -112.4382);
+
+  Store.setStopLocationPin('st_hall', 43.0275, -112.4388);
+  assert.equal(Store.getDay(today).stops[0].lat, 43.0275);
+
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  assert.equal(Store.getDay(today).stops[0].lat, 43.0275);
+  assert.equal(Store.getDay(today).stops[0].lng, -112.4388);
+  assert.equal(Store.getDay(today).stops[0].pinSet, true);
+
+  const future = '2099-01-02';
+  Store.update((st) => {
+    st.days[future] = {
+      date: future,
+      stops: [{
+        id: 'st_hall_future', stopNumber: 'FH-100', code: 'FH-100',
+        customerName: 'Fort Hall Gaming Commission', name: 'Fort Hall Gaming Commission',
+        address: 'Simplot Road', notes: '', tags: [], status: 'pending', counts: {}, bottleReturns: 0, logNote: ''
+      }],
+      phase: 'before',
+      phaseTimes: {}
+    };
+  });
+  Store.applySavedPinsToDay(future);
+  assert.equal(Store.getDay(future).stops[0].lat, 43.0275);
+  assert.equal(Store.getDay(future).stops[0].pinSet, true);
+
+  const navStop = Store.getDay(future).stops[0];
+  const google = buildNavigationUrl(navStop, 'google_maps', 'web');
+  const apple = buildNavigationUrl(navStop, 'apple_maps', 'ios');
+  const waze = buildNavigationUrl(navStop, 'waze', 'android');
+  assert.equal(google.includes('destination=43.0275,-112.4388'), true);
+  assert.equal(google.includes('Simplot'), false);
+  assert.equal(apple.includes('daddr=43.0275,-112.4388'), true);
+  assert.equal(waze, 'https://waze.com/ul?ll=43.0275,-112.4388&navigate=yes');
+
+  Store.clearStopLocationPin('st_hall');
+  Store.clearStopLocationPin('st_hall_future');
+  assert.equal(Store.getDay(today).stops[0].pinSet, false);
+  assert.equal(lookupLocationPin(Store.get().settings.locationPins, { stopNumber: 'FH-100' }), null);
+});
+
+await check('custom depot pin persists across reload and is kept with depot settings', async () => {
+  await Store.wipeAllData();
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  Store.update((st) => {
+    st.settings.depotStart = { label: 'Water plant', address: 'Simplot Road', lat: null, lng: null };
+    st.settings.depotEnd = { label: 'Water plant', address: 'Simplot Road', lat: null, lng: null, sameAsStart: true };
+  });
+  Store.setDepotLocationPin('start', 43.001122, -112.334455);
+  await Store.flush();
+  assert.equal(Store.get().settings.depotStart.pinSet, true);
+  assert.equal(Store.get().settings.depotStart.lat, 43.001122);
+  assert.equal(formatPinLabel(Store.get().settings.depotStart.locationPin), '43.001122, -112.334455');
+
+  await Store.initEncrypted();
+  await Store.startLocalTestSession();
+  assert.equal(Store.get().settings.depotStart.label, 'Water plant');
+  assert.equal(Store.get().settings.depotStart.address, 'Simplot Road');
+  assert.equal(Store.get().settings.depotStart.pinSet, true);
+  assert.equal(Store.get().settings.depotStart.lat, 43.001122);
+  assert.equal(Store.get().settings.depotStart.lng, -112.334455);
+  assert.equal(Store.get().settings.depotEnd.lat, 43.001122);
+
+  Store.setDepotLocationPin('start', 43.0099, -112.3388);
+  assert.equal(Store.get().settings.depotStart.lat, 43.0099);
+  Store.clearDepotLocationPin('start');
+  assert.equal(Store.get().settings.depotStart.pinSet, false);
+  assert.equal(Store.get().settings.depotStart.lat, null);
+  assert.equal(Store.get().settings.depotStart.address, 'Simplot Road');
+});
+
+await check('service worker updates never clear persisted client storage', async () => {
+  const fs = await import('node:fs');
+  const sw = fs.readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  const optimize = fs.readFileSync(new URL('../src/optimize.js', import.meta.url), 'utf8');
+  assert.equal(/localStorage|indexedDB|sessionStorage/.test(sw), false);
+  assert.match(app, /Use Current Location/);
+  assert.match(app, /pin-current-location/);
+  assert.match(app, /setDepotLocationPin/);
+  assert.equal(optimize.includes('locationPin'), false);
+  assert.equal(optimize.includes('Use Current Location'), false);
 });
 
 console.log('\n' + passed + ' unit checks passed');

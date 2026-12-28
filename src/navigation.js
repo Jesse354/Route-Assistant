@@ -62,12 +62,29 @@ export function encodeNavComponent(value) {
 
 export function validNavCoords(stop) {
   if (!stop || typeof stop !== 'object') return null;
-  if (stop.lat == null || stop.lng == null || stop.lat === '' || stop.lng === '') return null;
-  const lat = typeof stop.lat === 'number' ? stop.lat : Number(stop.lat);
-  const lng = typeof stop.lng === 'number' ? stop.lng : Number(stop.lng);
+  const pinLat = stop.pinSet === true || stop.hasCustomPin === true
+    ? (stop.pinLat != null ? stop.pinLat : (stop.locationPin && stop.locationPin.lat))
+    : null;
+  const pinLng = stop.pinSet === true || stop.hasCustomPin === true
+    ? (stop.pinLng != null ? stop.pinLng : (stop.locationPin && stop.locationPin.lng))
+    : null;
+  const latRaw = pinLat != null && pinLat !== '' ? pinLat : stop.lat;
+  const lngRaw = pinLng != null && pinLng !== '' ? pinLng : stop.lng;
+  if (latRaw == null || lngRaw == null || latRaw === '' || lngRaw === '') return null;
+  const lat = typeof latRaw === 'number' ? latRaw : Number(latRaw);
+  const lng = typeof lngRaw === 'number' ? lngRaw : Number(lngRaw);
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
   if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
   return { lat, lng };
+}
+
+export function stopHasCustomPin(stop) {
+  if (!stop || typeof stop !== 'object') return false;
+  if (stop.pinSet === true || stop.hasCustomPin === true) return !!validNavCoords(stop);
+  if (stop.locationPin && typeof stop.locationPin === 'object') {
+    return validNavCoords({ lat: stop.locationPin.lat, lng: stop.locationPin.lng }) != null;
+  }
+  return false;
 }
 
 function encodedAddress(stop) {
@@ -76,9 +93,10 @@ function encodedAddress(stop) {
 }
 
 function destinationToken(stop) {
+  const coords = validNavCoords(stop);
+  if (stopHasCustomPin(stop) && coords) return coords.lat + ',' + coords.lng;
   const encoded = encodedAddress(stop);
   if (encoded) return encoded;
-  const coords = validNavCoords(stop);
   return coords ? (coords.lat + ',' + coords.lng) : '';
 }
 

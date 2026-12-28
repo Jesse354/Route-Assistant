@@ -4,6 +4,7 @@
 import {
   isCryptoAvailable,
   getOrCreateDeviceKey,
+  getExistingDeviceKey,
   deriveKeyFromSecret,
   deriveExtractableKeyFromSecret,
   encryptJson,
@@ -34,7 +35,10 @@ import {
   LOCAL_TEST_CLIENT_NAME,
   LOCAL_TEST_PROFILE_ID,
   LOCAL_TEST_SESSION_KEY,
-  LOCAL_TEST_WRAP_KEY
+  LOCAL_TEST_WRAP_KEY,
+  DEVICE_SESSION_KEY,
+  DEVICE_PREFS_KEY,
+  LAST_PROFILE_KEY
 } from './config.js';
 import {
   registerAccount,
@@ -82,6 +86,14 @@ import {
   CULLIGAN_TEST_CLIENT_NAME
 } from './profile.js';
 import { normalizeNavApp, DEFAULT_NAV_APP } from './navigation.js';
+import {
+  applyPinToTarget,
+  applySavedPinToStop,
+  lookupLocationPin,
+  normalizePin,
+  pinFromObject,
+  writeLocationPinKeys
+} from './locationPin.js';
 
 const LEGACY_STORAGE_KEY = 'route-assistant_state_v1';
 const ENC_STORAGE_KEY = 'route-assistant_enc_v2';
@@ -189,12 +201,13 @@ export function createDefaultState(profile = {}) {
     },
     settings: {
       itemTypes,
-      depotStart: { label: '', address: '', lat: null, lng: null },
-      depotEnd: { label: '', address: '', lat: null, lng: null, sameAsStart: true },
+      depotStart: { label: '', address: '', lat: null, lng: null, pinSet: false },
+      depotEnd: { label: '', address: '', lat: null, lng: null, sameAsStart: true, pinSet: false },
       billingPlan: defaultBillingPlan(profile.billingPlan || profile),
       preferredNavApp: DEFAULT_NAV_APP,
       autoNavigateNextStop: true,
-      security: { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, privacyBlur: true }
+      security: { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, privacyBlur: true },
+      locationPins: {}
     },
     days: {},
     history: [],
@@ -230,6 +243,77 @@ function inferAutoReturnBottle(t) {
   return true;
 }
 
+function normalizeDepot(raw, fallback, isEnd) {
+  const base = {
+    label: '',
+    address: '',
+    lat: null,
+    lng: null,
+    pinSet: false,
+    ...(isEnd ? { sameAsStart: true } : {})
+  };
+  const def = fallback && typeof fallback === 'object' ? { ...base, ...fallback } : base;
+  if (typeof raw === 'string') {
+    return { ...def, address: sanitizeText(raw, 240), label: def.label || '' };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...def };
+  const next = {
+    label: sanitizeText(raw.label || '', 80),
+    address: sanitizeText(raw.address || '', 240),
+    lat: toNumOrNull(raw.lat),
+    lng: toNumOrNull(raw.lng),
+    pinSet: raw.pinSet === true || raw.hasCustomPin === true
+  };
+  if (isEnd) next.sameAsStart = typeof raw.sameAsStart === 'boolean' ? raw.sameAsStart : true;
+  const pin = pinFromObject(raw);
+  if (pin) applyPinToTarget(next, pin);
+  else if (next.pinSet) {
+    const coords = normalizePin(next.lat, next.lng);
+    if (coords) applyPinToTarget(next, coords);
+    else next.pinSet = false;
+  }
+  return next;
+}
+
+function normalizeLocationPins(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    const pin = value && typeof value === 'object' ? normalizePin(value.lat, value.lng) : null;
+    const cleanKey = sanitizeText(key, 240);
+    if (!cleanKey || !pin) continue;
+    out[cleanKey] = { lat: pin.lat, lng: pin.lng, updatedAt: value.updatedAt || null };
+  }
+  return out;
+}
+
+function depotHasSavedPlace(depot) {
+  if (!depot || typeof depot !== 'object') return false;
+  return !!(String(depot.address || '').trim() || String(depot.label || '').trim() || pinFromObject(depot) || (Number.isFinite(depot.lat) && Number.isFinite(depot.lng)));
+}
+
+function stateLooksSparse(st) {
+  if (!st || typeof st !== 'object') return true;
+  const settings = st.settings || {};
+  if (depotHasSavedPlace(settings.depotStart) || depotHasSavedPlace(settings.depotEnd)) return false;
+  if (settings.locationPins && Object.keys(settings.locationPins).length) return false;
+  const days = st.days && typeof st.days === 'object' ? Object.values(st.days) : [];
+  if (days.some((day) => day && Array.isArray(day.stops) && day.stops.length)) return false;
+  if (Array.isArray(st.history) && st.history.length) return false;
+  if (Array.isArray(st.reminders) && st.reminders.length) return false;
+  return true;
+}
+
+function applySavedPinsToState(st) {
+  if (!st || !st.settings) return st;
+  const pins = st.settings.locationPins || {};
+  for (const day of Object.values(st.days || {})) {
+    if (!day || !Array.isArray(day.stops)) continue;
+    day.stops = day.stops.map((stop) => applySavedPinToStop(stop, pins));
+  }
+  return st;
+}
+
 function normalizeStop(stop) {
   stop.id = sanitizeText(stop.id || makeUid('st'), 64);
   const stopNumber = asStopNumber(stop.stopNumber != null && stop.stopNumber !== '' ? stop.stopNumber : stop.code);
@@ -249,6 +333,12 @@ function normalizeStop(stop) {
   if (!STOP_STATUSES.includes(stop.status)) stop.status = 'pending';
   stop.lat = toNumOrNull(stop.lat);
   stop.lng = toNumOrNull(stop.lng);
+  const stopPin = pinFromObject(stop);
+  if (stopPin) applyPinToTarget(stop, stopPin);
+  else {
+    stop.pinSet = false;
+    stop.hasCustomPin = false;
+  }
   stop.counts = stop.counts && typeof stop.counts === 'object' ? stop.counts : {};
   stop.bottleReturns = stop.bottleReturns !== null && stop.bottleReturns !== undefined && stop.bottleReturns !== '' && Number.isFinite(Number(stop.bottleReturns)) ? Math.trunc(Number(stop.bottleReturns)) : 0;
   stop.bottleReturnsManuallyEdited = !!stop.bottleReturnsManuallyEdited;
@@ -296,9 +386,9 @@ export function normalizeState(st, profileHint = {}) {
     })), true);
     if (!s.itemTypes.length) s.itemTypes = cloneCulliganProducts();
   }
-  if (!s.depotStart || typeof s.depotStart !== 'object') s.depotStart = def.settings.depotStart;
-  if (!s.depotEnd || typeof s.depotEnd !== 'object') s.depotEnd = def.settings.depotEnd;
-  if (typeof s.depotEnd.sameAsStart !== 'boolean') s.depotEnd.sameAsStart = true;
+  s.depotStart = normalizeDepot(s.depotStart, def.settings.depotStart, false);
+  s.depotEnd = normalizeDepot(s.depotEnd, def.settings.depotEnd, true);
+  s.locationPins = normalizeLocationPins(s.locationPins);
   s.billingPlan = normalizeBillingPlan(
     (s.billingPlan && typeof s.billingPlan === 'object' && (s.billingPlan.tierId || s.billingPlan.cadence))
       ? s.billingPlan
@@ -348,6 +438,9 @@ export function normalizeState(st, profileHint = {}) {
   if (!st.geocodeCache || typeof st.geocodeCache !== 'object' || Array.isArray(st.geocodeCache)) {
     st.geocodeCache = {};
   }
+  applySavedPinsToState(st);
+  if (pinFromObject(st.settings.depotStart)) applyPinToTarget(st.settings.depotStart, pinFromObject(st.settings.depotStart));
+  if (pinFromObject(st.settings.depotEnd)) applyPinToTarget(st.settings.depotEnd, pinFromObject(st.settings.depotEnd));
   return st;
 }
 
@@ -501,10 +594,13 @@ function persist() {
           if (typeof localStorage !== 'undefined') {
             localStorage.setItem(stateKey, JSON.stringify(env));
             localStorage.setItem(geoKey, JSON.stringify(geoEnv));
+            localStorage.setItem(LAST_PROFILE_KEY, JSON.stringify(profileId));
           }
         } catch (_) {}
         await writeIdbMirror(stateKey, env);
         await writeIdbMirror(geoKey, geoEnv);
+        await writeDevicePrefsSidecar(snapshot);
+        await rememberDeviceSession(profileId, key);
       })
       .catch(() => {});
   }
@@ -550,7 +646,7 @@ async function decryptLegacyV1(legacyPin) {
     const legacy = readLegacyPlaintextSync();
     return legacy ? normalizeState(legacy) : createDefaultState({ ...CULLIGAN_PRESET });
   }
-  const deviceKey = await getOrCreateDeviceKey();
+  const deviceKey = await getExistingDeviceKey();
   let env = readJsonKey(ENC_STORAGE_KEY) || await readIdbMirror(ENC_STORAGE_KEY);
   if (env && env.ct && deviceKey) {
     try {
@@ -591,27 +687,216 @@ function indexedDbAvailable() {
   }
 }
 
-async function getLocalTestWrappingKey() {
-  // Device keys live in IndexedDB. Node unit tests have no IndexedDB, and
-  // getOrCreateDeviceKey() would otherwise mint a new in-memory key on every call.
-  if (indexedDbAvailable()) {
-    const deviceKey = await getOrCreateDeviceKey();
-    if (deviceKey) return deviceKey;
-  }
+async function getDurableWrapKey({ create = true } = {}) {
   if (typeof localStorage === 'undefined' || !isCryptoAvailable()) return null;
   let rawB64 = null;
   try { rawB64 = localStorage.getItem(LOCAL_TEST_WRAP_KEY); } catch (_) { rawB64 = null; }
-  if (!rawB64) {
+  if (!rawB64 && create) {
     const raw = new Uint8Array(32);
     crypto.getRandomValues(raw);
     rawB64 = bytesToBase64(raw);
     try { localStorage.setItem(LOCAL_TEST_WRAP_KEY, rawB64); } catch (_) {}
   }
+  if (!rawB64) return null;
   try {
     return await importAesKey(base64ToBytes(rawB64), false);
   } catch (_) {
     return null;
   }
+}
+
+async function listWrappingKeys({ createDurable = false, createDevice = false } = {}) {
+  const keys = [];
+  const durable = await getDurableWrapKey({ create: createDurable });
+  if (durable) keys.push(durable);
+  if (indexedDbAvailable()) {
+    const deviceKey = createDevice ? await getOrCreateDeviceKey() : await getExistingDeviceKey();
+    if (deviceKey) keys.push(deviceKey);
+  }
+  return keys;
+}
+
+async function unwrapWithAnyKey(envelope, keys) {
+  if (!envelope) return null;
+  for (const key of keys) {
+    try {
+      return await unwrapAesKey(envelope, key, true);
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function wrapWithDurableKey(vaultKey) {
+  const wrappingKey = (await getDurableWrapKey({ create: true })) || (await getOrCreateDeviceKey());
+  if (!wrappingKey) throw new Error('Local test session encryption is unavailable');
+  return wrapAesKey(vaultKey, wrappingKey);
+}
+
+async function rememberDeviceSession(profileId, vaultKey) {
+  if (!profileId || !vaultKey) return;
+  try {
+    const wrappedDek = await wrapWithDurableKey(vaultKey);
+    writeJsonKey(DEVICE_SESSION_KEY, { v: 1, profileId, wrappedDek });
+    writeJsonKey(LAST_PROFILE_KEY, profileId);
+  } catch (_) {}
+}
+
+function prefsFromState(st) {
+  const settings = (st && st.settings) || {};
+  return {
+    v: 1,
+    depotStart: settings.depotStart || null,
+    depotEnd: settings.depotEnd || null,
+    locationPins: settings.locationPins || {},
+    preferredNavApp: settings.preferredNavApp,
+    autoNavigateNextStop: settings.autoNavigateNextStop
+  };
+}
+
+async function writeDevicePrefsSidecar(snapshot) {
+  try {
+    const wrap = await getDurableWrapKey({ create: true });
+    if (!wrap) return;
+    const env = await encryptJson(prefsFromState(snapshot), wrap, { mode: 'device-prefs' });
+    writeJsonKey(DEVICE_PREFS_KEY, env);
+    await writeIdbMirror(DEVICE_PREFS_KEY, env);
+  } catch (_) {}
+}
+
+async function readDevicePrefsSidecar() {
+  const keys = await listWrappingKeys({ createDurable: false, createDevice: false });
+  let env = readJsonKey(DEVICE_PREFS_KEY);
+  if (!env) env = await readIdbMirror(DEVICE_PREFS_KEY);
+  if (!env || !env.ct) return null;
+  for (const key of keys) {
+    try {
+      const prefs = await decryptJson(env, key);
+      if (prefs && typeof prefs === 'object') return prefs;
+    } catch (_) {}
+  }
+  return null;
+}
+
+function mergePrefsIntoState(st, prefs) {
+  if (!st || !prefs || typeof prefs !== 'object') return st;
+  if (!st.settings) st.settings = {};
+  if (!depotHasSavedPlace(st.settings.depotStart) && depotHasSavedPlace(prefs.depotStart)) {
+    st.settings.depotStart = normalizeDepot(prefs.depotStart, st.settings.depotStart, false);
+  } else if (st.settings.depotStart && !pinFromObject(st.settings.depotStart) && pinFromObject(prefs.depotStart)) {
+    applyPinToTarget(st.settings.depotStart, pinFromObject(prefs.depotStart));
+  }
+  if (!depotHasSavedPlace(st.settings.depotEnd) && depotHasSavedPlace(prefs.depotEnd)) {
+    st.settings.depotEnd = normalizeDepot(prefs.depotEnd, st.settings.depotEnd, true);
+  } else if (st.settings.depotEnd && !pinFromObject(st.settings.depotEnd) && pinFromObject(prefs.depotEnd)) {
+    applyPinToTarget(st.settings.depotEnd, pinFromObject(prefs.depotEnd));
+  }
+  const incomingPins = normalizeLocationPins(prefs.locationPins);
+  st.settings.locationPins = { ...incomingPins, ...(st.settings.locationPins || {}) };
+  applySavedPinsToState(st);
+  return st;
+}
+
+function listStoredClientProfileIds() {
+  const ids = new Set();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        const match = key && key.match(/^ra_client_(.+)_state$/);
+        if (match && match[1]) ids.add(match[1]);
+      }
+      const lastRaw = localStorage.getItem(LAST_PROFILE_KEY);
+      if (lastRaw) {
+        try {
+          const parsed = JSON.parse(lastRaw);
+          if (typeof parsed === 'string' && parsed) ids.add(parsed);
+          else ids.add(lastRaw);
+        } catch (_) {
+          ids.add(lastRaw);
+        }
+      }
+    }
+  } catch (_) {}
+  return Array.from(ids);
+}
+
+async function readClientEnvelope(profileId) {
+  const stateKey = clientStateKey(profileId);
+  return readJsonKey(stateKey) || await readIdbMirror(stateKey);
+}
+
+async function tryDecryptPartition(profileId, keys) {
+  const env = await readClientEnvelope(profileId);
+  if (!env || !env.ct) return null;
+  for (const key of keys) {
+    try {
+      return normalizeState(await decryptJson(env, key), { profileId });
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function recoverLegacyState() {
+  try {
+    if (!hasLegacyV1Data()) return null;
+    const pinMeta = readJsonKey(PIN_META_KEY);
+    if (pinMeta && pinMeta.salt) return null;
+    return await decryptLegacyV1();
+  } catch (_) {
+    return null;
+  }
+}
+
+function adoptRecoveredState(current, recovered, profileId) {
+  if (!recovered || typeof recovered !== 'object') return current;
+  const next = normalizeState(recovered, { profileId, ...(current && current.profile) });
+  next.profile = {
+    ...(current && current.profile ? current.profile : {}),
+    ...next.profile,
+    profileId,
+    isTestProfile: true,
+    clientName: (current && current.profile && current.profile.clientName) || next.profile.clientName || LOCAL_TEST_CLIENT_NAME
+  };
+  return next;
+}
+
+async function recoverPriorPersistedState(current, profileId, vaultKey) {
+  let next = current;
+  const wrapKeys = await listWrappingKeys({ createDurable: false, createDevice: false });
+  const decryptKeys = vaultKey ? [vaultKey, ...wrapKeys] : wrapKeys;
+
+  if (stateLooksSparse(next) || !depotHasSavedPlace(next.settings && next.settings.depotStart)) {
+    const session = readJsonKey(DEVICE_SESSION_KEY);
+    if (session && session.wrappedDek && session.profileId) {
+      const recoveredKey = await unwrapWithAnyKey(session.wrappedDek, wrapKeys);
+      if (recoveredKey) {
+        const recovered = await tryDecryptPartition(session.profileId, [recoveredKey, ...decryptKeys]);
+        if (recovered && !stateLooksSparse(recovered)) next = adoptRecoveredState(next, recovered, profileId);
+      }
+    }
+  }
+
+  if (stateLooksSparse(next) || !depotHasSavedPlace(next.settings && next.settings.depotStart)) {
+    for (const otherId of listStoredClientProfileIds()) {
+      if (!otherId || otherId === profileId) continue;
+      const recovered = await tryDecryptPartition(otherId, decryptKeys);
+      if (recovered && (!stateLooksSparse(recovered) || depotHasSavedPlace(recovered.settings && recovered.settings.depotStart))) {
+        next = adoptRecoveredState(next, recovered, profileId);
+        break;
+      }
+    }
+  }
+
+  if (stateLooksSparse(next) || !depotHasSavedPlace(next.settings && next.settings.depotStart)) {
+    const legacy = await recoverLegacyState();
+    if (legacy && (!stateLooksSparse(legacy) || depotHasSavedPlace(legacy.settings && legacy.settings.depotStart))) {
+      next = adoptRecoveredState(next, legacy, profileId);
+    }
+  }
+
+  const prefs = await readDevicePrefsSidecar();
+  if (prefs) next = mergePrefsIntoState(next, prefs);
+  return normalizeState(next, localTestProfile(profileId));
 }
 
 function normKey(s) {
@@ -680,20 +965,20 @@ export const Store = {
    * TEST_RUN_ACCOUNT_BYPASS is enabled. Does not create an account registry entry.
    */
   async startLocalTestSession() {
-    const wrappingKey = await getLocalTestWrappingKey();
-    if (!wrappingKey) throw new Error('Local test session encryption is unavailable');
-
+    const existingWrapKeys = await listWrappingKeys({ createDurable: false, createDevice: false });
     let meta = readJsonKey(LOCAL_TEST_SESSION_KEY);
     let profileId = (meta && meta.profileId) || LOCAL_TEST_PROFILE_ID;
+    const existingEnv = await readClientEnvelope(profileId);
     let vaultKey = null;
     if (meta && meta.wrappedDek) {
-      try {
-        vaultKey = await unwrapAesKey(meta.wrappedDek, wrappingKey, true);
-      } catch (_) {
-        vaultKey = null;
-      }
+      vaultKey = await unwrapWithAnyKey(meta.wrappedDek, existingWrapKeys);
+    }
+    if (!vaultKey && existingEnv && existingEnv.ct) {
+      throw new Error('Saved Field Test data is still on this device, but the session key could not be opened. Reload after unlocking the device storage.');
     }
     if (!vaultKey) {
+      const wrappingKey = (await getDurableWrapKey({ create: true })) || (indexedDbAvailable() ? await getOrCreateDeviceKey() : null);
+      if (!wrappingKey) throw new Error('Local test session encryption is unavailable');
       vaultKey = await generateAesKey(true);
       profileId = LOCAL_TEST_PROFILE_ID;
       meta = {
@@ -702,19 +987,28 @@ export const Store = {
         wrappedDek: await wrapAesKey(vaultKey, wrappingKey)
       };
       writeJsonKey(LOCAL_TEST_SESSION_KEY, meta);
+    } else {
+      try {
+        const durable = await getDurableWrapKey({ create: true });
+        if (durable) {
+          meta = {
+            ...(meta || {}),
+            v: 1,
+            profileId,
+            wrappedDek: await wrapAesKey(vaultKey, durable)
+          };
+          writeJsonKey(LOCAL_TEST_SESSION_KEY, meta);
+        }
+      } catch (_) {}
     }
 
-    const existingEnv = readJsonKey(clientStateKey(profileId)) || await readIdbMirror(clientStateKey(profileId));
     let next;
     if (existingEnv && existingEnv.ct) {
-      try {
-        next = await loadClientPartition(profileId, vaultKey);
-      } catch (_) {
-        next = createDefaultState(localTestProfile(profileId));
-      }
+      next = await loadClientPartition(profileId, vaultKey);
     } else {
       next = createDefaultState(localTestProfile(profileId));
     }
+    next = await recoverPriorPersistedState(next, profileId, vaultKey);
     next.profile.profileId = profileId;
     next.profile.isTestProfile = true;
     if (!next.profile.clientName) next.profile.clientName = LOCAL_TEST_CLIENT_NAME;
@@ -753,6 +1047,8 @@ export const Store = {
     clearAuthLockout(created.hash);
     const preset = profile || {};
     state = createDefaultState({ ...preset, profileId: created.profileId });
+    const prefs = await readDevicePrefsSidecar();
+    if (prefs) state = normalizeState(mergePrefsIntoState(state, prefs), { profileId: created.profileId, ...preset });
     persist();
     await persistQueue;
     notify();
@@ -806,13 +1102,15 @@ export const Store = {
       activeAdminKey = migrated.adminKey || activeAdminKey;
       activeClientId = migrated.clientId;
       activeRole = migrated.role;
-      persist();
-      await persistQueue;
       writePinMeta(null);
     } else if (activeRole === ROLE_ADMIN && !activeAdminKey) {
       const refreshed = await authenticateAccount(username, passphrase);
       activeAdminKey = refreshed.adminKey || null;
     }
+    const prefs = await readDevicePrefsSidecar();
+    if (prefs) state = normalizeState(mergePrefsIntoState(state, prefs), { profileId: activeProfileId });
+    persist();
+    await persistQueue;
     clearAuthLockout(auth.hash);
     notify();
     return true;
@@ -927,6 +1225,7 @@ export const Store = {
             }
           }
           clearPinLockout(profileId);
+          persist();
           notify();
           return true;
         } finally {
@@ -1060,6 +1359,127 @@ export const Store = {
     state = normalizeState(next, { profileId: activeProfileId });
     persist();
     notify();
+  },
+
+  hasRecoverablePriorData() {
+    if (depotHasSavedPlace(state.settings && state.settings.depotStart)) return false;
+    if (!stateLooksSparse(state)) return false;
+    return listStoredClientProfileIds().some((id) => id && id !== activeProfileId) || hasLegacyV1Data() || registryHasAccounts();
+  },
+
+  setStopLocationPin(stopId, lat, lng, date = null) {
+    if (locked || !signedIn) return null;
+    const pin = normalizePin(lat, lng);
+    if (!pin) throw new Error('Enter valid latitude and longitude.');
+    let found = null;
+    const applyTo = (stop) => {
+      applyPinToTarget(stop, pin);
+      state.settings.locationPins = writeLocationPinKeys(state.settings.locationPins, stop, pin);
+      found = stop;
+    };
+    if (stopId) {
+      for (const day of Object.values(state.days || {})) {
+        const stop = day && Array.isArray(day.stops) ? day.stops.find((s) => s.id === stopId) : null;
+        if (stop) applyTo(stop);
+      }
+    }
+    if (!found && date && state.days[date]) {
+      const stop = state.days[date].stops.find((s) => s.id === stopId);
+      if (stop) applyTo(stop);
+    }
+    if (found) {
+      for (const day of Object.values(state.days || {})) {
+        if (!day || !Array.isArray(day.stops)) continue;
+        for (const stop of day.stops) applySavedPinToStop(stop, state.settings.locationPins);
+      }
+    }
+    persist();
+    notify();
+    return found;
+  },
+
+  clearStopLocationPin(stopId) {
+    if (locked || !signedIn) return false;
+    let found = null;
+    for (const day of Object.values(state.days || {})) {
+      const stop = day && Array.isArray(day.stops) ? day.stops.find((s) => s.id === stopId) : null;
+      if (!stop) continue;
+      found = stop;
+      state.settings.locationPins = writeLocationPinKeys(state.settings.locationPins, stop, null);
+      applyPinToTarget(stop, null);
+      stop.lat = null;
+      stop.lng = null;
+    }
+    if (!found) return false;
+    persist();
+    notify();
+    return true;
+  },
+
+  applySavedPinsToDay(date) {
+    if (locked || !signedIn) return;
+    const day = date ? state.days[date] : null;
+    if (day && Array.isArray(day.stops)) {
+      day.stops = day.stops.map((stop) => applySavedPinToStop(stop, state.settings.locationPins || {}));
+      persist();
+    }
+  },
+
+  setDepotLocationPin(which, lat, lng) {
+    if (locked || !signedIn) return null;
+    const pin = normalizePin(lat, lng);
+    if (!pin) throw new Error('Enter valid latitude and longitude.');
+    const key = which === 'end' ? 'depotEnd' : 'depotStart';
+    if (!state.settings[key] || typeof state.settings[key] !== 'object') {
+      state.settings[key] = key === 'depotEnd'
+        ? { label: '', address: '', lat: null, lng: null, sameAsStart: true, pinSet: false }
+        : { label: '', address: '', lat: null, lng: null, pinSet: false };
+    }
+    applyPinToTarget(state.settings[key], pin);
+    if (key === 'depotStart' && state.settings.depotEnd && state.settings.depotEnd.sameAsStart) {
+      applyPinToTarget(state.settings.depotEnd, pin);
+    }
+    persist();
+    notify();
+    return state.settings[key];
+  },
+
+  clearDepotLocationPin(which) {
+    if (locked || !signedIn) return false;
+    const key = which === 'end' ? 'depotEnd' : 'depotStart';
+    const depot = state.settings[key];
+    if (!depot || typeof depot !== 'object') return false;
+    applyPinToTarget(depot, null);
+    depot.lat = null;
+    depot.lng = null;
+    if (key === 'depotStart' && state.settings.depotEnd && state.settings.depotEnd.sameAsStart) {
+      applyPinToTarget(state.settings.depotEnd, null);
+      state.settings.depotEnd.lat = null;
+      state.settings.depotEnd.lng = null;
+    }
+    persist();
+    notify();
+    return true;
+  },
+
+  async restorePriorAccountIntoCurrentSession({ username, passphrase } = {}) {
+    if (!signedIn || locked) throw new Error('Open the current session before restoring saved data');
+    const auth = await authenticateAccount(username, passphrase);
+    const recovered = await loadClientPartition(auth.profileId, auth.key);
+    if (!recovered) throw new Error('No saved route data was found for that account');
+    const profileId = activeProfileId;
+    const keepProfile = { ...(state.profile || {}) };
+    state = adoptRecoveredState(state, recovered, profileId);
+    state.profile = {
+      ...state.profile,
+      ...keepProfile,
+      profileId,
+      isTestProfile: localTestSession ? true : keepProfile.isTestProfile === true
+    };
+    persist();
+    await persistQueue;
+    notify();
+    return true;
   },
 
   reset() {
@@ -1251,6 +1671,9 @@ export const Store = {
         willCall: !!s.willCall,
         lat: toNumOrNull(s.lat),
         lng: toNumOrNull(s.lng),
+        pinSet: s.pinSet === true,
+        hasCustomPin: s.hasCustomPin === true || s.pinSet === true,
+        locationPin: s.locationPin && typeof s.locationPin === 'object' ? { lat: s.locationPin.lat, lng: s.locationPin.lng } : undefined,
         status: 'pending',
         statusAt: null,
         counts: {},
@@ -1258,6 +1681,7 @@ export const Store = {
         bottleReturnsManuallyEdited: false,
         logNote: ''
       });
+      applySavedPinToStop(targetDay.stops[targetDay.stops.length - 1], state.settings.locationPins);
       copiedCount++;
     }
     if (copiedCount > 0) {

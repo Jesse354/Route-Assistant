@@ -503,6 +503,7 @@ async function runCustomSchemeAutoNavQa(label, viewport, { userAgent, navApp, sc
     window.__qaSchemeHandoffs = [];
     window.__qaNavOpenBlocked = false;
   });
+  await p.waitForFunction(() => window.__qaLiveVoice && window.__qaLiveVoice.ws && typeof window.__qaLiveVoice.ws.onmessage === 'function');
   await p.evaluate((id) => {
     window.__qaLiveVoice.ws.onmessage({
       data: JSON.stringify({
