@@ -69,7 +69,7 @@ const {
 } = await import('../src/stopNotes.js');
 const { PBKDF2_ITERATIONS, LEGACY_PBKDF2_ITERATIONS } = await import('../src/crypto.js');
 const { lockoutBackoffMs, LOCKOUT_KEY } = await import('../src/lockout.js');
-const { csvCell } = await import('../src/xlsxExport.js');
+const { csvCell, accountNumberOf } = await import('../src/xlsxExport.js');
 const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.js');
 const { parseStopList } = await import('../src/importParser.js');
 const { parseProductList, parseProductXlsx } = await import('../src/productImport.js');
@@ -250,7 +250,8 @@ await check('daily CSV and XLSX include bottle returns, attempted status, and to
   assert.match(csv, /Bottle Returns/);
   assert.match(csv, /Attempted — Nothing Delivered/);
   assert.match(csv, /Oak St Bakery/);
-  assert.match(csv, /'-2/);
+  assert.match(csv, /"-2"/);
+  assert.equal(csv.includes("'-2"), false);
   const bytes = buildDailyXlsxBytes(day, state);
   assert.equal(bytes[0], 0x50);
   assert.equal(bytes[1], 0x4b);
@@ -1060,7 +1061,7 @@ await check('background lock purges in-memory route data until passphrase unlock
 await check('CSV formula injection is neutralized and xlsx stop numbers stay inline text', () => {
   assert.equal(csvCell('=CMD()'), '"\'=CMD()"');
   assert.equal(csvCell('+1+1'), '"\'+1+1"');
-  assert.equal(csvCell('-2'), '"\'-2"');
+  assert.equal(csvCell('-2'), '"-2"');
   assert.equal(csvCell('@SUM(A1)'), '"\'@SUM(A1)"');
   assert.equal(csvCell('\tTAB'), '"\'\tTAB"');
   assert.equal(csvCell('\rRET'), '"\'\rRET"');
@@ -1079,6 +1080,200 @@ await check('CSV formula injection is neutralized and xlsx stop numbers stay inl
   assert.match(xml, /t="inlineStr"/);
   assert.match(xml, /380-3026/);
   assert.match(xml, /042-0105|380-3026|T01/);
+});
+
+function parseCsv(text) {
+  const rows = [];
+  let row = [];
+  let cur = '';
+  let q = false;
+  const src = String(text || '');
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (q) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') { cur += '"'; i++; }
+        else q = false;
+      } else cur += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === ',') { row.push(cur); cur = ''; }
+    else if (ch === '\n') {
+      if (cur.endsWith('\r')) cur = cur.slice(0, -1);
+      row.push(cur);
+      rows.push(row);
+      row = [];
+      cur = '';
+    } else cur += ch;
+  }
+  if (cur !== '' || row.length) {
+    if (cur.endsWith('\r')) cur = cur.slice(0, -1);
+    row.push(cur);
+    rows.push(row);
+  }
+  return rows.filter((r) => r.length > 1 || (r.length === 1 && r[0] !== ''));
+}
+
+await check('CSV sanitizer keeps plain negative numbers numeric and still blocks formula injection', () => {
+  assert.equal(csvCell(-4), '"-4"');
+  assert.equal(csvCell(-11), '"-11"');
+  assert.equal(csvCell('-1.5'), '"-1.5"');
+  assert.equal(csvCell(-1.5), '"-1.5"');
+  assert.equal(csvCell('-0'), '"-0"');
+  assert.equal(csvCell('0'), '"0"');
+  assert.equal(csvCell('4'), '"4"');
+  assert.equal(csvCell('-1+1'), '"\'-1+1"');
+  assert.equal(csvCell('-SUM(A1:A2)'), '"\'-SUM(A1:A2)"');
+  assert.equal(csvCell('-cmd'), '"\'-cmd"');
+  assert.equal(csvCell('- 4'), '"\'- 4"');
+  assert.equal(csvCell('--4'), '"\'--4"');
+  assert.equal(csvCell('-.5'), '"\'-.5"');
+  assert.equal(csvCell('-4.'), '"\'-4."');
+  assert.equal(csvCell('-4e2'), '"\'-4e2"');
+  assert.equal(csvCell('=1+1'), '"\'=1+1"');
+  assert.equal(csvCell('+SUM(A1)'), '"\'+SUM(A1)"');
+  assert.equal(csvCell('@cmd'), '"\'@cmd"');
+  assert.equal(csvCell('\n-4'), '"\n-4"');
+  assert.equal(csvCell('"-4"'), '"""-4"""');
+});
+
+await check('daily CSV Account # column is populated from stop fields, import headers, and notes', async () => {
+  assert.equal(accountNumberOf({ accountNumber: '100234' }), '100234');
+  assert.equal(accountNumberOf({ notes: 'Account # 100234 | Use side door' }), '100234');
+  assert.equal(accountNumberOf({ notes: 'Acct: 100235' }), '100235');
+  assert.equal(accountNumberOf({ notes: 'Gate code 4455' }), '');
+  assert.equal(parseStopNoteDetails({ notes: 'Account # 100234 | Use side door' }).accountNumber, '100234');
+
+  const parsedHeader = parseStopList('Stop Number,Account #,Customer Name,Address,Notes\nT8,100236,Oak St Bakery,120 Oak St,Side door');
+  assert.equal(parsedHeader.stops.length, 1);
+  assert.equal(parsedHeader.stops[0].accountNumber, '100236');
+  assert.equal(parsedHeader.stops[0].notes.includes('Side door'), true);
+  assert.equal(parsedHeader.stops[0].notes.includes('100236'), true);
+
+  const parsedNotes = parseStopList('Stop Number,Customer Name,Address,Notes\nT9,Pine Dental Clinic,410 Pine Ave,Account #: 100237 | Front desk');
+  assert.equal(parsedNotes.stops[0].accountNumber, '100237');
+
+  const day = {
+    date: '2026-12-25',
+    stops: [
+      {
+        stopNumber: 'T8', customerName: 'Oak St Bakery', address: '120 Oak St',
+        accountNumber: '100236', notes: 'Side door', logNote: 'left at dock',
+        status: 'done', counts: { it_5g_purified: 2 }, bottleReturns: -2,
+        statusAt: '2026-12-25T15:04:00.000Z'
+      },
+      {
+        stopNumber: 'T9', customerName: 'Pine Dental Clinic', address: '410 Pine Ave',
+        notes: 'Account #: 100237 | Front desk', logNote: '',
+        status: 'attempted', counts: {}, bottleReturns: 0,
+        statusAt: '2026-12-25T15:20:00.000Z'
+      },
+      {
+        stopNumber: 'T10', customerName: 'Maple Street Library', address: '75 Maple St',
+        notes: 'Ring bell', status: 'skipped', counts: {}, bottleReturns: 0
+      }
+    ],
+    phaseTimes: {}
+  };
+  const state = {
+    profile: { clientName: 'Culligan (Test Profile)', useProductSpecifics: true, productDisplayMode: 'names' },
+    settings: { itemTypes: DEFAULT_ITEM_TYPES }
+  };
+  const csv = buildDailyCsv(day, state);
+  const rows = parseCsv(csv);
+  assert.equal(rows[0][2], 'Account #');
+  assert.equal(rows[1][2], '100236');
+  assert.equal(rows[2][2], '100237');
+  assert.equal(rows[3][2], '');
+  assert.equal(rows[1].at(-1), 'left at dock | Side door');
+  assert.equal(rows[2].at(-1), 'Front desk');
+  assert.equal(rows[2].at(-1).includes('100237'), false);
+  assert.equal(csv.includes('Account # 100237'), false);
+
+  await signInCulligan('acct-persist');
+  const date = todayKey();
+  Store.update((st) => {
+    st.days[date] = {
+      date,
+      stops: parsedHeader.stops.map((s, i) => ({
+        ...s,
+        id: 'st_acct_' + i,
+        status: 'pending',
+        counts: {},
+        bottleReturns: 0,
+        logNote: ''
+      })),
+      phase: 'before',
+      phaseTimes: {}
+    };
+  });
+  await Store.flush();
+  Store.lockSession();
+  await Store.unlockWithPassphrase('culligan-pass');
+  assert.equal(Store.get().days[date].stops[0].accountNumber, '100236');
+});
+
+await check('CSV Shift Summary lists per-product and per-return totals as real numbers', () => {
+  const day = {
+    date: '2026-12-25',
+    stops: [
+      {
+        stopNumber: 'T1', customerName: 'Oak St Bakery', address: '120 Oak St',
+        counts: { it_5g_purified: 3, it_5g_di: 1, it_1g_di: 2 }, bottleReturns: -4,
+        status: 'done', statusAt: '2026-12-25T15:04:00.000Z'
+      },
+      {
+        stopNumber: 'T2', customerName: 'Pine Dental Clinic', address: '410 Pine Ave',
+        counts: { it_5g_purified: 2, it_50lb_salt: 1 }, bottleReturns: -2,
+        status: 'done', statusAt: '2026-12-25T15:20:00.000Z'
+      },
+      {
+        stopNumber: 'T3', customerName: 'Maple Street Library', address: '75 Maple St',
+        counts: { it_5g_purified: 9, it_40lb_salt: 4 }, bottleReturns: 0, status: 'attempted',
+        statusAt: '2026-12-25T15:40:00.000Z'
+      },
+      {
+        stopNumber: 'T4', customerName: 'Sample Stop A', address: '28 Birch Ln',
+        counts: { it_5g_di: 7 }, bottleReturns: 0, status: 'skipped',
+        statusAt: '2026-12-25T15:50:00.000Z'
+      },
+      {
+        stopNumber: 'T5', customerName: 'Cedar Park Cafe', address: '902 Cedar Rd',
+        counts: { it_1g_di: 6 }, bottleReturns: 0, status: 'pending'
+      }
+    ],
+    phaseTimes: { started: '2026-12-25T14:00:00.000Z', clockedout: '2026-12-25T18:00:00.000Z' }
+  };
+  const state = {
+    profile: { clientName: 'Culligan (Test Profile)', useProductSpecifics: true, productDisplayMode: 'names' },
+    settings: { itemTypes: DEFAULT_ITEM_TYPES }
+  };
+  const csv = buildDailyCsv(day, state);
+  const rows = parseCsv(csv);
+  const summaryStart = rows.findIndex((r) => r[0] === 'Shift Summary');
+  assert.ok(summaryStart > 0);
+  const summary = Object.fromEntries(rows.slice(summaryStart + 1).map((r) => [r[0], r[1]]));
+  assert.equal(summary['Total pieces'], '9');
+  assert.equal(summary['5-Gallon Purified Water'], '5');
+  assert.equal(summary['5-Gallon DI Water'], '1');
+  assert.equal(summary['3-Gallon Purified Water'], '0');
+  assert.equal(summary['1-Gallon DI Water'], '2');
+  assert.equal(summary['50lb Salt'], '1');
+  assert.equal(summary['40lb Salt'], '0');
+  const productSum = ['5-Gallon Purified Water', '5-Gallon DI Water', '3-Gallon Purified Water', '1-Gallon DI Water', '50lb Salt', '40lb Salt']
+    .reduce((n, key) => n + Number(summary[key] || 0), 0);
+  assert.equal(String(productSum), summary['Total pieces']);
+  assert.equal(summary['5-Gallon Purified Water Returns'], '-5');
+  assert.equal(summary['5-Gallon DI Water Returns'], '-1');
+  assert.equal(summary['3-Gallon Purified Water Returns'], '0');
+  assert.equal(summary['Bottle Returns'], '-6');
+  assert.equal(csv.includes("'-5"), false);
+  assert.equal(csv.includes("'-6"), false);
+  assert.equal(csv.includes("'-1"), false);
+  const bakery = rows[1];
+  const returnsHeader = rows[0].indexOf('5-Gallon Purified Water Returns');
+  const bottleHeader = rows[0].indexOf('Bottle Returns');
+  assert.equal(bakery[returnsHeader], '-3');
+  assert.equal(bakery[bottleHeader], '-4');
 });
 
 await check('zero plaintext leak to storage, SW cache policy, and locked memory', async () => {
@@ -2109,7 +2304,7 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.11\.3/);
+  assert.match(sw, /route-assistant-app-v2\.11\.2/);
   assert.match(sw, /src\/locationPin\.js/);
   assert.match(sw, /src\/manifestScan\.js/);
   assert.match(sw, /src\/stopNotes\.js/);
@@ -2753,7 +2948,8 @@ await check('structured stop notes parse in scan order and keep raw text', () =>
   const csv = buildDailyCsv(day, { profile: { useProductSpecifics: false, clientName: 'Culligan (Test Profile)' }, settings: { itemTypes: [] } });
   assert.equal(csv.includes('99001002'), true);
   assert.equal(csv.includes('Per 2'), true);
-  assert.equal(csv.includes(raw.replace(/"/g, '""')) || csv.includes('Acct 99001002'), true);
+  assert.equal(csv.includes('"Account #"'), true);
+  assert.equal(csv.includes(raw.replace(/"/g, '""')) || csv.includes('"99001002"'), true);
 });
 
 await check('past-due review UI copy and import hooks stay out of routing optimization', async () => {

@@ -1308,7 +1308,11 @@ try {
   const activeId = await page.evaluate(() => document.activeElement && document.activeElement.id);
   record('Notes Enter keeps text, blurs, does not complete', noteVal === 'closed' && stillOpen === 1 && activeId !== 'c-note', 'active=' + activeId);
 
-  await page.click('[data-action="close-sheet"]');
+  await page.click('[data-action="save-complete"]');
+  await page.waitForSelector('[data-action="save-complete"]', { state: 'detached' });
+  if (await page.locator('[data-action="dismiss-auto-nav"]').count()) {
+    await page.click('[data-action="dismiss-auto-nav"]');
+  }
   await page.locator('.next-card [data-action="attempted"]').click();
   await page.waitForSelector('[data-action="save-attempted"]');
   await page.fill('#c-note', 'closed');
@@ -1319,6 +1323,30 @@ try {
   record('Attempted — Nothing Delivered status', attemptedBadge > 0 && summaryAttempted > 0);
   const routeCopy = await page.locator('#app-view').innerText();
   record('route summary keeps stop totals and hides employee pay', /Delivered/.test(routeCopy) && /Attempted/.test(routeCopy) && !/Est\. pay|Hourly Pay|Payment schedule/i.test(routeCopy));
+
+  await page.click('[data-tab="history"]');
+  const historyDay = await page.evaluate(() => {
+    const d = new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  });
+  await page.selectOption('#history-date', historyDay);
+  await page.waitForSelector('[data-action="export-daily-csv"]');
+  const culliganCsvDownload = page.waitForEvent('download');
+  await page.click('[data-action="export-daily-csv"]');
+  const culliganCsvFile = await culliganCsvDownload;
+  const culliganCsvText = await (await import('node:fs/promises')).readFile(await culliganCsvFile.path(), 'utf8');
+  record(
+    'Culligan CSV export keeps numeric negatives, Account #, and per-product Shift Summary totals',
+    culliganCsvText.includes('"Account #"') &&
+      culliganCsvText.includes('Shift Summary') &&
+      culliganCsvText.includes('"Total pieces"') &&
+      culliganCsvText.includes('"5-Gallon Purified Water"') &&
+      culliganCsvText.includes('"Bottle Returns"') &&
+      /"Bottle Returns","-\d+"/.test(culliganCsvText) &&
+      /"5-Gallon Purified Water Returns","-\d+"/.test(culliganCsvText) &&
+      !/"'-\d/.test(culliganCsvText),
+    culliganCsvText.slice(-500)
+  );
 
   await page.click('[data-tab="settings"]');
   await page.click('[data-action="set-pin"]');
@@ -1638,11 +1666,11 @@ try {
   await page.click('[data-action="scan-manifest-pages"]');
   await page.waitForSelector('[data-action="retry-scan"]', { timeout: 20000 });
   const failCopy = await page.locator('.sheet').innerText();
-  const routeAfterPartial = await page.locator('#app-view').innerText();
+  const stopsAfterPartial = await page.locator('.stop').count();
   record(
     'a failed page keeps earlier extracted stops and names the failed page',
-    /Page 1/.test(failCopy) && /Scanned/.test(failCopy) && /Page 2 of 2 failed/.test(failCopy) && /timed out/i.test(failCopy) && /Retry failed page/.test(failCopy) && /Import 1 scanned stop/.test(failCopy) && /0\/10/.test(routeAfterPartial),
-    failCopy
+    /Page 1/.test(failCopy) && /Scanned/.test(failCopy) && /Page 2 of 2 failed/.test(failCopy) && /timed out/i.test(failCopy) && /Retry failed page/.test(failCopy) && /Import 1 scanned stop/.test(failCopy) && stopsAfterPartial === 10,
+    failCopy + ' | stops=' + stopsAfterPartial
   );
   record(
     'partial failure with no queued pages shows Retry without a duplicate Scan button',
@@ -1779,7 +1807,7 @@ try {
   const csvText = await (await import('node:fs/promises')).readFile(csvPath, 'utf8');
   record(
     'CSV export keeps delivery totals and omits employee pay rows',
-    csvText.includes('380-3026') && csvText.includes('Shift Summary') && csvText.includes('Delivered stops') &&
+    csvText.includes('380-3026') && csvText.includes('"Account #"') && csvText.includes('Shift Summary') && csvText.includes('Delivered stops') &&
       !/Hourly Pay|Stop Pay|Piece Pay|Pallet Pay|Flat Day Rate|Estimated Total Pay|Pay Summary/.test(csvText)
   );
   const xlsxDownload = page.waitForEvent('download');
