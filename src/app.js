@@ -56,6 +56,15 @@ import {
   AI_UNCONFIGURED_MESSAGE,
   AI_PROXY_BASE
 } from './aiClient.js';
+import {
+  compressManifestImage,
+  mergeManifestPageStops,
+  scanProgressText,
+  failedManifestPages,
+  extractedManifestStopCount,
+  resetScanPages,
+  MANIFEST_MAX_PAGES
+} from './manifestScan.js';
 import { parseQtyInput, qtyDisplayValue, normalizeQtyInputString, isBlankQtyValue } from './qtyInput.js';
 import {
   NAV_APPS,
@@ -105,9 +114,11 @@ let backgroundedAt = 0;
 let autoLockTimer = null;
 let voiceState = 'idle'; // idle | listening | processing
 let voiceSession = null;
-let scanState = { busy: false, error: '', preview: '' };
+let scanState = emptyScanState();
 let cameraStream = null;
 let lastManifestFile = null;
+let scanGeneration = 0;
+let scanPageSeq = 0;
 let authMode = 'signin'; // signin | create | migrate
 let authError = '';
 let setupStep = 1;
@@ -1206,10 +1217,17 @@ function openSheet(html) {
   const root = $('#sheet-root');
   root.innerHTML = '<div class="sheet-backdrop" data-action="sheet-backdrop"><div class="sheet" role="dialog" aria-modal="true">' + html + '</div></div>';
 }
+function emptyScanState() {
+  return { busy: false, error: '', preview: '', progress: '', pages: [], imported: false };
+}
+
 function closeSheet() {
   abortAiRequest();
+  scanGeneration += 1;
   stopCameraTracks();
   scanState.busy = false;
+  resetScanPages(scanState.pages);
+  scanState = emptyScanState();
   $('#sheet-root').innerHTML = '';
 }
 
@@ -1368,8 +1386,10 @@ function clearSessionBuffers() {
   liveVoiceQuota = { remainingSec: null, capSec: null };
   stopCameraTracks();
   voiceState = 'idle';
-  scanState = { busy: false, error: '', preview: '' };
+  resetScanPages(scanState.pages);
+  scanState = emptyScanState();
   lastManifestFile = null;
+  scanGeneration += 1;
   productRows = [];
   bottleReturnsValue = 0;
   bottleReturnsManual = false;
@@ -1656,17 +1676,46 @@ function stopCameraTracks() {
   }
 }
 
+function scanPageListHtml() {
+  if (!scanState.pages.length) return '';
+  return '<div class="scan-pages" role="list">' + scanState.pages.map((page, index) => {
+    const status = page.status === 'failed'
+      ? 'Failed'
+      : page.status === 'done'
+        ? 'Scanned'
+        : page.status === 'scanning'
+          ? 'Scanning'
+          : 'Queued';
+    return '<div class="scan-page" role="listitem" data-page-index="' + index + '">' +
+      (page.previewUrl ? '<img alt="Manifest page ' + (index + 1) + '" src="' + esc(page.previewUrl) + '" />' : '') +
+      '<div class="scan-page-meta"><strong>Page ' + (index + 1) + '</strong><span>' + status +
+        (page.status === 'done' && Array.isArray(page.stops) ? ' · ' + page.stops.length + ' stop' + (page.stops.length === 1 ? '' : 's') : '') +
+      '</span></div>' +
+      (scanState.busy ? '' : '<button type="button" class="btn ghost sm" data-action="remove-manifest-page" data-index="' + index + '">Remove</button>') +
+    '</div>';
+  }).join('') + '</div>';
+}
+
 function scanSheet() {
   stopCameraTracks();
+  const queued = scanState.pages.length;
+  const queuedCount = scanState.pages.filter((p) => p.status === 'queued').length;
+  const failed = failedManifestPages(scanState.pages);
+  const extracted = extractedManifestStopCount(scanState.pages);
+  const canScan = !scanState.busy && queuedCount > 0;
   openSheet('<h2>Scan Manifest</h2>' +
-    '<p class="muted small">Take Photo opens the camera. Upload Photo picks an existing picture. The photo is sent only to the scan helper and is not stored.</p>' +
-    (scanState.preview ? '<img class="scan-preview" alt="Manifest preview" src="' + scanState.preview + '" />' : '') +
-    (scanState.busy ? '<div class="notice" role="status">Scanning manifest photo…</div>' : '') +
+    '<p class="muted small">Take Photo opens the camera. Upload Photo can pick one or more pictures. Add more pages before or after a scan. Photos are sent only to the scan helper and are not stored.</p>' +
+    scanPageListHtml() +
+    (scanState.preview && !queued ? '<img class="scan-preview" alt="Manifest preview" src="' + scanState.preview + '" />' : '') +
+    (scanState.busy && scanState.progress ? '<div class="notice" role="status">' + esc(scanState.progress) + '</div>' : '') +
+    (scanState.busy && !scanState.progress ? '<div class="notice" role="status">Scanning manifest photo…</div>' : '') +
     (scanState.error ? '<div class="notice warn" role="alert">' + esc(scanState.error) + '</div>' : '') +
     '<div class="scan-actions">' +
-      '<button class="btn" data-action="take-manifest-photo">Take Photo</button>' +
-      '<button class="btn ghost" data-action="upload-manifest-photo">Upload Photo</button>' +
-      (scanState.error ? '<button class="btn outline" data-action="retry-scan">Retry</button>' : '') +
+      (scanState.busy ? '' : '<button class="btn' + (queued ? ' ghost' : '') + '" data-action="take-manifest-photo">' + (queued ? 'Add page photo' : 'Take Photo') + '</button>') +
+      (scanState.busy ? '' : '<button class="btn ghost" data-action="upload-manifest-photo">' + (queued ? 'Add more pages' : 'Upload Photo') + '</button>') +
+      (canScan ? '<button class="btn" data-action="scan-manifest-pages">Scan ' + queuedCount + ' page' + (queuedCount === 1 ? '' : 's') + '</button>' : '') +
+      (!scanState.busy && failed.length ? '<button class="btn outline" data-action="retry-scan">Retry failed page' + (failed.length === 1 ? '' : 's') + '</button>' : '') +
+      (!scanState.busy && extracted > 0 ? '<button class="btn" data-action="import-scanned-stops">Import ' + extracted + ' scanned stop' + (extracted === 1 ? '' : 's') + '</button>' : '') +
     '</div>' +
     '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Close</button></div>');
 }
@@ -1697,7 +1746,7 @@ async function openManifestCamera() {
   let openFallback = false;
   try {
     cameraStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' } },
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1440 } },
       audio: false
     });
     cameraSheet();
@@ -1732,7 +1781,7 @@ async function snapManifestPhoto() {
     return;
   }
   const file = new File([blob], 'manifest.jpg', { type: 'image/jpeg' });
-  runManifestScan(file);
+  queueManifestFiles([file]);
 }
 
 function findStop(id) { return stopsOf().find((s) => s.id === id); }
@@ -2118,66 +2167,139 @@ async function startVoiceMemo() {
   }, 20000);
 }
 
-function loadImageElement(file) {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Could not open that photo.')); };
-    img.src = url;
-  });
+function isLikelyImageFile(file) {
+  if (!file) return false;
+  const type = String(file.type || '').toLowerCase();
+  if (type.startsWith('image/')) return true;
+  if (!type) return true;
+  return /\.(jpe?g|png|webp|heic|heif|gif)$/i.test(String(file.name || ''));
 }
 
-async function compressManifestImage(file) {
-  const img = await loadImageElement(file);
-  const maxSide = 1400;
-  const scale = Math.max(img.width, img.height) > maxSide ? maxSide / Math.max(img.width, img.height) : 1;
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(img.width * scale));
-  canvas.height = Math.max(1, Math.round(img.height * scale));
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  let dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-  if (dataUrl.length > 1_800_000) dataUrl = canvas.toDataURL('image/jpeg', 0.7);
-  const checked = validateImageDataUrl(dataUrl);
-  if (!checked.ok) throw new Error(checked.error);
-  return checked.dataUrl;
+function queueManifestFiles(fileList) {
+  const incoming = Array.from(fileList || []).filter(isLikelyImageFile);
+  if (!incoming.length) {
+    scanState.error = 'Choose a JPEG, PNG, or WebP photo.';
+    scanSheet();
+    return;
+  }
+  const room = Math.max(0, MANIFEST_MAX_PAGES - scanState.pages.length);
+  if (!room) {
+    scanState.error = 'You can scan up to ' + MANIFEST_MAX_PAGES + ' pages at a time.';
+    scanSheet();
+    return;
+  }
+  const accepted = incoming.slice(0, room);
+  for (const file of accepted) {
+    scanPageSeq += 1;
+    scanState.pages.push({
+      id: 'scan-page-' + scanPageSeq,
+      file,
+      previewUrl: URL.createObjectURL(file),
+      status: 'queued',
+      stops: [],
+      error: ''
+    });
+  }
+  lastManifestFile = accepted[accepted.length - 1];
+  scanState.error = incoming.length > accepted.length
+    ? 'Added ' + accepted.length + ' page' + (accepted.length === 1 ? '' : 's') + '. Extra photos over the ' + MANIFEST_MAX_PAGES + '-page limit were skipped.'
+    : '';
+  scanState.progress = '';
+  scanSheet();
 }
 
-async function runManifestScan(file) {
+function finishImportedScan(stops) {
+  const pageCount = scanState.pages.length;
+  scanState.imported = true;
+  const added = addStops(stops, false);
+  closeSheet();
+  render();
+  toast('Imported ' + stops.length + ' stop' + (stops.length > 1 ? 's' : '') + ' from ' + (pageCount > 1 ? 'the manifest pages' : 'the photo'));
+  maybeOpenPastDueReview(added);
+}
+
+async function runManifestScanQueue({ retryFailedOnly = false } = {}) {
+  if (!scanState.pages.length) {
+    scanSheet();
+    return;
+  }
+  const generation = ++scanGeneration;
   scanState.busy = true;
   scanState.error = '';
+  scanState.progress = scanProgressText({ page: 1, total: scanState.pages.length, phase: 'scanning' });
   scanSheet();
   try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const offlineErr = new Error('You appear to be offline. Reconnect and try again.');
+      offlineErr.code = 'OFFLINE';
+      throw offlineErr;
+    }
     const health = await fetchAiHealth().catch(() => null);
+    if (generation !== scanGeneration) return;
     if (health && health.configured === false) {
       scanState.busy = false;
       scanState.error = AI_UNCONFIGURED_MESSAGE;
       scanSheet();
       return;
     }
-    lastManifestFile = file;
-    const dataUrl = await compressManifestImage(file);
-    scanState.preview = dataUrl;
-    scanSheet();
-    const result = await scanManifestPhoto(dataUrl, {
-      useProductSpecifics: useProducts(),
-      productDisplayMode: displayMode(),
-      itemTypes: itemTypes().map((t) => ({ id: t.id, name: t.name, code: t.code || '' }))
-    });
-    const stops = Array.isArray(result.stops) ? result.stops : [];
-    if (!stops.length) throw new Error('No stops were found on that photo.');
-    const added = addStops(stops, false);
-    scanState = { busy: false, error: '', preview: '' };
-    closeSheet();
-    render();
-    toast('Imported ' + stops.length + ' stop' + (stops.length > 1 ? 's' : '') + ' from the photo');
-    maybeOpenPastDueReview(added);
-  } catch (err) {
+    const total = scanState.pages.length;
+    for (let i = 0; i < scanState.pages.length; i++) {
+      if (generation !== scanGeneration) return;
+      const page = scanState.pages[i];
+      if (retryFailedOnly && page.status !== 'failed') continue;
+      if (!retryFailedOnly && page.status === 'done') continue;
+      page.status = 'scanning';
+      page.error = '';
+      scanState.progress = (i > 0 && scanState.pages[i - 1] && scanState.pages[i - 1].status === 'done')
+        ? scanProgressText({ page: i + 1, total, phase: 'done', donePage: i })
+        : scanProgressText({ page: i + 1, total, phase: 'scanning' });
+      scanSheet();
+      try {
+        const compressed = await compressManifestImage(page.file);
+        if (generation !== scanGeneration) return;
+        const checked = validateImageDataUrl(compressed.dataUrl);
+        if (!checked.ok) throw new Error(checked.error);
+        scanState.preview = checked.dataUrl;
+        const result = await scanManifestPhoto(checked.dataUrl, {
+          useProductSpecifics: useProducts(),
+          productDisplayMode: displayMode(),
+          itemTypes: itemTypes().map((t) => ({ id: t.id, name: t.name, code: t.code || '' }))
+        });
+        if (generation !== scanGeneration) return;
+        const stops = Array.isArray(result.stops) ? result.stops : [];
+        if (!stops.length) throw new Error('No stops were found on that photo.');
+        page.stops = stops;
+        page.status = 'done';
+        scanState.progress = scanProgressText({ page: i + 1, total, phase: 'done', donePage: i + 1 });
+        scanSheet();
+      } catch (err) {
+        if (generation !== scanGeneration) return;
+        if (err && err.code === 'CANCELED') throw err;
+        page.status = 'failed';
+        page.error = aiErrorMessage(err, 'scan helper');
+        scanState.error = 'Page ' + (i + 1) + ' of ' + total + ' failed. ' + page.error;
+        scanState.progress = scanProgressText({ page: i + 1, total, phase: 'failed' });
+        scanSheet();
+      }
+    }
+    if (generation !== scanGeneration) return;
+    const failed = failedManifestPages(scanState.pages);
+    const stops = mergeManifestPageStops(scanState.pages);
+    if (!failed.length && stops.length) {
+      finishImportedScan(stops);
+      return;
+    }
     scanState.busy = false;
-    scanState.error = aiErrorMessage(err);
+    if (!stops.length && failed.length) {
+      scanState.error = scanState.error || 'No pages could be scanned. Retry the failed page(s).';
+    } else if (failed.length) {
+      scanState.error = failed.map((row) => 'Page ' + (row.index + 1) + ' of ' + scanState.pages.length + ' failed. ' + (row.page.error || '')).join(' ');
+    }
+    scanSheet();
+  } catch (err) {
+    if (generation !== scanGeneration) return;
+    scanState.busy = false;
+    scanState.error = aiErrorMessage(err, 'scan helper');
     scanSheet();
   }
 }
@@ -2778,13 +2900,38 @@ document.addEventListener('click', async (e) => {
     render(); toast('Sample route loaded (fictional stops)');
     return;
   }
-  if (a === 'scan-manifest') { scanSheet(); return; }
+  if (a === 'scan-manifest') {
+    if (!scanState.busy) {
+      resetScanPages(scanState.pages);
+      scanState = emptyScanState();
+    }
+    scanSheet();
+    return;
+  }
   if (a === 'take-manifest-photo') { openManifestCamera(); return; }
   if (a === 'upload-manifest-photo') { armIntentionalPicker(); $('#manifest-upload-input').click(); return; }
   if (a === 'cancel-camera') { stopCameraTracks(); scanSheet(); return; }
   if (a === 'snap-manifest-photo') { snapManifestPhoto(); return; }
+  if (a === 'remove-manifest-page') {
+    const index = Number(el.dataset.index);
+    if (!scanState.busy && Number.isInteger(index) && scanState.pages[index]) {
+      resetScanPages([scanState.pages[index]]);
+      scanState.pages.splice(index, 1);
+      scanState.error = '';
+    }
+    scanSheet();
+    return;
+  }
+  if (a === 'scan-manifest-pages') { runManifestScanQueue(); return; }
   if (a === 'retry-scan') {
-    if (lastManifestFile) runManifestScan(lastManifestFile);
+    if (scanState.pages.some((page) => page.status === 'failed')) runManifestScanQueue({ retryFailedOnly: true });
+    else if (scanState.pages.length) runManifestScanQueue();
+    else scanSheet();
+    return;
+  }
+  if (a === 'import-scanned-stops') {
+    const stops = mergeManifestPageStops(scanState.pages);
+    if (stops.length) finishImportedScan(stops);
     else scanSheet();
     return;
   }
@@ -3291,11 +3438,11 @@ document.addEventListener('change', (e) => {
     el.files[0].text().then((t) => { $('#import-text').value = t; });
     return;
   }
-  if ((el.id === 'manifest-camera-fallback' || el.id === 'manifest-upload-input') && el.files && el.files[0]) {
+  if ((el.id === 'manifest-camera-fallback' || el.id === 'manifest-upload-input') && el.files && el.files.length) {
     disarmIntentionalPicker();
-    const file = el.files[0];
+    const files = Array.from(el.files);
     el.value = '';
-    runManifestScan(file);
+    queueManifestFiles(files);
     return;
   }
   if (el.id === 'restore-file' && el.files && el.files[0]) {

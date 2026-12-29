@@ -18,8 +18,10 @@ const XAI_CHAT_URL = 'https://api.x.ai/v1/chat/completions';
 const XAI_CLIENT_SECRETS_URL = 'https://api.x.ai/v1/realtime/client_secrets';
 const DEFAULT_MODEL = 'grok-4.3';
 const DEFAULT_TIMEOUT_MS = 25000;
+const DEFAULT_VISION_TIMEOUT_MS = 80000;
 const MAX_TRANSCRIPT_CHARS = 2000;
 const MAX_IMAGE_DATA_URL_CHARS = 2_400_000;
+const VISION_MAX_TOKENS = 4000;
 
 function jsonResponse(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
@@ -82,6 +84,12 @@ function timeoutMs(env) {
   return Number.isFinite(n) && n > 0 ? n : DEFAULT_TIMEOUT_MS;
 }
 
+function visionTimeoutMs(env) {
+  const vision = Number(env && env.XAI_VISION_TIMEOUT_MS);
+  if (Number.isFinite(vision) && vision > 0) return vision;
+  return DEFAULT_VISION_TIMEOUT_MS;
+}
+
 function extractChatText(payload) {
   if (!payload || typeof payload !== 'object') return '';
   const content = payload.choices && payload.choices[0] && payload.choices[0].message
@@ -125,7 +133,7 @@ function validateImageDataUrl(value) {
   return { ok: true, dataUrl };
 }
 
-async function callXai(env, messages, { json = true } = {}) {
+async function callXai(env, messages, { json = true, timeout = timeoutMs(env), maxTokens = 0 } = {}) {
   const apiKey = xaiApiKey(env);
   if (!apiKey) {
     const err = new Error('UNCONFIGURED');
@@ -133,9 +141,15 @@ async function callXai(env, messages, { json = true } = {}) {
     throw err;
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs(env));
+  const timer = setTimeout(() => controller.abort(), timeout);
   let resp;
   try {
+    const payload = {
+      model: String(env.XAI_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL,
+      temperature: 0.1,
+      messages
+    };
+    if (maxTokens > 0) payload.max_tokens = maxTokens;
     resp = await fetch(XAI_CHAT_URL, {
       method: 'POST',
       headers: {
@@ -143,11 +157,7 @@ async function callXai(env, messages, { json = true } = {}) {
         Authorization: `Bearer ${apiKey}`
       },
       signal: controller.signal,
-      body: JSON.stringify({
-        model: String(env.XAI_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL,
-        temperature: 0.1,
-        messages
-      })
+      body: JSON.stringify(payload)
     });
   } catch (err) {
     if (err && err.name === 'AbortError') {
@@ -453,7 +463,7 @@ async function handleManifestScan(request, env) {
           { type: 'image_url', image_url: { url: checked.dataUrl, detail: 'high' } }
         ]
       }
-    ]);
+    ], { timeout: visionTimeoutMs(env), maxTokens: VISION_MAX_TOKENS });
 
     if (parsed && parsed.unreadable) {
       return jsonResponse({ error: 'That photo was too hard to read. Try a clearer picture.', code: 'UNREADABLE' }, 422);
@@ -483,7 +493,13 @@ async function handleManifestScan(request, env) {
   } catch (err) {
     if (err && err.code === 'UNCONFIGURED') return unconfiguredResponse();
     if (err && err.code === 'TIMEOUT') {
-      return jsonResponse({ error: 'Manifest scan timed out. Try again with a clearer photo.', code: 'TIMEOUT' }, 504);
+      return jsonResponse({ error: 'Manifest scan timed out. The scan helper took too long. Retry this page.', code: 'TIMEOUT' }, 504);
+    }
+    if (err && Number.isInteger(err.status) && err.status >= 400 && err.status < 500) {
+      return upstreamFailure('The scan helper rejected that manifest scan.', err);
+    }
+    if (err && Number.isInteger(err.status) && err.status >= 500) {
+      return upstreamFailure('The scan helper had a server error while scanning that photo.', err);
     }
     return upstreamFailure('Could not scan that manifest photo right now.', err);
   }

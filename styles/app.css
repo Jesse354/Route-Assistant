@@ -620,6 +620,39 @@ a.btn { text-decoration: none; }
   gap: 8px;
   margin-top: 12px;
 }
+.scan-pages {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0 4px;
+}
+.scan-page {
+  display: grid;
+  grid-template-columns: 72px 1fr auto;
+  gap: 10px;
+  align-items: center;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-alt);
+}
+.scan-page img {
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #fff;
+}
+.scan-page-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 0.88rem;
+}
+.scan-page-meta span { color: var(--ink-muted); }
+.scan-page .btn { min-height: var(--tap); }
 .camera-viewfinder {
   position: relative;
   width: 100%;

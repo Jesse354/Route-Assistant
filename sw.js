@@ -1,4 +1,4 @@
-const CACHE_NAME = 'route-assistant-app-v2.11.1';
+const CACHE_NAME = 'route-assistant-app-v2.11.2';
 const APP_SHELL = [
   './',
   './index.html',
@@ -17,6 +17,7 @@ const APP_SHELL = [
   './src/optimize.js',
   './src/xlsxExport.js',
   './src/aiClient.js',
+  './src/manifestScan.js',
   './src/qtyInput.js',
   './src/accounts.js',
   './src/lockout.js',

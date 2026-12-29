@@ -77,7 +77,25 @@ const { formatStopDisplay, CULLIGAN_TEST_CLIENT_NAME, normalizeBillingPlan, bill
 const { computeDayDeliverySummary } = await import('../src/pay.js');
 const { clientGeocacheKey, clientStateKey } = await import('../src/crypto.js');
 const { optimizePendingStops } = await import('../src/optimize.js');
-const { parseVoiceMemo, scanManifestPhoto, AI_UNCONFIGURED_MESSAGE } = await import('../src/aiClient.js');
+const {
+  parseVoiceMemo,
+  scanManifestPhoto,
+  aiErrorMessage,
+  isTransientAiError,
+  AI_UNCONFIGURED_MESSAGE,
+  AI_TIMEOUT_MS,
+  MANIFEST_SCAN_TIMEOUT_MS,
+  MANIFEST_SCAN_RETRIES
+} = await import('../src/aiClient.js');
+const {
+  fitManifestDimensions,
+  jpegQualitySteps,
+  mergeManifestPageStops,
+  scanProgressText,
+  failedManifestPages,
+  isTransientScanError,
+  MANIFEST_MAX_SIDE
+} = await import('../src/manifestScan.js');
 const { parseQtyInput, qtyDisplayValue, normalizeQtyInputString, isBlankQtyValue } = await import('../src/qtyInput.js');
 const { toNumOrNull, normalizeState } = await import('../src/store.js');
 const {
@@ -334,6 +352,161 @@ await check('AI client timeout and unconfigured handling', async () => {
     }),
     (err) => err.code === 'UNCONFIGURED' && err.message === AI_UNCONFIGURED_MESSAGE
   );
+});
+
+await check('manifest image resize keeps aspect ratio and caps the long side', () => {
+  assert.equal(MANIFEST_MAX_SIDE >= 1600 && MANIFEST_MAX_SIDE <= 2048, true);
+  const landscape = fitManifestDimensions(4000, 3000, 2048);
+  assert.equal(landscape.width, 2048);
+  assert.equal(landscape.height, 1536);
+  const portrait = fitManifestDimensions(3000, 4000, 2048);
+  assert.equal(portrait.width, 1536);
+  assert.equal(portrait.height, 2048);
+  const small = fitManifestDimensions(1200, 900, 2048);
+  assert.equal(small.width, 1200);
+  assert.equal(small.height, 900);
+  assert.equal(small.scale, 1);
+  const qualities = jpegQualitySteps();
+  assert.equal(qualities[0] >= 0.82, true);
+  assert.equal(qualities[qualities.length - 1] <= 0.7, true);
+});
+
+await check('manifest scan timeout is long enough for vision latency', () => {
+  assert.equal(AI_TIMEOUT_MS, 30000);
+  assert.equal(MANIFEST_SCAN_TIMEOUT_MS >= 90000, true);
+  assert.equal(MANIFEST_SCAN_RETRIES, 1);
+});
+
+await check('AI error messages distinguish timeout, offline, network, and HTTP failures', async () => {
+  assert.match(aiErrorMessage({ code: 'TIMEOUT' }), /timed out/i);
+  assert.match(aiErrorMessage({ code: 'OFFLINE' }), /offline/i);
+  assert.match(aiErrorMessage({ code: 'NETWORK' }), /connection/i);
+  assert.match(aiErrorMessage({ code: 'NETWORK' }), /AI helper/i);
+  assert.match(aiErrorMessage({ code: 'NETWORK' }, 'scan helper'), /scan helper/i);
+  assert.equal(/scan helper/i.test(aiErrorMessage({ code: 'TIMEOUT' })), false);
+  assert.match(aiErrorMessage({ status: 400, message: 'Choose a JPEG, PNG, or WebP photo.' }), /HTTP 400/);
+  assert.match(aiErrorMessage({ status: 502, code: 'UPSTREAM', upstreamStatus: 429, message: 'The scan helper rejected that manifest scan.' }), /HTTP 502/);
+  assert.match(aiErrorMessage({ status: 502, code: 'UPSTREAM', upstreamStatus: 429, message: 'The scan helper rejected that manifest scan.' }), /upstream HTTP 429/);
+  assert.match(aiErrorMessage({ status: 504, code: 'TIMEOUT' }), /timed out/i);
+
+  await assert.rejects(
+    () => scanManifestPhoto('data:image/jpeg;base64,abc', {
+      retries: 0,
+      timeoutMs: 30,
+      fetchImpl: (_url, opts) => new Promise((_, reject) => {
+        opts.signal.addEventListener('abort', () => {
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      })
+    }),
+    (err) => err.code === 'TIMEOUT'
+  );
+
+  await assert.rejects(
+    () => scanManifestPhoto('data:image/jpeg;base64,abc', {
+      retries: 0,
+      fetchImpl: async () => { throw new TypeError('Failed to fetch'); }
+    }),
+    (err) => err.code === 'NETWORK'
+  );
+});
+
+await check('manifest scan retries transient 429 once then succeeds, and does not auto-retry timeout', async () => {
+  let timeoutCalls = 0;
+  await assert.rejects(
+    () => scanManifestPhoto('data:image/jpeg;base64,abc', {
+      retries: 1,
+      retryDelayMs: 1,
+      sleepImpl: async () => {},
+      fetchImpl: async () => {
+        timeoutCalls += 1;
+        return {
+          ok: false,
+          status: 504,
+          json: async () => ({ code: 'TIMEOUT', error: 'Manifest scan timed out. The scan helper took too long. Retry this page.' })
+        };
+      }
+    }),
+    (err) => err.code === 'TIMEOUT'
+  );
+  assert.equal(timeoutCalls, 1);
+
+  let calls = 0;
+  const result = await scanManifestPhoto('data:image/jpeg;base64,abc', {
+    retries: 1,
+    retryDelayMs: 1,
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls < 2) {
+        return {
+          ok: false,
+          status: 429,
+          json: async () => ({ code: 'UPSTREAM', error: 'The scan helper is busy.', upstreamStatus: 429 })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ stops: [{ stopNumber: '101', customerName: 'Test Mart', address: '10 Oak St' }] })
+      };
+    }
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.stops[0].customerName, 'Test Mart');
+  assert.equal(isTransientScanError({ code: 'TIMEOUT' }), false);
+  assert.equal(isTransientScanError({ status: 429 }), true);
+  assert.equal(isTransientScanError({ code: 'UNREADABLE', status: 422 }), false);
+});
+
+await check('transient scan retries skip offline and hard upstream 4xx failures', async () => {
+  assert.equal(isTransientAiError({ code: 'OFFLINE' }), false);
+  assert.equal(isTransientAiError({ status: 502, code: 'UPSTREAM', upstreamStatus: 400 }), false);
+  assert.equal(isTransientAiError({ status: 502, code: 'UPSTREAM', upstreamStatus: 401 }), false);
+  assert.equal(isTransientAiError({ status: 502, code: 'UPSTREAM', upstreamStatus: 403 }), false);
+  assert.equal(isTransientAiError({ status: 408 }), true);
+  assert.equal(isTransientAiError({ status: 429 }), true);
+  assert.equal(isTransientAiError({ status: 503, code: 'UPSTREAM' }), true);
+  assert.equal(isTransientAiError({ code: 'TIMEOUT' }), false);
+  assert.equal(isTransientAiError({ status: 504, code: 'TIMEOUT' }), false);
+  assert.equal(isTransientAiError({ status: 502, code: 'UPSTREAM', upstreamStatus: 408 }), true);
+  assert.equal(isTransientAiError({ status: 502, code: 'UPSTREAM', upstreamStatus: 429 }), true);
+
+  let calls = 0;
+  await assert.rejects(
+    () => scanManifestPhoto('data:image/jpeg;base64,abc', {
+      retries: 2,
+      retryDelayMs: 1,
+      sleepImpl: async () => {},
+      fetchImpl: async () => {
+        calls += 1;
+        return {
+          ok: false,
+          status: 502,
+          json: async () => ({ code: 'UPSTREAM', error: 'The scan helper rejected that manifest scan.', upstreamStatus: 401 })
+        };
+      }
+    }),
+    (err) => err.status === 502 && err.upstreamStatus === 401
+  );
+  assert.equal(calls, 1);
+});
+
+await check('multi-page manifest stops merge in page order and keep failed pages retryable', () => {
+  const pages = [
+    { status: 'done', stops: [{ stopNumber: '101', customerName: 'Alpha Mart' }, { stopNumber: '102', customerName: 'Bravo Shop' }] },
+    { status: 'failed', stops: [], error: 'timed out' },
+    { status: 'done', stops: [{ stopNumber: '201', customerName: 'Charlie Depot' }] }
+  ];
+  const merged = mergeManifestPageStops(pages);
+  assert.deepEqual(merged.map((s) => s.stopNumber), ['101', '102', '201']);
+  assert.equal(failedManifestPages(pages).length, 1);
+  assert.equal(failedManifestPages(pages)[0].index, 1);
+  assert.equal(scanProgressText({ page: 1, total: 3 }), 'Scanning page 1 of 3...');
+  assert.equal(scanProgressText({ phase: 'done', donePage: 1, total: 3 }), 'Page 1 of 3 done — Scanning page 2 of 3...');
+  assert.equal(scanProgressText({ phase: 'failed', page: 2, total: 3 }), 'Page 2 of 3 failed.');
 });
 
 await check('quantity 0 is a placeholder and leading zeros never stick', () => {
@@ -2131,8 +2304,9 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.11\.1/);
+  assert.match(sw, /route-assistant-app-v2\.11\.2/);
   assert.match(sw, /src\/locationPin\.js/);
+  assert.match(sw, /src\/manifestScan\.js/);
   assert.match(sw, /src\/stopNotes\.js/);
   assert.equal(/localStorage\.clear|indexedDB\.deleteDatabase/.test(sw), false);
   assert.match(sw, /src\/config\.js/);
