@@ -10,6 +10,7 @@ import {
   corridorStops,
   drivenStops,
   goodSweepOrder,
+  kmToLatLng,
   pairDistance,
   pairDuration,
   routeLengthMeters,
@@ -26,11 +27,15 @@ import {
 import { ROUTE_PARAMS } from '../src/routeParams.js';
 import {
   groupSameSiteStops,
+  leftArrivalPenaltyMeters,
   optimizePendingStops,
   optimizeRoadRoute,
   parseTimeWindows,
-  planPendingRoute
+  planPendingRoute,
+  unprotectedLeftPenaltyMeters
 } from '../src/optimize.js';
+import { optimizeRoadRoute as optimizeRoadRouteMain } from './legacy/optimize-051962d.mjs';
+import { geocodePointAddressProvider } from '../src/geocode.js';
 import { haversineMeters } from '../src/geocode.js';
 
 let passed = 0;
@@ -479,6 +484,166 @@ await check('cached addresses are not bulk re-geocoded during optimize', async (
     rateLimitMs: 0
   });
   assert.equal(calls, 0);
+});
+
+function tNumberOrder(stops) {
+  return stops.slice().sort((a, b) => {
+    const rank = (s) => {
+      const n = String(s.stopNumber || '');
+      if (n === 'P1') return 0;
+      if (n === 'C1') return 1;
+      const m = n.match(/(\d+)/);
+      return m ? parseInt(m[1], 10) : 99;
+    };
+    return rank(a) - rank(b) || String(a.stopNumber).localeCompare(String(b.stopNumber));
+  });
+}
+
+function uniqueStreetStops() {
+  // Unique streets so main's clusterByStreet keeps unmapped stops in T-number order.
+  const rows = [
+    ['plant-1', 'P1', 'Stop Plant-1', '20 PLANT RD, SAMPLETOWN, ZZ 00000', 0.10, 0.05],
+    ['clinic', 'C1', 'Stop Clinic', '101 MAIN ST, SAMPLETOWN, ZZ 00000', 0.20, 0.04],
+    ['t3', 'T3', 'Stop A', '100 OAK ST, SAMPLETOWN, ZZ 00000', 0.24, 0.04],
+    ['t4', 'T4', 'Stop B', '11 VALE ST, SAMPLETOWN, ZZ 00000', 3.90, 0.10],
+    ['t5', 'T5', 'Stop C', '15 HILL LN, SAMPLETOWN, ZZ 00000', 3.40, 0.30],
+    ['t6', 'T6', 'Stop D', '5 ORCHARD ST, SAMPLETOWN, ZZ 00000', 4.00, -1.50],
+    ['t7', 'T7', 'Stop E', '19 RIDGE ST, SAMPLETOWN, ZZ 00000', 4.20, 0.70],
+    ['t8', 'T8', 'Stop F', '28 CREEK RD, SAMPLETOWN, ZZ 00000', 4.60, 1.00],
+    ['t9', 'T9', 'Stop G', '61 RIVER RD, SAMPLETOWN, ZZ 00000', 5.00, 0.50],
+    ['t10', 'T10', 'Stop H', '44 MEADOW LN, SAMPLETOWN, ZZ 00000', 5.40, 0.90],
+    ['t11', 'T11', 'Stop I', '88 HARBOR RD, SAMPLETOWN, ZZ 00000', 5.80, 0.40],
+    ['t12', 'T12', 'Stop J', '12 BRIDGE DR, SAMPLETOWN, ZZ 00000', 6.10, 1.20],
+    ['t13', 'T13', 'Stop K', '8 QUARRY ST, SAMPLETOWN, ZZ 00000', 2.00, -2.00],
+    ['t14', 'T14', 'Stop L', '200 MAPLE LN, SAMPLETOWN, ZZ 00000', 2.30, 3.30],
+    ['t15', 'T15', 'Stop M', '80 GROVE LN, SAMPLETOWN, ZZ 00000', 2.50, 3.50],
+    ['t16', 'T16', 'Stop N', '50 PINE LN, SAMPLETOWN, ZZ 00000', 2.55, 3.62],
+    ['t17', 'T17', 'Stop O', '72 CHURCH RD, SAMPLETOWN, ZZ 00000', 2.90, 3.70],
+    ['t18', 'T18', 'Stop P', '70 CHAPEL RD, SAMPLETOWN, ZZ 00000', 3.00, 3.62],
+    ['t19', 'T19', 'Stop Q', '90 MILL RD, SAMPLETOWN, ZZ 00000', 3.30, 3.20],
+    ['t20', 'T20', 'Stop R', '25 CEDAR RD, SAMPLETOWN, ZZ 00000', 3.60, 3.40],
+    ['t21', 'T21', 'Stop S', '40 MARKET RD, SAMPLETOWN, ZZ 00000', 3.90, 3.00],
+    ['t22', 'T22', 'Stop T', '16 BROOK ST, SAMPLETOWN, ZZ 00000', 1.10, 5.50],
+    ['t23', 'T23', 'Stop U', '187 CREEK ST, SAMPLETOWN, ZZ 00000', 1.40, 5.90],
+    ['t24', 'T24', 'Stop V', '210 LAKE ST, SAMPLETOWN, ZZ 00000', 1.70, 6.20],
+    ['t25', 'T25', 'Stop W', '12 ASPEN WAY, SAMPLETOWN, ZZ 00000', -2.30, 5.10],
+    ['t26', 'T26', 'Stop X', '50 BIRCH WAY, SAMPLETOWN, ZZ 00000', -2.70, 5.50],
+    ['t27', 'T27', 'Stop Y', '3 FORGE ST, SAMPLETOWN, ZZ 00000', -1.50, -1.80],
+    ['t28', 'T28', 'Stop Z', '9 WILLOW WAY, SAMPLETOWN, ZZ 00000', -3.10, 4.80],
+    ['t29', 'T29', 'Stop AA', '33 GROVE DR, SAMPLETOWN, ZZ 00000', -3.50, 1.90],
+    ['t30', 'T30', 'Stop AB', '500 OAK RD APT 9, SAMPLETOWN, ZZ 00000', -3.90, 1.30],
+    ['t31', 'T31', 'Stop AC', '500 ELM RD, SAMPLETOWN, ZZ 00000', -3.90, 1.30],
+    ['t32', 'T32', 'Stop AD', '40 RIDGE RD, SAMPLETOWN, ZZ 00000', -0.25, 1.85],
+    ['t33', 'T33', 'Stop AE', '80 SUMMIT RD, SAMPLETOWN, ZZ 00000', 0.05, 1.70]
+  ];
+  return rows.map(([id, stopNumber, name, address, east, north]) => {
+    const coords = kmToLatLng(east, north);
+    return { id, stopNumber, code: stopNumber, name, customerName: name, address, notes: '', status: 'pending', ...coords };
+  });
+}
+
+function osrmTableResponse(url) {
+  const text = decodeURIComponent(String(url).replace(/\+/g, ' '));
+  const coordStr = text.split('/driving/')[1].split('?')[0];
+  const pts = coordStr.split(';').map((pair) => {
+    const [lng, lat] = pair.split(',').map(Number);
+    return { lat, lng };
+  });
+  const n = pts.length;
+  const distances = Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) => (i === j ? 0 : haversineMeters(pts[i], pts[j]))));
+  const durations = distances.map((row) => row.map((m) => m / 12));
+  return jsonResponse({ code: 'Ok', durations, distances });
+}
+
+await check('Dec 29 appended-tail bug: main leaves failed geocodes in T-number order; branch does not', async () => {
+  const { kmToLatLng } = await import('./fixtures/syntheticRoute.mjs');
+  const stops = uniqueStreetStops().map((s) => {
+    const next = { ...s };
+    delete next.lat;
+    delete next.lng;
+    return next;
+  });
+  const ordered = tNumberOrder(stops);
+  const failIds = new Set(['t3', 't4', 't6', 't11', 't13', 't14', 't16', 't17', 't20', 't22', 't25', 't27', 't28', 't30', 't32']);
+  const byStreet = Object.fromEntries(uniqueStreetStops().map((s) => [s.address.split(',')[0].toUpperCase(), s]));
+
+  const fetchImpl = async (url) => {
+    const text = decodeURIComponent(String(url).replace(/\+/g, ' '));
+    if (text.includes('nominatim')) {
+      const upper = text.toUpperCase();
+      for (const id of failIds) {
+        const stop = ordered.find((s) => s.id === id);
+        if (stop && upper.includes(stop.address.split(',')[0].toUpperCase())) return jsonResponse([]);
+      }
+      for (const stop of Object.values(byStreet)) {
+        if (upper.includes(stop.address.split(',')[0].toUpperCase())) {
+          return jsonResponse([{ lat: String(stop.lat), lon: String(stop.lng), class: 'place', type: 'house', address: { house_number: '1', city: 'Sampletown', postcode: '00000' } }]);
+        }
+      }
+      return jsonResponse([]);
+    }
+    if (text.includes('geocoding.geo.census.gov')) {
+      const upper = text.toUpperCase();
+      for (const stop of Object.values(byStreet)) {
+        if (upper.includes(stop.address.split(',')[0].toUpperCase())) {
+          return jsonResponse({
+            result: {
+              addressMatches: [{
+                matchedAddress: stop.address,
+                coordinates: { x: stop.lng, y: stop.lat },
+                addressComponents: { city: 'SAMPLETOWN', zip: '00000' }
+              }]
+            }
+          });
+        }
+      }
+      return jsonResponse({ result: { addressMatches: [] } });
+    }
+    if (text.includes('project-osrm.org/table')) return osrmTableResponse(url);
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = fetchImpl;
+  let mainResult;
+  try {
+    mainResult = await optimizeRoadRouteMain(ordered.map((s) => ({ ...s })), { ...DEPOT }, { ...DEPOT }, { geocodeCache: {} });
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+  const mainIds = mainResult.stops.map((s) => s.id);
+  const mainTail = mainIds.slice(-failIds.size);
+  assert.equal(mainResult.unmappedCount, failIds.size);
+  assert.deepEqual(mainTail, tNumberOrder(uniqueStreetStops().filter((s) => failIds.has(s.id))).map((s) => s.id));
+  const mainHeadAreas = mainIds.slice(0, -failIds.size);
+  assert.equal(mainHeadAreas.includes('t33') && mainHeadAreas.includes('t5'), true);
+
+  resetGeocodeThrottles();
+  const branchStops = ordered.map((s) => ({ ...s }));
+  const branchResult = await optimizeRoadRoute(branchStops, { ...DEPOT }, { ...DEPOT }, {
+    geocodeCache: {},
+    fetchImpl,
+    rateLimitMs: 0,
+    pairDistance,
+    pairDuration
+  });
+  const branchIds = branchResult.stops.map((s) => s.id);
+  const branchTail = branchIds.slice(-failIds.size);
+  const tailStillAppended = tNumberOrder(uniqueStreetStops().filter((s) => failIds.has(s.id))).map((s) => s.id);
+  assert.notDeepEqual(branchTail, tailStillAppended);
+  for (const id of failIds) {
+    const stop = branchResult.stops.find((s) => s.id === id);
+    assert.equal(Number.isFinite(stop.lat) || stop.needsPin === true, true);
+  }
+  const pending = branchResult.stops.filter((s) => s.status === 'pending');
+  const last = pending[pending.length - 1];
+  assert.equal(failIds.has(last.id) && pending.slice(-failIds.size).every((s) => failIds.has(s.id)), false);
+});
+
+await check('side-of-road and left-turn hooks stay disabled; point-address provider stays off', async () => {
+  assert.equal(leftArrivalPenaltyMeters({ addressSide: 'L' }, 90), 0);
+  assert.equal(unprotectedLeftPenaltyMeters({}, {}), 0);
+  assert.equal(await geocodePointAddressProvider({ street: '100 MAIN ST' }), null);
 });
 
 console.log('\n' + passed + ' routing checks passed');

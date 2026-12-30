@@ -163,16 +163,19 @@ function pairLookupFromMatrix(points, matrix) {
   };
 }
 
-/** Side-of-road hook. Applies only when both address side and arrival heading exist. */
-export function leftArrivalPenaltyMeters(stop, arrivalHeadingDeg, params = ROUTE_PARAMS) {
-  if (!stop || (stop.addressSide !== 'L' && stop.addressSide !== 'R')) return 0;
-  if (!Number.isFinite(arrivalHeadingDeg)) return 0;
-  // Heading is not available from the current OSRM table / Nominatim path, so this
-  // stays a no-op in production until a provider supplies both side and approach.
-  return stop.addressSide === 'L' ? params.penaltyLeftArrivalM : 0;
+/**
+ * Side-of-road hook. Disabled: current Nominatim/Census/OSRM table data does not
+ * provide a reliable address side plus arrival heading. Kept so a later provider
+ * can turn the default penaltyLeftArrivalM on without changing the pipeline.
+ */
+export function leftArrivalPenaltyMeters(_stop, _arrivalHeadingDeg, _params = ROUTE_PARAMS) {
+  return 0;
 }
 
-/** Unprotected-left hook. OSRM table data does not include turn type or road class. */
+/**
+ * Unprotected-left hook. Disabled: the OSRM table does not include turn type or
+ * road class. Default penaltyUnprotectedLeftM is unused until that data exists.
+ */
 export function unprotectedLeftPenaltyMeters(_from, _to, _params = ROUTE_PARAMS) {
   return 0;
 }
@@ -1318,7 +1321,7 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
 
   async function ensureCoords(obj) {
     if (!obj) return null;
-    if (hasCoords(obj) && (obj.pinSet || obj.hasCustomPin || obj.locationPin)) return obj;
+    if (hasCoords(obj) && (obj.pinSet || obj.hasCustomPin)) return obj;
     if (hasCoords(obj)) return obj;
     if (!obj.address || networkCalls >= maxNetworkGeocodes) {
       if (!hasCoords(obj)) obj.needsPin = true;

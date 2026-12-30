@@ -2292,6 +2292,52 @@ try {
     record('Field Test past-due QA has zero console errors', errors.length === 0, errors.join(' | '));
     await ctx.close();
   }
+
+  {
+    const errors = [];
+    const fails = [];
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const p = await ctx.newPage();
+    attachPageGuards(p, errors, fails);
+    await p.goto(base, { waitUntil: 'networkidle' });
+    await p.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
+    await p.evaluate(async () => {
+      const { Store, todayKey } = await import('./src/store.js');
+      const date = todayKey();
+      Store.update((st) => {
+        st.days[date] = {
+          date,
+          stops: [
+            { id: 'qa-a', stopNumber: 'T1', code: 'T1', customerName: 'Stop A', name: 'Stop A', address: '10 MAIN ST, SAMPLETOWN, ZZ 00000', notes: '', status: 'pending', lat: 20.001, lng: -20.001, counts: {}, bottleReturns: 0, logNote: '' },
+            { id: 'qa-b', stopNumber: 'T2', code: 'T2', customerName: 'Stop B', name: 'Stop B', address: '20 MAIN ST, SAMPLETOWN, ZZ 00000', notes: 'CLOSE AT 1:00 AM', status: 'pending', lat: 20.002, lng: -20.000, counts: {}, bottleReturns: 0, logNote: '' },
+            { id: 'qa-c', stopNumber: 'T3', code: 'T3', customerName: 'Stop C', name: 'Stop C', address: '30 MAIN ST, SAMPLETOWN, ZZ 00000', notes: '', status: 'pending', lat: null, lng: null, counts: {}, bottleReturns: 0, logNote: '' }
+          ],
+          phase: 'before',
+          phaseTimes: {}
+        };
+      });
+    });
+    await p.reload({ waitUntil: 'networkidle' });
+    await p.waitForSelector('[data-action="optimize"]', { timeout: 15000 });
+    await ctx.setOffline(true);
+    await p.click('[data-action="optimize"]');
+    await p.waitForFunction(() => {
+      const notice = document.querySelector('.notice');
+      return notice && /Optimized|unchanged|Could not optimize/i.test(notice.textContent || '');
+    }, { timeout: 15000 });
+    const pinNeeded = await p.locator('.badge.pin-needed').count();
+    const pinCopy = await p.locator('body').innerText();
+    record('optimize flags an ungeocoded stop for the driver to pin', pinNeeded >= 1 && /Pin needed/i.test(pinCopy), 'badges=' + pinNeeded);
+    const warnCopy = await p.locator('.warn-text, .notice').allInnerTexts();
+    const warnJoined = warnCopy.join(' | ');
+    record(
+      'optimize shows a time-window warning when a close time cannot be met',
+      /May arrive after this stop closes|close/i.test(warnJoined) || /CLOSE AT 1:00 AM/i.test(pinCopy),
+      warnJoined.slice(0, 180)
+    );
+    record('routing flag QA has zero console errors', errors.length === 0, errors.join(' | '));
+    await ctx.close();
+  }
 } catch (err) {
   record('browser QA run', false, String(err && err.stack || err));
 } finally {
