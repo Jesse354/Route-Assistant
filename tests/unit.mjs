@@ -2304,7 +2304,7 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.11\.2/);
+  assert.match(sw, /route-assistant-app-v2\.12\.0/);
   assert.match(sw, /src\/locationPin\.js/);
   assert.match(sw, /src\/manifestScan\.js/);
   assert.match(sw, /src\/stopNotes\.js/);
@@ -2966,6 +2966,134 @@ await check('past-due review UI copy and import hooks stay out of routing optimi
   assert.equal(optimize.includes('pastDue'), false);
   assert.equal(optimize.includes('past-due'), false);
   assert.match(sw, /stopNotes\.js/);
+});
+
+await check('scanned account numbers stay in Account # and never fall back into Stop Number', async () => {
+  const { normalizeScannedStop, dedupeManifestStops, flagScanReviewRows, looksLikeAccountNumber } = await import('../src/scanMapping.js');
+  const coded = normalizeScannedStop({
+    stopNumber: 'T14',
+    accountNumber: '00128456',
+    customerName: 'Acme Bottling',
+    address: '123 Sample St'
+  });
+  assert.equal(coded.stopNumber, 'T14');
+  assert.equal(coded.accountNumber, '00128456');
+
+  const noCode = normalizeScannedStop({
+    stopNumber: '00128456',
+    customerName: 'Acme Bottling',
+    address: '123 Sample St'
+  });
+  assert.equal(noCode.accountNumber, '00128456');
+  assert.equal(noCode.stopNumber, '');
+  assert.equal(looksLikeAccountNumber('00128456'), true);
+  assert.equal(looksLikeAccountNumber('128456'), true);
+  assert.equal(looksLikeAccountNumber('T14'), false);
+
+  const sixDigit = normalizeScannedStop({ stopNumber: '128456', customerName: 'Sample Cafe', address: '9 Sample Ave' });
+  assert.equal(sixDigit.accountNumber, '128456');
+  assert.equal(sixDigit.stopNumber, '');
+
+  const eightDigit = normalizeScannedStop({ stopNumber: '00129456', accountNumber: '', customerName: 'Sample Clinic', address: '10 Sample Ave' });
+  assert.equal(eightDigit.accountNumber, '00129456');
+  assert.equal(eightDigit.stopNumber, '');
+
+  const merged = mergeManifestPageStops([
+    { status: 'done', stops: [{ stopNumber: '', accountNumber: '00128456', customerName: 'Acme Bottling', address: '123 Sample St' }] },
+    { status: 'done', stops: [{ stopNumber: 'T2', accountNumber: '00128456', customerName: 'Acme Bottling', address: '123 Sample St' }] }
+  ]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].accountNumber, '00128456');
+  assert.equal(merged[0].stopNumber, 'T2');
+
+  const flagged = flagScanReviewRows([
+    { stopNumber: 'T8', accountNumber: '00129456', customerName: 'Acme Bottling', address: '123 Sample St', accountConfidence: 'low' },
+    { stopNumber: 'T9', accountNumber: '00128456', customerName: 'Sample Cafe', address: '9 Sample Ave' },
+    { stopNumber: 'T10', accountNumber: '00128457', customerName: 'Sample Library', address: '75 Sample St' }
+  ], [{ customerName: 'Acme Bottling', address: '123 Sample St', accountNumber: '00128456' }]);
+  assert.equal(flagged[0].flags.some((f) => f.type === 'mismatch'), true);
+  assert.equal(flagged[0].flags.some((f) => f.type === 'low-confidence'), true);
+
+  const day = {
+    date: '2026-12-29',
+    stops: [{ stopNumber: '', customerName: 'Acme Bottling', address: '123 Sample St', accountNumber: '00128456', status: 'pending', counts: {} }],
+    phaseTimes: {}
+  };
+  const state = { profile: { clientName: 'Sample Client', useProductSpecifics: false }, settings: { itemTypes: [] } };
+  const csv = buildDailyCsv(day, state);
+  assert.equal(csv.includes('"00128456"'), true);
+  const xml = new TextDecoder().decode(buildDailyXlsxBytes(day, state));
+  assert.equal(xml.includes('Account #'), true);
+  assert.equal(xml.includes('00128456'), true);
+  assert.match(xml, /t="inlineStr"[^>]*>[\s\S]*00128456/);
+  assert.equal(accountNumberOf({ accountNumber: '00128456' }), '00128456');
+});
+
+await check('HEIC and JPG files are detected from MIME, extension, and magic bytes', async () => {
+  const { isHeicMimeOrName, hasHeifMagic, isLikelyManifestImage, withTimeout, MANIFEST_ACCEPT } = await import('../src/heicDecode.js');
+  const fs = await import('node:fs');
+  assert.equal(isHeicMimeOrName({ name: 'page.HEIC', type: '' }), true);
+  assert.equal(isHeicMimeOrName({ name: 'page.heif', type: 'application/octet-stream' }), true);
+  assert.equal(isHeicMimeOrName({ name: 'page.jpg', type: 'image/jpeg' }), false);
+  assert.equal(isLikelyManifestImage({ name: 'photo.JPG', type: '' }), true);
+  assert.equal(isLikelyManifestImage({ name: 'photo.jpeg', type: 'image/jpeg' }), true);
+  assert.equal(MANIFEST_ACCEPT.includes('.heic'), true);
+  assert.equal(MANIFEST_ACCEPT.includes('image/jpeg'), true);
+  const bytes = fs.readFileSync(new URL('./fixtures/tiny-manifest.heic', import.meta.url));
+  assert.equal(hasHeifMagic(bytes), true);
+  const started = Date.now();
+  await assert.rejects(() => withTimeout(new Promise(() => {}), 40, 'This photo type can\'t be read. Try a JPG or a screenshot.'));
+  assert.equal(Date.now() - started < 1000, true);
+  const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /accept="[^"]*heic/);
+  assert.match(html, /wasm-unsafe-eval/);
+  const worker = fs.readFileSync(new URL('../workers/ai-proxy/src/index.js', import.meta.url), 'utf8');
+  assert.match(worker, /data:image\\\/\(jpeg\|jpg\|png\|webp\)/);
+  assert.equal(worker.includes('image/heic'), false);
+});
+
+await check('universal search matches name, account, address, stop number, and notes', async () => {
+  const { stopMatchesQuery, filterStopsByQuery, exactAccountMatchStops, highlightEscaped, normalizeSearchText } = await import('../src/search.js');
+  const stops = [
+    { id: '1', customerName: 'Acme Bottling', accountNumber: '00128456', address: '123 Sample St', stopNumber: 'T14', notes: 'Side door', status: 'pending' },
+    { id: '2', customerName: 'Sample Cafe', accountNumber: '00120002', address: '9 Sample Ave.', stopNumber: 'T2', notes: 'Ring bell', status: 'done' },
+    { id: '3', customerName: 'Sample Library', accountNumber: '00120003', address: '75 Sample Street', stopNumber: '', notes: 'Ask for Pat', phone: '555-0100', status: 'attempted' }
+  ];
+  assert.equal(stopMatchesQuery(stops[0], 'acme'), true);
+  assert.equal(stopMatchesQuery(stops[0], '128456'), true);
+  assert.equal(stopMatchesQuery(stops[0], '00128456'), true);
+  assert.equal(stopMatchesQuery(stops[0], '123 sample'), true);
+  assert.equal(stopMatchesQuery(stops[1], '9 Sample Ave'), true);
+  assert.equal(stopMatchesQuery(stops[0], 'T14'), true);
+  assert.equal(stopMatchesQuery(stops[2], 'ask for pat'), true);
+  assert.equal(stopMatchesQuery(stops[2], '555-0100'), true);
+  assert.equal(filterStopsByQuery(stops, 'sample').length, 3);
+  assert.equal(exactAccountMatchStops(stops, '128456').length, 1);
+  assert.equal(normalizeSearchText('  9 Sample Ave. '), '9 sample ave');
+  const html = highlightEscaped('Acme <Bottling>', 'acme', (v) => String(v).replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+  assert.equal(html.includes('<mark>'), true);
+  assert.equal(html.includes('&lt;Bottling&gt;'), true);
+  const fs = await import('node:fs');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.match(app, /todaySearchQuery = ''/);
+  assert.match(app, /clearSessionBuffers\(\)[\s\S]*todaySearchQuery = ''/);
+  assert.equal(/location\.search|history\.pushState\([^)]*todaySearchQuery/.test(app), false);
+});
+
+await check('zero-piece delivered prompt copy and complete-sheet hooks stay in app code', async () => {
+  const fs = await import('node:fs');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  const copy = fs.readFileSync(new URL('../src/uiCopy.js', import.meta.url), 'utf8');
+  assert.match(copy, /No pieces entered/);
+  assert.match(copy, /This stop will be saved as Delivered with 0 pieces/);
+  assert.match(copy, /Mark Attempted/);
+  assert.match(copy, /Save as Delivered/);
+  assert.match(app, /needsZeroPiecePrompt/);
+  assert.match(app, /zero-piece-attempted/);
+  assert.match(app, /zero-piece-delivered/);
+  assert.match(app, /zero-piece-cancel/);
+  assert.equal(app.includes("confirm('No pieces"), false);
+  assert.match(app, /pieces === 0 && returns === 0/);
 });
 
 console.log('\n' + passed + ' unit checks passed');

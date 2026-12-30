@@ -98,6 +98,41 @@ import {
   pastDueReviewRows,
   structuredStopNotesHtml
 } from './stopNotes.js';
+import {
+  SEARCH_PLACEHOLDER,
+  SEARCH_CLEAR,
+  SCAN_REVIEW_TITLE,
+  SCAN_REVIEW_HINT,
+  SCAN_REVIEW_ACCOUNT_LABEL,
+  SCAN_REVIEW_STOP_LABEL,
+  SCAN_REVIEW_IMPORT,
+  SCAN_USE_SAVED_ACCOUNT,
+  SCAN_USE_SCANNED_ACCOUNT,
+  SCAN_LOW_CONFIDENCE,
+  SCAN_DIGIT_COUNT,
+  STOP_ACCOUNT_LABEL,
+  STOP_DETAIL_TITLE,
+  ZERO_PIECE_TITLE,
+  ZERO_PIECE_BODY,
+  ZERO_PIECE_ATTEMPTED,
+  ZERO_PIECE_DELIVERED,
+  ZERO_PIECE_CANCEL,
+  searchEmptyText,
+  accountMismatchText
+} from './uiCopy.js';
+import {
+  asAccountNumber,
+  collectSavedCustomerStops,
+  flagScanReviewRows,
+  normalizeScannedStop
+} from './scanMapping.js';
+import {
+  exactAccountMatchStops,
+  filterStopsByQuery,
+  highlightEscaped,
+  historyEntryMatchesQuery
+} from './search.js';
+import { isLikelyManifestImage, MANIFEST_ACCEPT } from './heicDecode.js';
 
 const TABS = ['route', 'history', 'reminders', 'settings'];
 let currentTab = 'route';
@@ -105,6 +140,12 @@ let selectedDate = todayKey();
 let showDone = true;
 let historyQuery = '';
 let historyDate = '';
+let todaySearchQuery = '';
+let todaySearchScrollY = 0;
+let todaySearchHistoryPushed = false;
+let todaySearchAutoOpened = '';
+let completeDraft = null;
+let zeroPiecePrompt = null;
 let optimizeStatus = '';
 let optimizeBusy = false;
 let pinBuffer = '';
@@ -210,7 +251,7 @@ function makeStop(p) {
     name: customerName,
     address: sanitizeText(p.address || '', 240),
     notes: sanitizeText(p.notes || '', 500),
-    accountNumber: sanitizeText(p.accountNumber || p.account || '', 40),
+    accountNumber: sanitizeText(asAccountNumber(p.accountNumber || p.account || ''), 40),
     phone: sanitizeText(p.phone || '', 32),
     balance: sanitizeText(p.balance == null ? '' : String(p.balance), 24),
     billingPeriod: Number.isFinite(Number(p.billingPeriod != null ? p.billingPeriod : p.period)) && Number(p.billingPeriod != null ? p.billingPeriod : p.period) > 0
@@ -772,9 +813,13 @@ function pastDueBadgeHtml(stop) {
   return '<span class="badge past-due">' + esc(details.periodLabel || 'Past due') + '</span>';
 }
 
+function highlightField(text) {
+  return todaySearchQuery ? highlightEscaped(text, todaySearchQuery, esc) : esc(text);
+}
+
 function stopCard(s, idx, isNext, total) {
   const cls = ['stop', s.status === 'done' ? 'done' : '', s.status === 'attempted' ? 'attempted' : '', s.status === 'skipped' ? 'skipped' : '', isNext ? 'next' : ''].filter(Boolean).join(' ');
-  const maps = s.address ? esc(s.address) : '<span class="muted">No address</span>';
+  const maps = s.address ? highlightField(s.address) : '<span class="muted">No address</span>';
   const tags = (s.tags || []).map((t) => '<span class="chip tag">' + esc(t) + '</span>').join('');
   let logged = '';
   if (s.status === 'done') {
@@ -794,8 +839,8 @@ function stopCard(s, idx, isNext, total) {
       (s.status === 'done' ? '<button class="btn ghost" data-action="complete" data-id="' + s.id + '">Edit counts</button>' : '');
   return '<article class="' + cls + '" data-stop-id="' + s.id + '" draggable="false">' +
     '<div class="stop-num" aria-label="Stop ' + (idx + 1) + '">' + (idx + 1) + '</div>' +
-    '<div class="stop-body">' +
-      '<div class="stop-name">' + esc(formatStopDisplay(s)) +
+    '<div class="stop-body" data-action="open-stop-detail" data-id="' + s.id + '">' +
+      '<div class="stop-name">' + highlightField(formatStopDisplay(s)) +
         (s.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (isNext ? '<span class="badge next">Next</span>' : '') +
         (hasCustomPin(s) ? '<span class="badge pin">Pin</span>' : '') + pastDueBadgeHtml(s) + statusBadge(s) + '</div>' +
       '<div class="stop-address">' + maps + '</div>' +
@@ -862,7 +907,10 @@ function renderRoute() {
     return html;
   }
 
-  if (nextIdx >= 0) {
+  const searching = !!todaySearchQuery.trim();
+  const visibleStops = searching ? filterStopsByQuery(stops, todaySearchQuery) : stops;
+
+  if (!searching && nextIdx >= 0) {
     const n = stops[nextIdx];
     html += '<div class="card next-card"><div class="muted small">NEXT STOP &middot; #' + (nextIdx + 1) + '</div>' +
       '<div class="stop-name">' + esc(formatStopDisplay(n)) + (n.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (hasCustomPin(n) ? '<span class="badge pin">Pin</span>' : '') + pastDueBadgeHtml(n) + '</div>' +
@@ -873,20 +921,35 @@ function renderRoute() {
       '<button class="btn attempted" data-action="attempted" data-id="' + n.id + '">Attempted</button>' +
       '<button class="btn ghost" data-action="skip" data-id="' + n.id + '">Skip</button></div>' +
     '</div>';
-  } else {
+  } else if (!searching) {
     html += '<div class="card"><b>All stops handled.</b> <span class="muted">' + t.done + ' delivered, ' + t.attempted + ' attempted, ' + t.skipped + ' skipped.</span>' +
       '<div class="grid-2 mt-10"><button class="btn" data-action="export-xlsx">Export daily .xlsx</button><button class="btn ghost" data-action="export-daily-csv">Export daily CSV</button></div></div>';
   }
 
-  html += '<div class="row section-title"><span>Stops (' + stops.length + ')</span>' +
-    (handled ? '<button class="btn ghost sm" data-action="toggle-done">' + (showDone ? 'Hide finished' : 'Show finished (' + handled + ')') + '</button>' : '') + '</div>';
+  html += todaySearchHtml();
+  html += '<div class="row section-title"><span>Stops (' + (searching ? visibleStops.length : stops.length) + ')</span>' +
+    (!searching && handled ? '<button class="btn ghost sm" data-action="toggle-done">' + (showDone ? 'Hide finished' : 'Show finished (' + handled + ')') + '</button>' : '') + '</div>';
   html += '<div id="stop-list">';
-  stops.forEach((s, i) => {
-    if (!showDone && s.status !== 'pending') return;
-    html += stopCard(s, i, i === nextIdx, stops.length);
-  });
+  if (searching && !visibleStops.length) {
+    html += '<div class="card empty" id="today-search-empty"><p>' + esc(searchEmptyText(todaySearchQuery)) + '</p>' +
+      '<button type="button" class="btn" data-action="clear-today-search">' + esc(SEARCH_CLEAR) + '</button></div>';
+  } else {
+    stops.forEach((s, i) => {
+      if (searching) {
+        if (!visibleStops.includes(s)) return;
+      } else if (!showDone && s.status !== 'pending') return;
+      html += stopCard(s, i, i === nextIdx, stops.length);
+    });
+  }
   html += '</div>';
   return html;
+}
+
+function todaySearchHtml() {
+  return '<div class="today-search">' +
+    '<input type="search" id="today-search" placeholder="' + esc(SEARCH_PLACEHOLDER) + '" value="' + esc(todaySearchQuery) + '" autocomplete="off" />' +
+    (todaySearchQuery ? '<button type="button" class="btn ghost" data-action="clear-today-search">' + esc(SEARCH_CLEAR) + '</button>' : '') +
+  '</div>';
 }
 
 function renderHistory() {
@@ -918,7 +981,7 @@ function renderHistory() {
 
   const entries = state().history
     .filter((h) => !historyDate || h.date === historyDate)
-    .filter((h) => !q || [h.name, h.customerName, h.code, h.stopNumber, h.address, h.notes, countsText(h.counts), formatStopDisplay(h)].join(' ').toLowerCase().includes(q))
+    .filter((h) => !q || historyEntryMatchesQuery(h, historyQuery) || [h.name, h.customerName, h.code, h.stopNumber, h.address, h.notes, countsText(h.counts), formatStopDisplay(h)].join(' ').toLowerCase().includes(q))
     .sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || '')));
 
   if (!entries.length) {
@@ -1218,7 +1281,7 @@ function openSheet(html) {
   root.innerHTML = '<div class="sheet-backdrop" data-action="sheet-backdrop"><div class="sheet" role="dialog" aria-modal="true">' + html + '</div></div>';
 }
 function emptyScanState() {
-  return { busy: false, error: '', preview: '', progress: '', pages: [], imported: false };
+  return { busy: false, error: '', preview: '', progress: '', pages: [], imported: false, reviewStops: [] };
 }
 
 function closeSheet() {
@@ -1228,6 +1291,7 @@ function closeSheet() {
   scanState.busy = false;
   resetScanPages(scanState.pages);
   scanState = emptyScanState();
+  zeroPiecePrompt = null;
   $('#sheet-root').innerHTML = '';
 }
 
@@ -1400,6 +1464,12 @@ function clearSessionBuffers() {
   pinError = '';
   historyQuery = '';
   historyDate = '';
+  todaySearchQuery = '';
+  todaySearchScrollY = 0;
+  todaySearchHistoryPushed = false;
+  todaySearchAutoOpened = '';
+  completeDraft = null;
+  zeroPiecePrompt = null;
   teamCache = [];
   auditCache = [];
   adminUnlockOpen = false;
@@ -1448,6 +1518,7 @@ function stopFormSheet(stop) {
     '<div class="grid-2"><div><label for="f-code">Stop number</label><input id="f-code" value="' + esc(s.stopNumber || s.code) + '" /></div>' +
     (useProducts() ? '<div><label for="f-tags">Items / tags</label><input id="f-tags" value="' + esc((s.tags || []).join(', ')) + '" placeholder="Water, Salt" /></div>' : '<div></div>') + '</div>' +
     '<label for="f-name">Customer name</label><input id="f-name" value="' + esc(s.customerName || s.name) + '" />' +
+    '<label for="f-account">' + esc(STOP_ACCOUNT_LABEL) + '</label><input id="f-account" inputmode="numeric" autocomplete="off" value="' + esc(s.accountNumber || '') + '" />' +
     '<label for="f-address">Address</label><input id="f-address" value="' + esc(s.address) + '" />' +
     '<label for="f-notes">Access / delivery notes</label><textarea id="f-notes" enterkeyhint="done" class="notes-short">' + esc(s.notes) + '</textarea>' +
     '<label class="check-row"><input type="checkbox" id="f-willcall"' + (s.willCall ? ' checked' : '') + ' /> Will Call</label>' +
@@ -1529,25 +1600,32 @@ function renderCompleteProducts() {
   if (hint) hint.textContent = bottleReturnsManual ? 'Manual bottle return count.' : 'Auto-matched to eligible water bottles — tap to adjust.';
 }
 
-function completeSheet(stop) {
+function completeSheet(stop, draft = null) {
   completeStopId = stop.id;
   const last = Store.getLastDeliveryForStop(stop, { excludeDate: selectedDate });
+  const noteValue = draft && draft.note != null ? draft.note : (stop.logNote || '');
   if (!useProducts()) {
     openSheet('<h2>' + (stop.status === 'done' ? 'Edit stop' : 'Complete stop') + '</h2>' +
       '<div class="muted">' + esc(formatStopDisplay(stop)) + (stop.willCall ? ' <span class="badge willcall">Will Call</span>' : '') + '</div>' +
       '<label for="c-note">Quick note (optional)</label>' +
-      '<input id="c-note" enterkeyhint="done" autocomplete="off" value="' + esc(stop.logNote || '') + '" />' +
+      '<input id="c-note" enterkeyhint="done" autocomplete="off" value="' + esc(noteValue) + '" />' +
       '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Cancel</button>' +
       '<button class="btn success" data-action="save-complete" data-id="' + stop.id + '">' + (stop.status === 'done' ? 'Save' : 'Complete') + '</button></div>');
     return;
   }
-  const existing = stop.counts || {};
-  const entries = Object.entries(existing).filter(([, n]) => Number(n) > 0);
-  productRows = entries.length
-    ? entries.map(([itemId, qty]) => ({ itemId, qty: Number(qty) || 0 }))
-    : [{ itemId: itemTypes()[0] ? itemTypes()[0].id : '', qty: 0 }];
-  bottleReturnsManual = !!stop.bottleReturnsManuallyEdited;
-  bottleReturnsValue = bottleReturnsManual ? (Number(stop.bottleReturns) || 0) : computeAutoBottleReturns(countsFromRows(), itemTypes());
+  if (draft && Array.isArray(draft.productRows) && draft.productRows.length) {
+    productRows = draft.productRows.map((row) => ({ itemId: row.itemId, qty: Number(row.qty) || 0 }));
+    bottleReturnsManual = !!draft.bottleReturnsManual;
+    bottleReturnsValue = Number(draft.bottleReturnsValue) || 0;
+  } else {
+    const existing = stop.counts || {};
+    const entries = Object.entries(existing).filter(([, n]) => Number(n) > 0);
+    productRows = entries.length
+      ? entries.map(([itemId, qty]) => ({ itemId, qty: Number(qty) || 0 }))
+      : [{ itemId: itemTypes()[0] ? itemTypes()[0].id : '', qty: 0 }];
+    bottleReturnsManual = !!stop.bottleReturnsManuallyEdited;
+    bottleReturnsValue = bottleReturnsManual ? (Number(stop.bottleReturns) || 0) : computeAutoBottleReturns(countsFromRows(), itemTypes());
+  }
   const showReturns = returnsEnabled(itemTypes());
   openSheet('<h2>' + (stop.status === 'done' ? 'Edit counts' : 'Complete stop') + '</h2>' +
     '<div class="muted">' + esc(formatStopDisplay(stop)) + (stop.willCall ? ' <span class="badge willcall">Will Call</span>' : '') + '</div>' +
@@ -1565,18 +1643,47 @@ function completeSheet(stop) {
       '</div>' +
     '</div>' : '') +
     '<label for="c-note">Quick note (optional)</label>' +
-    '<input id="c-note" enterkeyhint="done" autocomplete="off" value="' + esc(stop.logNote || '') + '" />' +
+    '<input id="c-note" enterkeyhint="done" autocomplete="off" value="' + esc(noteValue) + '" />' +
     '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Cancel</button>' +
     '<button class="btn success" data-action="save-complete" data-id="' + stop.id + '">' + (stop.status === 'done' ? 'Save' : 'Complete') + '</button></div>');
   sanitizeQtyFields($('#sheet-root') || document);
 }
 
-function attemptedSheet(stop) {
+function snapshotCompleteDraft(stopId) {
+  return {
+    stopId,
+    note: $('#c-note') ? $('#c-note').value : '',
+    productRows: productRows.map((row) => ({ itemId: row.itemId, qty: row.qty })),
+    bottleReturnsValue,
+    bottleReturnsManual
+  };
+}
+
+function needsZeroPiecePrompt() {
+  if (!useProducts()) return false;
+  const pieces = sumDeliveredPieces(countsFromRows(), itemTypes());
+  const returns = Math.abs(Number(bottleReturnsValue) || 0);
+  return pieces === 0 && returns === 0;
+}
+
+function zeroPieceSheet(stop) {
+  openSheet('<div id="zero-piece-prompt">' +
+    '<h2>' + esc(ZERO_PIECE_TITLE) + '</h2>' +
+    '<p>' + esc(ZERO_PIECE_BODY) + '</p>' +
+    '<div class="sheet-actions stack">' +
+      '<button class="btn attempted" data-action="zero-piece-attempted" data-id="' + stop.id + '">' + esc(ZERO_PIECE_ATTEMPTED) + '</button>' +
+      '<button class="btn success" data-action="zero-piece-delivered" data-id="' + stop.id + '">' + esc(ZERO_PIECE_DELIVERED) + '</button>' +
+      '<button class="btn ghost" data-action="zero-piece-cancel" data-id="' + stop.id + '">' + esc(ZERO_PIECE_CANCEL) + '</button>' +
+    '</div></div>');
+}
+
+function attemptedSheet(stop, noteOverride) {
+  const noteValue = noteOverride != null ? noteOverride : (stop.logNote || '');
   openSheet('<h2>Attempted — Nothing Delivered</h2>' +
     '<p class="muted">' + esc(formatStopDisplay(stop)) + '</p>' +
     '<p class="muted small">Use this when you reached the stop but delivered nothing, such as a locked door or product already on hand.</p>' +
     '<label for="c-note">Note (optional)</label>' +
-    '<input id="c-note" enterkeyhint="done" autocomplete="off" value="' + esc(stop.logNote || '') + '" placeholder="e.g. closed" />' +
+    '<input id="c-note" enterkeyhint="done" autocomplete="off" value="' + esc(noteValue) + '" placeholder="e.g. closed" />' +
     '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Cancel</button>' +
     '<button class="btn attempted" data-action="save-attempted" data-id="' + stop.id + '">Save attempted</button></div>');
 }
@@ -1696,8 +1803,61 @@ function scanPageListHtml() {
   }).join('') + '</div>';
 }
 
+function readScanReviewEdits() {
+  if (!Array.isArray(scanState.reviewStops)) return;
+  scanState.reviewStops.forEach((row, index) => {
+    const acct = document.querySelector('[data-review-account="' + index + '"]');
+    const stopNum = document.querySelector('[data-review-stop="' + index + '"]');
+    if (acct) row.accountNumber = asAccountNumber(acct.value);
+    if (stopNum) {
+      row.stopNumber = String(stopNum.value || '').trim();
+      row.code = row.stopNumber;
+    }
+  });
+}
+
+function scanReviewHtml() {
+  const rows = Array.isArray(scanState.reviewStops) ? scanState.reviewStops : [];
+  if (!rows.length) return '';
+  let html = '<div class="scan-review" id="scan-review">' +
+    '<h3>' + esc(SCAN_REVIEW_TITLE) + '</h3>' +
+    '<p class="muted small">' + esc(SCAN_REVIEW_HINT) + '</p>';
+  rows.forEach((row, index) => {
+    html += '<article class="scan-review-row" data-review-index="' + index + '">' +
+      '<div class="scan-review-name">' + esc(row.customerName || row.name || 'Unnamed stop') + '</div>' +
+      '<div class="muted small">' + esc(row.address || '') + '</div>' +
+      '<label for="scan-stop-' + index + '">' + esc(SCAN_REVIEW_STOP_LABEL) + '</label>' +
+      '<input id="scan-stop-' + index + '" data-review-stop="' + index + '" value="' + esc(row.stopNumber || '') + '" />' +
+      '<label for="scan-acct-' + index + '">' + esc(SCAN_REVIEW_ACCOUNT_LABEL) + '</label>' +
+      '<input id="scan-acct-' + index + '" data-review-account="' + index + '" inputmode="numeric" autocomplete="off" value="' + esc(row.accountNumber || '') + '" />';
+    for (const flag of row.flags || []) {
+      if (flag.type === 'mismatch') {
+        html += '<div class="notice warn" role="status">' + esc(accountMismatchText(flag.savedAccount, flag.scannedAccount)) + '</div>' +
+          '<div class="grid-2 mt-8">' +
+            '<button type="button" class="btn ghost sm" data-action="scan-use-saved-account" data-index="' + index + '">' + esc(SCAN_USE_SAVED_ACCOUNT) + '</button>' +
+            '<button type="button" class="btn ghost sm" data-action="scan-use-scanned-account" data-index="' + index + '">' + esc(SCAN_USE_SCANNED_ACCOUNT) + '</button>' +
+          '</div>';
+      } else if (flag.type === 'low-confidence') {
+        html += '<div class="notice warn" role="status">' + esc(SCAN_LOW_CONFIDENCE) + '</div>';
+      } else if (flag.type === 'digit-count') {
+        html += '<div class="notice warn" role="status">' + esc(SCAN_DIGIT_COUNT) + '</div>';
+      }
+    }
+    html += '</article>';
+  });
+  html += '</div>';
+  return html;
+}
+
+function prepareScanReview() {
+  const stops = mergeManifestPageStops(scanState.pages);
+  const saved = collectSavedCustomerStops(state(), { excludeDate: selectedDate });
+  scanState.reviewStops = flagScanReviewRows(stops, saved);
+}
+
 function scanSheet() {
   stopCameraTracks();
+  readScanReviewEdits();
   const queued = scanState.pages.length;
   const queuedCount = scanState.pages.filter((p) => p.status === 'queued').length;
   const failed = failedManifestPages(scanState.pages);
@@ -1715,8 +1875,9 @@ function scanSheet() {
       (scanState.busy ? '' : '<button class="btn ghost" data-action="upload-manifest-photo">' + (queued ? 'Add more pages' : 'Upload Photo') + '</button>') +
       (canScan ? '<button class="btn" data-action="scan-manifest-pages">Scan ' + queuedCount + ' page' + (queuedCount === 1 ? '' : 's') + '</button>' : '') +
       (!scanState.busy && failed.length ? '<button class="btn outline" data-action="retry-scan">Retry failed page' + (failed.length === 1 ? '' : 's') + '</button>' : '') +
-      (!scanState.busy && extracted > 0 ? '<button class="btn" data-action="import-scanned-stops">Import ' + extracted + ' scanned stop' + (extracted === 1 ? '' : 's') + '</button>' : '') +
+      (!scanState.busy && extracted > 0 ? '<button class="btn" data-action="import-scanned-stops">' + esc(SCAN_REVIEW_IMPORT) + ' (' + extracted + ')</button>' : '') +
     '</div>' +
+    scanReviewHtml() +
     '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Close</button></div>');
 }
 
@@ -1785,6 +1946,84 @@ async function snapManifestPhoto() {
 }
 
 function findStop(id) { return stopsOf().find((s) => s.id === id); }
+
+function stopDetailSheet(stop) {
+  if (!stop) return;
+  const pending = stop.status === 'pending';
+  openSheet('<div id="stop-detail">' +
+    '<h2>' + esc(STOP_DETAIL_TITLE) + '</h2>' +
+    '<div class="stop-name">' + esc(formatStopDisplay(stop)) + statusBadge(stop) + '</div>' +
+    (stop.accountNumber ? '<p><b>' + esc(STOP_ACCOUNT_LABEL) + ':</b> ' + esc(stop.accountNumber) + '</p>' : '') +
+    '<div class="stop-address">' + esc(stop.address || '') + '</div>' +
+    stopNotesHtml(stop) +
+    '<div class="stop-actions mt-10">' + navigateButtonHtml(stop) +
+      (pending
+        ? '<button class="btn success" data-action="complete" data-id="' + stop.id + '">Complete</button>' +
+          '<button class="btn attempted" data-action="attempted" data-id="' + stop.id + '">Attempted</button>' +
+          '<button class="btn ghost" data-action="skip" data-id="' + stop.id + '">Skip</button>'
+        : '<button class="btn ghost" data-action="undo" data-id="' + stop.id + '">Undo</button>') +
+      '<button class="btn ghost" data-action="edit-stop" data-id="' + stop.id + '">Edit</button>' +
+    '</div>' +
+    '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Close</button></div></div>');
+}
+
+function saveCompletedStop(stop, noteOverride) {
+  const previousStatus = stop.status;
+  const counts = useProducts() ? countsFromRows() : {};
+  const note = sanitizeText(noteOverride != null ? noteOverride : (($('#c-note') && $('#c-note').value) || ''), 500);
+  Store.logStopResult(selectedDate, stop.id, {
+    status: 'done',
+    counts,
+    bottleReturns: useProducts() ? bottleReturnsValue : 0,
+    bottleReturnsManuallyEdited: useProducts() ? bottleReturnsManual : false,
+    logNote: note
+  });
+  completeDraft = null;
+  zeroPiecePrompt = null;
+  closeSheet();
+  render();
+  toast('Logged at ' + fmtTime(findStop(stop.id) && findStop(stop.id).statusAt));
+  maybeAutoNavigateAfterCompletion(previousStatus, 'done', { userGesture: true });
+}
+
+function setTodaySearchQuery(value) {
+  const next = String(value == null ? '' : value);
+  if (!todaySearchQuery && next) todaySearchScrollY = window.scrollY || 0;
+  todaySearchQuery = next;
+  if (next && !todaySearchHistoryPushed) {
+    try { history.pushState({ raUi: 'today-search' }, ''); todaySearchHistoryPushed = true; } catch (_) {}
+  }
+  const pos = $('#today-search') ? $('#today-search').selectionStart : next.length;
+  render();
+  const again = $('#today-search');
+  if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch (_) {} }
+  maybeAutoOpenExactAccount();
+}
+
+function clearTodaySearch() {
+  todaySearchQuery = '';
+  todaySearchAutoOpened = '';
+  const y = todaySearchScrollY || 0;
+  if (todaySearchHistoryPushed) {
+    todaySearchHistoryPushed = false;
+    try { history.back(); } catch (_) {}
+    return;
+  }
+  render();
+  try { window.scrollTo(0, y); } catch (_) {}
+}
+
+function maybeAutoOpenExactAccount() {
+  const matches = exactAccountMatchStops(stopsOf(), todaySearchQuery);
+  if (matches.length !== 1) {
+    todaySearchAutoOpened = '';
+    return;
+  }
+  const stop = matches[0];
+  if (todaySearchAutoOpened === stop.id) return;
+  todaySearchAutoOpened = stop.id;
+  stopDetailSheet(stop);
+}
 
 function moveStop(id, delta) {
   const stops = stopsOf();
@@ -2168,17 +2407,13 @@ async function startVoiceMemo() {
 }
 
 function isLikelyImageFile(file) {
-  if (!file) return false;
-  const type = String(file.type || '').toLowerCase();
-  if (type.startsWith('image/')) return true;
-  if (!type) return true;
-  return /\.(jpe?g|png|webp|heic|heif|gif)$/i.test(String(file.name || ''));
+  return isLikelyManifestImage(file);
 }
 
 function queueManifestFiles(fileList) {
   const incoming = Array.from(fileList || []).filter(isLikelyImageFile);
   if (!incoming.length) {
-    scanState.error = 'Choose a JPEG, PNG, or WebP photo.';
+    scanState.error = 'Choose a JPEG, PNG, WebP, or HEIC photo.';
     scanSheet();
     return;
   }
@@ -2211,7 +2446,8 @@ function queueManifestFiles(fileList) {
 function finishImportedScan(stops) {
   const pageCount = scanState.pages.length;
   scanState.imported = true;
-  const added = addStops(stops, false);
+  const mapped = (Array.isArray(stops) ? stops : []).map((stop) => normalizeScannedStop(stop));
+  const added = addStops(mapped, false);
   closeSheet();
   render();
   toast('Imported ' + stops.length + ' stop' + (stops.length > 1 ? 's' : '') + ' from ' + (pageCount > 1 ? 'the manifest pages' : 'the photo'));
@@ -2268,7 +2504,7 @@ async function runManifestScanQueue({ retryFailedOnly = false } = {}) {
         if (generation !== scanGeneration) return;
         const stops = Array.isArray(result.stops) ? result.stops : [];
         if (!stops.length) throw new Error('No stops were found on that photo.');
-        page.stops = stops;
+        page.stops = stops.map((stop) => normalizeScannedStop(stop));
         page.status = 'done';
         scanState.progress = scanProgressText({ page: i + 1, total, phase: 'done', donePage: i + 1 });
         scanSheet();
@@ -2286,9 +2522,12 @@ async function runManifestScanQueue({ retryFailedOnly = false } = {}) {
     const failed = failedManifestPages(scanState.pages);
     const stops = mergeManifestPageStops(scanState.pages);
     if (!failed.length && stops.length) {
-      finishImportedScan(stops);
+      scanState.busy = false;
+      prepareScanReview();
+      scanSheet();
       return;
     }
+    if (stops.length) prepareScanReview();
     scanState.busy = false;
     if (!stops.length && failed.length) {
       scanState.error = scanState.error || 'No pages could be scanned. Retry the failed page(s).';
@@ -2686,7 +2925,20 @@ document.addEventListener('click', async (e) => {
 
   if (a === 'sheet-backdrop') {
     if (pastDueReviewState) return;
-    if (e.target === el) closeSheet();
+    if (e.target === el) {
+      if (zeroPiecePrompt) {
+        const stop = findStop(zeroPiecePrompt.stopId);
+        zeroPiecePrompt = null;
+        if (stop) completeSheet(stop, completeDraft);
+        else closeSheet();
+        return;
+      }
+      closeSheet();
+    }
+    return;
+  }
+  if (a === 'clear-today-search') {
+    clearTodaySearch();
     return;
   }
   if (a === 'close-sheet') { closeSheet(); return; }
@@ -2799,6 +3051,7 @@ document.addEventListener('click', async (e) => {
       code: String($('#f-code').value || ''),
       customerName: $('#f-name').value,
       name: $('#f-name').value,
+      accountNumber: asAccountNumber($('#f-account') ? $('#f-account').value : ''),
       address: $('#f-address').value, notes: $('#f-notes').value,
       tags: ($('#f-tags') ? $('#f-tags').value : '').split(/[,;]/).map((t) => t.trim()).filter(Boolean), willCall: $('#f-willcall').checked,
       lat: toNumOrNull($('#f-lat').value), lng: toNumOrNull($('#f-lng').value)
@@ -2823,8 +3076,8 @@ document.addEventListener('click', async (e) => {
         s.name = s.customerName;
         s.address = sanitizeText(p.address, 240);
         s.notes = sanitizeText(p.notes, 500);
-        const parsedNotes = parseStopNoteDetails({ notes: s.notes, tags: p.tags });
-        s.accountNumber = parsedNotes.accountNumber;
+        const parsedNotes = parseStopNoteDetails({ notes: s.notes, tags: p.tags, accountNumber: p.accountNumber });
+        s.accountNumber = sanitizeText(asAccountNumber(p.accountNumber || parsedNotes.accountNumber), 40);
         s.phone = parsedNotes.phone;
         s.balance = parsedNotes.balance;
         s.billingPeriod = parsedNotes.period;
@@ -2930,12 +3183,28 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (a === 'import-scanned-stops') {
-    const stops = mergeManifestPageStops(scanState.pages);
+    readScanReviewEdits();
+    const stops = (scanState.reviewStops && scanState.reviewStops.length)
+      ? scanState.reviewStops
+      : mergeManifestPageStops(scanState.pages);
     if (stops.length) finishImportedScan(stops);
     else scanSheet();
     return;
   }
+  if (a === 'scan-use-saved-account' || a === 'scan-use-scanned-account') {
+    readScanReviewEdits();
+    const index = Number(el.dataset.index);
+    const row = scanState.reviewStops && scanState.reviewStops[index];
+    if (row) {
+      row.accountNumber = a === 'scan-use-saved-account' ? (row.savedAccount || row.accountNumber) : (row.accountNumber || '');
+      const mismatch = (row.flags || []).find((flag) => flag.type === 'mismatch');
+      if (mismatch && a === 'scan-use-scanned-account') row.accountNumber = mismatch.scannedAccount;
+    }
+    scanSheet();
+    return;
+  }
 
+  if (a === 'open-stop-detail') { const s = findStop(id); if (s) stopDetailSheet(s); return; }
   if (a === 'complete') { const s = findStop(id); if (s) completeSheet(s); return; }
   if (a === 'attempted') { const s = findStop(id); if (s) attemptedSheet(s); return; }
   if (a === 'add-product-row') {
@@ -2979,18 +3248,42 @@ document.addEventListener('click', async (e) => {
   if (a === 'save-complete') {
     const s = findStop(id);
     if (!s) { closeSheet(); return; }
-    const previousStatus = s.status;
-    const counts = useProducts() ? countsFromRows() : {};
-    const note = sanitizeText($('#c-note').value, 500);
-    Store.logStopResult(selectedDate, id, {
-      status: 'done',
-      counts,
-      bottleReturns: useProducts() ? bottleReturnsValue : 0,
-      bottleReturnsManuallyEdited: useProducts() ? bottleReturnsManual : false,
-      logNote: note
-    });
-    closeSheet(); render(); toast('Logged at ' + fmtTime(findStop(id) && findStop(id).statusAt));
-    maybeAutoNavigateAfterCompletion(previousStatus, 'done', { userGesture: true });
+    if (needsZeroPiecePrompt()) {
+      completeDraft = snapshotCompleteDraft(id);
+      zeroPiecePrompt = { stopId: id };
+      zeroPieceSheet(s);
+      return;
+    }
+    saveCompletedStop(s);
+    return;
+  }
+  if (a === 'zero-piece-cancel') {
+    const stop = findStop(id || (completeDraft && completeDraft.stopId));
+    zeroPiecePrompt = null;
+    if (stop) completeSheet(stop, completeDraft);
+    else closeSheet();
+    return;
+  }
+  if (a === 'zero-piece-attempted') {
+    const stop = findStop(id || (completeDraft && completeDraft.stopId));
+    const note = completeDraft ? completeDraft.note : '';
+    zeroPiecePrompt = null;
+    completeDraft = null;
+    if (stop) attemptedSheet(stop, note);
+    else closeSheet();
+    return;
+  }
+  if (a === 'zero-piece-delivered') {
+    const stop = findStop(id || (completeDraft && completeDraft.stopId));
+    if (!stop) { closeSheet(); return; }
+    if (completeDraft) {
+      productRows = completeDraft.productRows.map((row) => ({ itemId: row.itemId, qty: row.qty }));
+      bottleReturnsValue = completeDraft.bottleReturnsValue;
+      bottleReturnsManual = completeDraft.bottleReturnsManual;
+    }
+    zeroPiecePrompt = null;
+    saveCompletedStop(stop, completeDraft && completeDraft.note);
+    completeDraft = null;
     return;
   }
   if (a === 'save-attempted') {
@@ -3495,6 +3788,10 @@ document.addEventListener('input', (e) => {
     if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch (_) {} }
     return;
   }
+  if (e.target.id === 'today-search') {
+    setTodaySearchQuery(e.target.value);
+    return;
+  }
   if (e.target.dataset && e.target.dataset.rowQty != null) {
     const idx = Number(e.target.dataset.rowQty);
     const normalized = normalizeQtyInputString(e.target.value);
@@ -3545,8 +3842,18 @@ document.addEventListener('keydown', (e) => {
   bumpActivity();
   noteFieldKeydown(e);
   if (e.key === 'Escape') {
+    if (todaySearchQuery && !sheetOpen()) {
+      clearTodaySearch();
+      return;
+    }
     if (scanState.busy) abortAiRequest();
     stopCameraTracks();
+    if (zeroPiecePrompt) {
+      const stop = findStop(zeroPiecePrompt.stopId);
+      zeroPiecePrompt = null;
+      if (stop) completeSheet(stop, completeDraft);
+      return;
+    }
     if (sheetOpen()) closeSheet();
   }
 });
@@ -3592,6 +3899,17 @@ function endDrag() {
 }
 document.addEventListener('pointerup', endDrag);
 document.addEventListener('pointercancel', endDrag);
+
+window.addEventListener('popstate', () => {
+  if (!todaySearchQuery && !todaySearchHistoryPushed) return;
+  todaySearchHistoryPushed = false;
+  todaySearchQuery = '';
+  todaySearchAutoOpened = '';
+  const y = todaySearchScrollY || 0;
+  if (sheetOpen() && $('#stop-detail')) closeSheet();
+  render();
+  try { window.scrollTo(0, y); } catch (_) {}
+});
 
 window.addEventListener('online', updateNetStatus);
 window.addEventListener('offline', updateNetStatus);
@@ -3647,6 +3965,10 @@ document.addEventListener('ra-qa-expire-autolock', () => {
   paintStaticIcons();
   scheduleAutoLock();
   setupDraft = defaultSetupDraft();
+  const uploadInput = $('#manifest-upload-input');
+  const cameraFallback = $('#manifest-camera-fallback');
+  if (uploadInput) uploadInput.setAttribute('accept', MANIFEST_ACCEPT);
+  if (cameraFallback) cameraFallback.setAttribute('accept', MANIFEST_ACCEPT);
   render();
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {

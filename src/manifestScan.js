@@ -1,6 +1,10 @@
 // Manifest photo queue, resize/compress, and multi-page merge helpers.
 // Pure functions stay Node-testable; canvas work runs only in the browser.
 
+import { decodeHeicFile, isHeicFile } from './heicDecode.js';
+import { HEIC_UNREADABLE } from './uiCopy.js';
+import { dedupeManifestStops, normalizeScannedStop } from './scanMapping.js';
+
 export const MANIFEST_MAX_SIDE = 2048;
 export const MANIFEST_FALLBACK_MAX_SIDE = 1600;
 export const MANIFEST_JPEG_QUALITY = 0.86;
@@ -67,10 +71,10 @@ export function mergeManifestPageStops(pages) {
     const stops = Array.isArray(page.stops) ? page.stops : [];
     for (const stop of stops) {
       if (!stop || typeof stop !== 'object') continue;
-      merged.push({ ...stop });
+      merged.push(normalizeScannedStop(stop));
     }
   }
-  return merged;
+  return dedupeManifestStops(merged);
 }
 
 export function failedManifestPages(pages) {
@@ -139,6 +143,13 @@ function makeCanvas(width, height) {
 }
 
 async function decodeManifestBitmap(file) {
+  if (await isHeicFile(file)) {
+    try {
+      return await decodeHeicFile(file);
+    } catch (err) {
+      throw new Error((err && err.message) || HEIC_UNREADABLE);
+    }
+  }
   if (typeof createImageBitmap === 'function') {
     try {
       return await createImageBitmap(file, { imageOrientation: 'from-image' });
@@ -189,7 +200,7 @@ export async function compressManifestImage(file, {
   maxSide = MANIFEST_MAX_SIDE,
   maxChars = MANIFEST_MAX_DATA_URL_CHARS
 } = {}) {
-  if (!file) throw new Error('Choose a JPEG, PNG, or WebP photo.');
+  if (!file) throw new Error('Choose a JPEG, PNG, WebP, or HEIC photo.');
   const source = await decodeManifestBitmap(file);
   try {
     const sides = [maxSide];

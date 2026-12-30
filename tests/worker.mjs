@@ -301,6 +301,52 @@ await check('manifest-scan uses a long vision timeout and high-detail image payl
   }
 });
 
+await check('manifest-scan keeps account numbers as text and never uses them as Stop Number', async () => {
+  const original = globalThis.fetch;
+  let promptText = '';
+  globalThis.fetch = async (_url, opts) => {
+    const payload = JSON.parse(opts.body);
+    promptText = JSON.stringify(payload.messages);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({
+          stops: [
+            { stopNumber: 'T14', accountNumber: '00128456', customerName: 'Acme Bottling', address: '123 Sample St', notes: '', products: [] },
+            { stopNumber: '00120002', accountNumber: '', customerName: 'Sample Cafe', address: '9 Sample Ave', notes: '', products: [] },
+            { stopNumber: '', accountNumber: 128456, customerName: 'Sample Library', address: '75 Sample St', notes: '', products: [] }
+          ]
+        }) } }]
+      })
+    };
+  };
+  try {
+    const res = await worker.fetch(req('/api/manifest-scan', {
+      method: 'POST',
+      body: { imageDataUrl: 'data:image/jpeg;base64,abc' }
+    }), { XAI_API_KEY: 'test-key-not-real' });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.stops[0].accountNumber, '00128456');
+    assert.equal(data.stops[0].stopNumber, 'T14');
+    assert.equal(data.stops[1].accountNumber, '00120002');
+    assert.equal(data.stops[1].stopNumber, '');
+    assert.equal(typeof data.stops[2].accountNumber, 'string');
+    assert.equal(data.stops[2].stopNumber, '');
+    assert.match(promptText, /accountNumber/);
+    assert.match(promptText, /leading zeros/);
+    assert.match(promptText, /Re-read/);
+    const heic = await worker.fetch(req('/api/manifest-scan', {
+      method: 'POST',
+      body: { imageDataUrl: 'data:image/heic;base64,abc' }
+    }), { XAI_API_KEY: 'test-key-not-real' });
+    assert.equal(heic.status, 400);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 await check('manifest-scan timeout and upstream 4xx/5xx stay distinguishable', async () => {
   const original = globalThis.fetch;
   globalThis.fetch = (_url, opts) => new Promise((_, reject) => {

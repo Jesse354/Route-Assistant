@@ -191,6 +191,9 @@ async function runAutoNavigateQa(label, viewport, extras = {}) {
   await p.locator('.stop.done [data-action="complete"]').first().click();
   await p.waitForSelector('[data-action="save-complete"]');
   await p.click('[data-action="save-complete"]');
+  if (await p.locator('[data-action="zero-piece-delivered"]').count()) {
+    await p.click('[data-action="zero-piece-delivered"]');
+  }
   await p.waitForSelector('[data-action="save-complete"]', { state: 'detached' });
   record(
     label + ' editing an already-completed stop does not auto-launch',
@@ -563,6 +566,9 @@ async function completeNextStop(p) {
   await p.locator('.next-card [data-action="complete"]').click();
   await p.waitForSelector('[data-action="save-complete"]');
   await p.click('[data-action="save-complete"]');
+  if (await p.locator('[data-action="zero-piece-delivered"]').count()) {
+    await p.click('[data-action="zero-piece-delivered"]');
+  }
   await p.waitForSelector('[data-action="save-complete"]', { state: 'detached' });
 }
 
@@ -1384,9 +1390,15 @@ try {
   const uploadCapture = await page.getAttribute('#manifest-upload-input', 'capture');
   const fallbackCapture = await page.getAttribute('#manifest-camera-fallback', 'capture');
   const fallbackAccept = await page.getAttribute('#manifest-camera-fallback', 'accept');
+  const uploadAccept = await page.getAttribute('#manifest-upload-input', 'accept');
   record(
     'Take Photo and Upload Photo are separate actions',
-    takePhoto.includes('Take Photo') && uploadPhoto.includes('Upload Photo') && uploadCapture == null && fallbackCapture === 'environment' && fallbackAccept === 'image/*'
+    takePhoto.includes('Take Photo') && uploadPhoto.includes('Upload Photo') && uploadCapture == null && fallbackCapture === 'environment' && /image\/\*/.test(fallbackAccept || '')
+  );
+  record(
+    'manifest picker accepts JPG, JPEG, PNG, WebP, and HEIC/HEIF',
+    /jpe?g/i.test(uploadAccept || '') && /heic/i.test(uploadAccept || '') && /heif/i.test(uploadAccept || '') && /png/i.test(uploadAccept || '') && /webp/i.test(uploadAccept || ''),
+    uploadAccept
   );
 
   await page.evaluate(async () => {
@@ -1626,7 +1638,9 @@ try {
   await page.waitForFunction(() => /Page 1 of 3 done/.test(document.body.innerText) && /Scanning page 2 of 3/.test(document.body.innerText), { timeout: 8000 });
   const secondProgress = await page.locator('body').innerText();
   await scanStarted;
-  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 20000 });
+  await page.waitForSelector('#scan-review', { timeout: 20000 });
+  await page.click('[data-action="import-scanned-stops"]');
+  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 8000 });
   const mergedCopy = await page.locator('#app-view').innerText();
   const posted = scanMock.calls[0] && scanMock.calls[0].imageDataUrl;
   const compressed = posted ? await page.evaluate(async (dataUrl) => {
@@ -1669,7 +1683,7 @@ try {
   const stopsAfterPartial = await page.locator('.stop').count();
   record(
     'a failed page keeps earlier extracted stops and names the failed page',
-    /Page 1/.test(failCopy) && /Scanned/.test(failCopy) && /Page 2 of 2 failed/.test(failCopy) && /timed out/i.test(failCopy) && /Retry failed page/.test(failCopy) && /Import 1 scanned stop/.test(failCopy) && stopsAfterPartial === 10,
+    /Page 1/.test(failCopy) && /Scanned/.test(failCopy) && /Page 2 of 2 failed/.test(failCopy) && /timed out/i.test(failCopy) && /Retry failed page/.test(failCopy) && /Import scanned stops/.test(failCopy) && stopsAfterPartial === 10,
     failCopy + ' | stops=' + stopsAfterPartial
   );
   record(
@@ -1681,7 +1695,9 @@ try {
 
   scanMock.failPages = new Set();
   await page.click('[data-action="retry-scan"]');
-  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 20000 });
+  await page.waitForSelector('#scan-review', { timeout: 20000 });
+  await page.click('[data-action="import-scanned-stops"]');
+  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 8000 });
   const afterRetry = await page.locator('#app-view').innerText();
   record(
     'retrying the failed page imports merged stops without dropping the successful page',
@@ -1704,7 +1720,7 @@ try {
   const afterRemoveCopy = await page.locator('.sheet').innerText();
   record(
     'removing a failed page after partial success keeps the Import scanned stops button',
-    /Import 1 scanned stop/.test(afterRemoveCopy) &&
+    /Import scanned stops/.test(afterRemoveCopy) &&
       (await page.locator('[data-action="import-scanned-stops"]').count()) === 1 &&
       (await page.locator('[data-action="retry-scan"]').count()) === 0 &&
       (await page.locator('.scan-page').count()) === 1,
@@ -1745,6 +1761,110 @@ try {
 
   const overflowScan = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
   record('multi-page scanner layout has zero horizontal overflow', overflowScan);
+
+  scanMock.calls = [];
+  scanMock.successes = 0;
+  scanMock.failPages = new Set();
+  scanMock.stopsForSuccess = () => ([
+    { stopNumber: '00128456', accountNumber: '', customerName: 'Acme Bottling', address: '123 Sample St', notes: '', products: [] },
+    { stopNumber: 'T14', accountNumber: '00120002', customerName: 'Sample Cafe', address: '9 Sample Ave', notes: '', products: [] }
+  ]);
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const accountChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await accountChooser).setFiles([page1]);
+  await page.click('[data-action="scan-manifest-pages"]');
+  await page.waitForSelector('#scan-review', { timeout: 20000 });
+  const reviewAccount = await page.inputValue('[data-review-account="0"]');
+  const reviewStop = await page.inputValue('[data-review-stop="0"]');
+  const reviewAccount2 = await page.inputValue('[data-review-account="1"]');
+  record(
+    'scan review maps leading-zero account numbers and leaves Stop Number blank without a route code',
+    reviewAccount === '00128456' && reviewStop === '' && reviewAccount2 === '00120002',
+    reviewAccount + ' / ' + reviewStop + ' / ' + reviewAccount2
+  );
+  await page.fill('[data-review-account="0"]', '00128456');
+  await page.click('[data-action="import-scanned-stops"]');
+  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 8000 });
+  if (await page.locator('#past-due-review-modal').count()) {
+    await page.click('[data-action="past-due-done"]');
+  }
+  const importedText = await page.locator('#app-view').innerText();
+  record('imported scanned stop keeps Account # 00128456', importedText.includes('Acme Bottling') && importedText.includes('00128456'));
+
+  const searchBox = page.locator('#today-search');
+  record('Today search is a full-width search field', (await searchBox.count()) === 1 && (await searchBox.getAttribute('type')) === 'search');
+  await searchBox.fill('128456');
+  await page.waitForTimeout(150);
+  const searchHit = await page.locator('#app-view').innerText();
+  record('searching 128456 finds account 00128456', searchHit.includes('Acme Bottling') && (await page.locator('#stop-detail').count()) === 1);
+  if (await page.locator('#stop-detail [data-action="close-sheet"]').count()) {
+    await page.click('#stop-detail [data-action="close-sheet"]');
+  }
+  await page.fill('#today-search', 'zzzz-no-match');
+  await page.waitForSelector('#today-search-empty');
+  const emptySearch = await page.locator('#today-search-empty').innerText();
+  record('unmatched search shows empty state and Clear', emptySearch.includes('No stops today match') && emptySearch.includes('Clear'));
+  await page.click('[data-action="clear-today-search"]');
+  await page.waitForFunction(() => !document.querySelector('#today-search-empty'));
+  record('Clear restores the full Today list', (await page.locator('.stop').count()) > 1);
+
+  await page.locator('.next-card [data-action="complete"]').click();
+  await page.waitForSelector('[data-action="save-complete"]');
+  await page.click('[data-action="save-complete"]');
+  await page.waitForSelector('#zero-piece-prompt');
+  const zeroCopy = await page.locator('#zero-piece-prompt').innerText();
+  record(
+    'Complete with 0 pieces opens the in-app No pieces entered sheet',
+    zeroCopy.includes('No pieces entered') && zeroCopy.includes('Mark Attempted') && zeroCopy.includes('Save as Delivered')
+  );
+  await page.click('[data-action="zero-piece-cancel"]');
+  await page.waitForSelector('[data-action="save-complete"]');
+  record('Cancel returns to the Complete sheet without saving', (await page.locator('.next-card').count()) === 1);
+  await page.click('[data-action="save-complete"]');
+  await page.waitForSelector('[data-action="zero-piece-attempted"]');
+  await page.click('[data-action="zero-piece-attempted"]');
+  await page.waitForSelector('[data-action="save-attempted"]');
+  await page.click('[data-action="save-attempted"]');
+  await page.waitForSelector('.badge.attempted');
+  record('Mark Attempted from the zero-piece prompt saves Attempted', (await page.locator('.badge.attempted').count()) > 0);
+
+  const heicBytes = fs.readFileSync(path.join(root, 'tests/fixtures/tiny-manifest.heic'));
+  const heicFile = { name: 'page.HEIC', mimeType: '', buffer: heicBytes };
+  scanMock.calls = [];
+  scanMock.successes = 0;
+  scanMock.stopsForSuccess = (n) => (n === 1
+    ? [{ stopNumber: 'T3', accountNumber: '00120003', customerName: 'Sample Library', address: '75 Sample St', notes: '', products: [] }]
+    : [{ stopNumber: 'T4', accountNumber: '00120004', customerName: 'Sample Gym', address: '330 Sample St', notes: '', products: [] }]);
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const mixedChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await mixedChooser).setFiles([page1, heicFile]);
+  await page.waitForFunction(() => document.querySelectorAll('.scan-page').length === 2);
+  record('mixed JPG and HEIC pages can be queued together', (await page.locator('.scan-page').count()) === 2);
+  await page.click('[data-action="scan-manifest-pages"]');
+  await page.waitForSelector('#scan-review', { timeout: 25000 });
+  const heicPosted = scanMock.calls.every((call) => String(call.imageDataUrl || '').startsWith('data:image/jpeg'));
+  record('HEIC and JPG pages are both transcoded to JPEG before upload', scanMock.calls.length === 2 && heicPosted, JSON.stringify(scanMock.calls.map((c) => String(c.imageDataUrl || '').slice(0, 23))));
+  await page.click('[data-action="close-sheet"]');
+
+  const badHeic = { name: 'broken.heic', mimeType: 'image/heic', buffer: Buffer.from('not-a-heic-file') };
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const badChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await badChooser).setFiles([page1, badHeic]);
+  await page.click('[data-action="scan-manifest-pages"]');
+  await page.waitForSelector('[data-action="retry-scan"]', { timeout: 20000 });
+  const badCopy = await page.locator('.sheet').innerText();
+  record(
+    'a corrupt HEIC fails with a plain error and does not block the other page',
+    /can't be read|could not|failed/i.test(badCopy) && /Sample|Scanned|Page 1/i.test(badCopy),
+    badCopy.slice(0, 240)
+  );
+  await page.click('[data-action="close-sheet"]');
 
   await page.unroute('https://route-assistant.curtis-jesse22.workers.dev/**');
 

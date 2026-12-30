@@ -441,7 +441,7 @@ async function handleManifestScan(request, env) {
     const parsed = await callXai(env, [
       {
         role: 'system',
-        content: 'You extract delivery stops from a photo of a paper route manifest. Reply with only strict JSON and no extra text. Do not invent stops that are not visible. Keep stop numbers as strings, including leading zeros and hyphenated IDs.'
+        content: 'You extract delivery stops from a photo of a paper route manifest. Reply with only strict JSON and no extra text. Do not invent stops that are not visible. Keep stop numbers and account numbers as strings, including leading zeros and hyphenated IDs. Re-read every numeric field carefully, especially 8 vs 9, 0 vs 6, and 1 vs 7.'
       },
       {
         role: 'user',
@@ -452,8 +452,11 @@ async function handleManifestScan(request, env) {
               'Read this route manifest photo. It may be printed or handwritten.',
               'If the photo is not a manifest or is too blurry, return {"unreadable":true}.',
               'Otherwise return ONLY JSON with this shape:',
-              '{"stops":[{"stopNumber": string, "customerName": string, "address": string, "notes": string, "products": [string]}]}',
-              'stopNumber must stay a string such as "380-3026", "042-0105", or "T14". Never convert it to a number.',
+              '{"stops":[{"stopNumber": string, "accountNumber": string, "accountConfidence": "high"|"low", "customerName": string, "address": string, "notes": string, "products": [string]}]}',
+              'stopNumber is the route or sequence code such as "T14", "380-3026", or "042-0105". If the row has no route code, stopNumber must be an empty string.',
+              'accountNumber is the customer account number as printed, returned as a string. Keep leading zeros, for example "00128456". Never put the account number in stopNumber.',
+              'Re-read account numbers and other numeric fields digit by digit before answering. If a digit is unclear, still return your best reading and set accountConfidence to "low".',
+              'stopNumber and accountNumber must stay strings. Never convert them to JSON numbers.',
               'Keep original stop order. Use empty strings when a field is missing.',
               useProductSpecifics
                 ? ('Configured products: ' + (itemNames.join(', ') || 'none') + '. products may list visible configured product names or codes.')
@@ -470,14 +473,27 @@ async function handleManifestScan(request, env) {
     }
     const stops = Array.isArray(parsed && parsed.stops) ? parsed.stops : [];
     const clean = stops.slice(0, 80).map((s) => {
-      const stopNumber = clip(s && (s.stopNumber || s.code), 48);
+      let stopNumber = clip(s && (s.stopNumber || s.code), 48);
+      let accountNumber = clip(s && (s.accountNumber || s.account), 40);
+      const looksLikeAccount = (value) => /^0\d{5,15}$/.test(value) || (/^\d{6,16}$/.test(value) && !/[A-Za-z-]/.test(value));
+      const looksLikeRoute = (value) => /^[A-Za-z]{1,4}\d{1,4}[A-Za-z]?$/.test(value) || /^\d{2,4}-\d{2,6}$/.test(value) || /^\d{1,3}$/.test(value);
+      if (stopNumber && looksLikeAccount(stopNumber) && !looksLikeRoute(stopNumber)) {
+        if (!accountNumber) accountNumber = stopNumber;
+        stopNumber = '';
+      }
+      if (stopNumber && accountNumber && stopNumber === accountNumber && !looksLikeRoute(stopNumber)) {
+        stopNumber = '';
+      }
       const customerName = clip(s && (s.customerName || s.name), 160);
       const products = Array.isArray(s && (s.products || s.tags))
         ? (s.products || s.tags).map((t) => clip(t, 60)).filter(Boolean).slice(0, 8)
         : [];
+      const confidence = String(s && (s.accountConfidence || s.confidence) || '').toLowerCase() === 'low' ? 'low' : 'high';
       return {
         stopNumber,
         code: stopNumber,
+        accountNumber,
+        accountConfidence: confidence,
         customerName,
         name: customerName,
         address: clip(s && s.address, 240),

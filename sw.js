@@ -1,4 +1,4 @@
-const CACHE_NAME = 'route-assistant-app-v2.11.2';
+const CACHE_NAME = 'route-assistant-app-v2.12.0';
 const APP_SHELL = [
   './',
   './index.html',
@@ -28,7 +28,14 @@ const APP_SHELL = [
   './src/pcmCapture.worklet.js',
   './src/navigation.js',
   './src/locationPin.js',
-  './src/stopNotes.js'
+  './src/stopNotes.js',
+  './src/uiCopy.js',
+  './src/scanMapping.js',
+  './src/search.js',
+  './src/heicDecode.js',
+  './src/vendor/heifer-js/index.js',
+  './src/vendor/heifer-js/pkg/heifer_npm.js',
+  './src/vendor/heifer-js/pkg/wasm.js'
 ];
 
 self.addEventListener('install', (event) => {
