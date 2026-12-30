@@ -77,7 +77,7 @@ export function scanProgressText({ page, total, phase = 'scanning', donePage = 0
   return 'Scanning page ' + i + ' of ' + n + '...';
 }
 
-export function mergeManifestPageStops(pages) {
+export function mergeManifestPageStops(pages, profile = {}) {
   const list = Array.isArray(pages) ? pages : [];
   const merged = [];
   for (const page of list) {
@@ -88,7 +88,7 @@ export function mergeManifestPageStops(pages) {
       merged.push(normalizeScannedStop(stop));
     }
   }
-  return dedupeManifestStops(merged);
+  return dedupeManifestStops(merged, profile);
 }
 
 export function failedManifestPages(pages) {
@@ -97,8 +97,8 @@ export function failedManifestPages(pages) {
     .filter((row) => row.page && row.page.status === 'failed');
 }
 
-export function extractedManifestStopCount(pages) {
-  return mergeManifestPageStops(pages).length;
+export function extractedManifestStopCount(pages, profile = {}) {
+  return mergeManifestPageStops(pages, profile).length;
 }
 
 export function isTransientScanError(err) {

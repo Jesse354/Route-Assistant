@@ -13,7 +13,6 @@ import {
 export { VoiceQuotaDO };
 
 const ALLOWED_GITHUB_ORIGIN = 'https://jesse354.github.io';
-const ALLOWED_GROK_APP_ORIGIN = 'https://route-assistant.apps.grok.bot';
 const XAI_CHAT_URL = 'https://api.x.ai/v1/chat/completions';
 const XAI_CLIENT_SECRETS_URL = 'https://api.x.ai/v1/realtime/client_secrets';
 const DEFAULT_MODEL = 'grok-4.3';
@@ -47,7 +46,7 @@ function upstreamFailure(message, err) {
 
 function isAllowedOrigin(origin) {
   if (!origin) return false;
-  if (origin === ALLOWED_GITHUB_ORIGIN || origin === ALLOWED_GROK_APP_ORIGIN) return true;
+  if (origin === ALLOWED_GITHUB_ORIGIN) return true;
   try {
     const url = new URL(origin);
     if (url.protocol === 'capacitor:' && url.hostname === 'localhost') return true;
@@ -456,8 +455,11 @@ async function handleManifestScan(request, env) {
   const checked = validateImageDataUrl(body && body.imageDataUrl);
   if (!checked.ok) return jsonResponse({ error: checked.error }, 400);
   const useProductSpecifics = body && body.useProductSpecifics === true;
+  const printedProductCodes = body && body.printedProductCodes === true;
   const itemTypes = Array.isArray(body && body.itemTypes) ? body.itemTypes.slice(0, 30) : [];
   const itemNames = itemTypes.map((t) => clip(t && (t.name || t.code || t), 80)).filter(Boolean);
+  const MAX_PRINTED_CODES = 12;
+  const MAX_PRINTED_CODE_LEN = 16;
 
   try {
     const parsed = await callXai(env, [
@@ -474,7 +476,9 @@ async function handleManifestScan(request, env) {
               'Read this route manifest photo. It may be printed or handwritten.',
               'If the photo is not a manifest or is too blurry, return {"unreadable":true}.',
               'Otherwise return ONLY JSON with this shape:',
-              '{"stops":[{"stopNumber": string, "accountNumber": string, "accountConfidence": "high"|"low", "per": integer|null, "customerName": string, "address": string, "notes": string, "products": [string]}]}',
+              printedProductCodes
+                ? '{"stops":[{"stopNumber": string, "accountNumber": string, "accountConfidence": "high"|"low", "per": integer|null, "customerName": string, "address": string, "notes": string, "products": [string], "productCodes": [string]}]}'
+                : '{"stops":[{"stopNumber": string, "accountNumber": string, "accountConfidence": "high"|"low", "per": integer|null, "customerName": string, "address": string, "notes": string, "products": [string]}]}',
               'stopNumber is the route or sequence code such as "T14", "380-3026", or "042-0105". If the row has no route code, stopNumber must be an empty string.',
               'accountNumber is the customer account number as printed, returned as a string. Keep leading zeros, for example "00128456". Never put the account number in stopNumber.',
               'per is the payments-behind integer from a Per: field, such as 2 or 10. Use null when Per is missing or not a number. Clamp per to a whole number from 0 to 99.',
@@ -483,7 +487,10 @@ async function handleManifestScan(request, env) {
               'Keep original stop order. Use empty strings when a field is missing.',
               useProductSpecifics
                 ? ('Configured products: ' + (itemNames.join(', ') || 'none') + '. products may list visible configured product names or codes.')
-                : 'This client does not track product specifics. products must be an empty array.'
+                : 'This client does not track product specifics. products must be an empty array.',
+              ...(printedProductCodes
+                ? ['productCodes must list the printed product codes exactly as strings, including leading zeros, for example "01234". Include a printed code even when it is not in the configured list. A five-digit code is not an Account #. productCodes must stay strings, never JSON numbers.']
+                : [])
             ].join(' ')
           },
           { type: 'image_url', image_url: { url: checked.dataUrl, detail: 'high' } }
@@ -511,9 +518,29 @@ async function handleManifestScan(request, env) {
       const products = Array.isArray(s && (s.products || s.tags))
         ? (s.products || s.tags).map((t) => clip(t, 60)).filter(Boolean).slice(0, 8)
         : [];
+      let productCodes = printedProductCodes && Array.isArray(s && s.productCodes)
+        ? s.productCodes.map((t) => clip(t == null ? '' : String(t), MAX_PRINTED_CODE_LEN)).filter(Boolean).slice(0, MAX_PRINTED_CODES)
+        : [];
+      if (printedProductCodes) {
+        const keptCodes = [];
+        for (const code of productCodes) {
+          const bare = String(code).trim().replace(/\s+x\s*\d+$/i, '');
+          const five = /^\d{5}$/.test(bare);
+          if (accountNumber && (code === accountNumber || bare === accountNumber)) {
+            if (five) accountNumber = '';
+            else continue;
+          }
+          if (stopNumber && (code === stopNumber || bare === stopNumber)) {
+            if (five) stopNumber = '';
+            else continue;
+          }
+          keptCodes.push(code);
+        }
+        productCodes = keptCodes;
+      }
       const confidence = String(s && (s.accountConfidence || s.confidence) || '').toLowerCase() === 'low' ? 'low' : 'high';
       const per = sanitizeScanPer(s && (s.per != null ? s.per : (s.billingPeriod != null ? s.billingPeriod : s.period)));
-      return {
+      const row = {
         stopNumber,
         code: stopNumber,
         accountNumber,
@@ -527,6 +554,8 @@ async function handleManifestScan(request, env) {
         tags: useProductSpecifics ? products : [],
         products: useProductSpecifics ? products : []
       };
+      if (printedProductCodes) row.productCodes = productCodes;
+      return row;
     }).filter((s) => s.customerName || s.name || s.address);
     if (!clean.length) {
       return jsonResponse({ error: 'No stops were found on that photo. Try a clearer picture.', code: 'UNREADABLE' }, 422);

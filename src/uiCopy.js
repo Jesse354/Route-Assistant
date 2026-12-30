@@ -32,7 +32,7 @@ export function accountMismatchText(saved) {
   return SCAN_ACCOUNT_MISMATCH.replace('{saved}', String(saved == null ? '' : saved));
 }
 
-// Routing copy from PR B. Wording is unchanged pending Jesse's approval.
+// Routing copy from PR B. Wording is unchanged. Jesse approved this copy.
 export const ROUTE_COPY = {
   pinNeededBadge: 'Pin needed',
   pinNeededHint: 'Could not confirm this address. Pin the stop so it stays with nearby deliveries.',

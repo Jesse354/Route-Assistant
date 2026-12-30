@@ -12,6 +12,7 @@ import {
   DEFAULT_AUTO_LOCK_MINUTES
 } from './store.js';
 import { parseStopList } from './importParser.js';
+import { notesCapForStop, normalizeMergedStopFields, applyMergedNotesEdit } from './accountMerge.js';
 import { optimizeRoadRoute, hasCoords } from './optimize.js';
 import { buildDailyCsv, buildDailyXlsxBlob, csvCell } from './xlsxExport.js';
 import { icon } from './icons.js';
@@ -124,7 +125,9 @@ import {
   collectSavedCustomerStops,
   finalizeClientManifestStops,
   flagScanReviewRows,
-  parseManifestPeriod
+  isCulliganManifestProfile,
+  parseManifestPeriod,
+  prepareClientManifestStops
 } from './scanMapping.js';
 import {
   exactAccountMatchStops,
@@ -242,20 +245,26 @@ const itemByName = (name) => {
 function makeStop(p) {
   const stopNumber = sanitizeText(String(p.stopNumber != null && p.stopNumber !== '' ? p.stopNumber : (p.code || '')), 48);
   const customerName = sanitizeText(p.customerName || p.name || '', 160);
-  return {
+  const stop = {
     id: makeUid('st'),
     stopNumber,
     code: stopNumber,
     customerName,
     name: customerName,
     address: sanitizeText(p.address || '', 240),
-    notes: sanitizeText(p.notes || '', 500),
+    notes: sanitizeText(p.notes || '', notesCapForStop(p)),
     accountNumber: sanitizeText(asAccountNumber(p.accountNumber || p.account || ''), 40),
     phone: sanitizeText(p.phone || '', 32),
     balance: sanitizeText(p.balance == null ? '' : String(p.balance), 24),
     billingPeriod: parseManifestPeriod(p, p.notes || ''),
+    per: parseManifestPeriod(p, p.notes || ''),
+    accountConfidence: p.accountConfidence === 'low' ? 'low' : (p.accountConfidence ? 'high' : undefined),
+    mergedNoteGroups: Array.isArray(p.mergedNoteGroups) ? p.mergedNoteGroups : undefined,
+    mergedStopNumbers: Array.isArray(p.mergedStopNumbers) ? p.mergedStopNumbers : undefined,
+    pieces: Number.isFinite(Number(p.pieces)) ? Math.trunc(Number(p.pieces)) : undefined,
+    qty: Number.isFinite(Number(p.qty != null ? p.qty : p.quantity)) ? Math.trunc(Number(p.qty != null ? p.qty : p.quantity)) : undefined,
     pastDueKept: false,
-    tags: Array.isArray(p.tags) ? p.tags.map((t) => sanitizeText(t, 60)).filter(Boolean) : [],
+    tags: (Array.isArray(p.tags) && p.tags.length ? p.tags : (Array.isArray(p.products) ? p.products : [])).map((t) => sanitizeText(t, 60)).filter(Boolean),
     willCall: !!p.willCall,
     lat: toNumOrNull(p.lat),
     lng: toNumOrNull(p.lng),
@@ -266,9 +275,11 @@ function makeStop(p) {
     statusAt: null,
     counts: {},
     bottleReturns: 0,
+    productCodes: Array.isArray(p.productCodes) ? p.productCodes.map((code) => sanitizeText(String(code), 60)).filter(Boolean) : undefined,
     bottleReturnsManuallyEdited: false,
     logNote: ''
   };
+  return normalizeMergedStopFields(stop);
 }
 
 function defaultSetupDraft() {
@@ -1823,13 +1834,16 @@ function scanReviewHtml() {
 }
 
 function prepareScanReview() {
-  const stops = finalizeClientManifestStops(mergeManifestPageStops(scanState.pages), profile());
+  const stops = prepareClientManifestStops(mergeManifestPageStops(scanState.pages, profile()), profile());
   const saved = collectSavedCustomerStops(state(), { excludeDate: selectedDate });
-  scanState.reviewStops = flagScanReviewRows(stops, saved);
+  scanState.reviewStops = flagScanReviewRows(stops, saved, profile());
 }
 
 function extractedScanStopCount() {
-  return finalizeClientManifestStops(mergeManifestPageStops(scanState.pages), profile()).length;
+  const source = (scanState.reviewStops && scanState.reviewStops.length)
+    ? scanState.reviewStops
+    : mergeManifestPageStops(scanState.pages, profile());
+  return finalizeClientManifestStops(source, profile()).length;
 }
 
 function scanSheet() {
@@ -2467,12 +2481,13 @@ async function runManifestScanQueue({ retryFailedOnly = false } = {}) {
         const result = await scanManifestPhoto(checked.dataUrl, {
           useProductSpecifics: useProducts(),
           productDisplayMode: displayMode(),
-          itemTypes: itemTypes().map((t) => ({ id: t.id, name: t.name, code: t.code || '' }))
+          itemTypes: itemTypes().map((t) => ({ id: t.id, name: t.name, code: t.code || '' })),
+          printedProductCodes: isCulliganManifestProfile(profile())
         });
         if (generation !== scanGeneration) return;
         const stops = Array.isArray(result.stops) ? result.stops : [];
         if (!stops.length) throw new Error('No stops were found on that photo.');
-        page.stops = finalizeClientManifestStops(stops, profile());
+        page.stops = prepareClientManifestStops(stops, profile());
         page.status = 'done';
         scanState.progress = scanProgressText({ page: i + 1, total, phase: 'done', donePage: i + 1 });
         scanSheet();
@@ -2488,7 +2503,7 @@ async function runManifestScanQueue({ retryFailedOnly = false } = {}) {
     }
     if (generation !== scanGeneration) return;
     const failed = failedManifestPages(scanState.pages);
-    const stops = mergeManifestPageStops(scanState.pages);
+    const stops = mergeManifestPageStops(scanState.pages, profile());
     if (!failed.length && stops.length) {
       scanState.busy = false;
       prepareScanReview();
@@ -3037,7 +3052,7 @@ document.addEventListener('click', async (e) => {
         s.customerName = sanitizeText(p.customerName || p.name, 160);
         s.name = s.customerName;
         s.address = sanitizeText(p.address, 240);
-        s.notes = sanitizeText(p.notes, 500);
+        applyMergedNotesEdit(s, sanitizeText(p.notes, notesCapForStop(s)));
         const parsedNotes = parseStopNoteDetails({ notes: s.notes, tags: p.tags, accountNumber: p.accountNumber });
         s.accountNumber = sanitizeText(asAccountNumber(p.accountNumber || parsedNotes.accountNumber), 40);
         s.phone = parsedNotes.phone;
@@ -3151,7 +3166,7 @@ document.addEventListener('click', async (e) => {
     const stops = finalizeClientManifestStops(
       (scanState.reviewStops && scanState.reviewStops.length)
         ? scanState.reviewStops
-        : mergeManifestPageStops(scanState.pages),
+        : mergeManifestPageStops(scanState.pages, profile()),
       profile()
     );
     if (stops.length) finishImportedScan(stops);
@@ -3733,6 +3748,25 @@ document.addEventListener('input', (e) => {
   }
   if (e.target.id === 'today-search') {
     setTodaySearchQuery(e.target.value);
+    return;
+  }
+  if (e.target && e.target.dataset && e.target.dataset.reviewAccount != null) {
+    readScanReviewEdits();
+    const saved = collectSavedCustomerStops(state(), { excludeDate: selectedDate });
+    scanState.reviewStops = flagScanReviewRows(scanState.reviewStops, saved, profile(), { dedupe: false });
+    const review = $('#scan-review');
+    if (review) {
+      const pos = e.target.selectionStart;
+      const index = e.target.dataset.reviewAccount;
+      review.outerHTML = scanReviewHtml();
+      const importBtn = document.querySelector('[data-action="import-scanned-stops"]');
+      if (importBtn) importBtn.textContent = SCAN_REVIEW_IMPORT + ' (' + extractedScanStopCount() + ')';
+      const again = document.querySelector('[data-review-account="' + index + '"]');
+      if (again) {
+        again.focus();
+        try { again.setSelectionRange(pos, pos); } catch (_) {}
+      }
+    }
     return;
   }
   if (e.target.dataset && e.target.dataset.rowQty != null) {

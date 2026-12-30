@@ -2589,6 +2589,103 @@ try {
     record('routing flag QA has zero console errors', errors.length === 0, errors.join(' | '));
     await ctx.close();
   }
+
+  {
+    const errors = [];
+    const fails = [];
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await ctx.addInitScript(() => { globalThis.__RA_ACCOUNT_BYPASS__ = false; });
+    const p = await ctx.newPage();
+    attachPageGuards(p, errors, fails);
+    await p.goto(base, { waitUntil: 'networkidle' });
+    await createCulliganAccount(p, 'culliganmerge');
+    await importCsv(p, [
+      'Stop Number,Account #,Customer Name,Address,Notes',
+      'T3,00120021,Sample Market,10 Sample Rd,"Access: Front desk. Products: 5G-WTR, SALT-50. Per: 1. History: last 2x water. leftover T3 dock. close at 3pm on Monday"',
+      'T7,00120021,Sample Market,10 Sample Rd,"Access: Front desk. Products: 5G-WTR. Per: 3. History: last 2x water. leftover T7 bell. close at 2pm"',
+      'T4,00120022,Chain North,10 North Rd,"Products: 5G-WTR"',
+      'T9,00120022,Chain South,90 South Rd,"Products: SALT-50"'
+    ].join('\n'));
+    if (await p.locator('#past-due-review-modal').count()) {
+      await p.click('[data-action="past-due-done"]');
+    }
+    await p.waitForSelector('.stop');
+    const cards = p.locator('.stop');
+    const mergedCard = p.locator('.stop', { hasText: 'Sample Market' });
+    const mergedText = await mergedCard.innerText();
+    const shotDir = '/opt/cursor/artifacts';
+    await mergedCard.screenshot({ path: shotDir + '/merged-stop-card.png' });
+    record(
+      'Culligan import merges same-account T3 and T7 into one rendered card',
+      (await cards.count()) === 3 &&
+        mergedText.includes('T3') &&
+        mergedText.includes('Front desk') &&
+        mergedText.includes('T3: 5G-WTR, SALT-50') &&
+        mergedText.includes('T7: 5G-WTR') &&
+        mergedText.includes('Per 3') &&
+        mergedText.includes('last 2x water') &&
+        mergedText.includes('leftover T3 dock') &&
+        mergedText.includes('leftover T7 bell') &&
+        mergedText.includes('00120021') &&
+        !mergedText.includes('Per: 1') &&
+        !mergedText.includes('Access:') &&
+        mergedText.split('Front desk').length === 2 &&
+        mergedText.indexOf('leftover T3 dock') < mergedText.indexOf('HISTORY'),
+      mergedText.slice(0, 320)
+    );
+    const chainText = await p.locator('#app-view').innerText();
+    record(
+      'same Account # at clearly different addresses stays as two stops',
+      chainText.includes('Chain North') && chainText.includes('Chain South')
+    );
+    await p.fill('#today-search', 'T7');
+    await p.waitForTimeout(150);
+    const searchHit = await p.locator('#app-view').innerText();
+    record('searching absorbed T7 finds the merged Sample Market stop', searchHit.includes('Sample Market') && !searchHit.includes('Chain North'));
+    await p.locator('.today-search [data-action="clear-today-search"]').click();
+    await p.reload({ waitUntil: 'networkidle' });
+    if (await p.locator('#auth-username').count()) {
+      await p.fill('#auth-username', 'culliganmerge');
+      await p.fill('#auth-pass', 'culligan-pass');
+      await p.click('[data-action="auth-signin"]');
+    } else if (await p.locator('#unlock-pass').count()) {
+      await p.fill('#unlock-pass', 'culligan-pass');
+      await p.click('[data-action="unlock-passphrase"]');
+    }
+    await p.waitForSelector('.stop', { timeout: 15000 });
+    const afterReload = await p.locator('.stop', { hasText: 'Sample Market' }).innerText();
+    record(
+      'merged card still shows grouped products after reload',
+      afterReload.includes('T3: 5G-WTR, SALT-50') && afterReload.includes('T7: 5G-WTR') && afterReload.includes('Per 3'),
+      afterReload.slice(0, 240)
+    );
+    const editCard = p.locator('.stop', { hasText: 'Sample Market' });
+    await editCard.locator('[data-action="edit-stop"]').click();
+    await p.waitForSelector('#f-notes');
+    const currentNotes = await p.locator('#f-notes').inputValue();
+    await p.fill('#f-notes', currentNotes);
+    await p.click('[data-action="save-stop"]');
+    await p.waitForSelector('[data-action="save-stop"]', { state: 'detached' });
+    const unchangedCard = await p.locator('.stop', { hasText: 'Sample Market' }).innerText();
+    record(
+      'saving a merged stop without changing notes keeps the grouped layout',
+      unchangedCard.includes('T3: 5G-WTR, SALT-50') && unchangedCard.includes('HISTORY'),
+      unchangedCard.slice(0, 240)
+    );
+    await p.locator('.stop', { hasText: 'Sample Market' }).locator('[data-action="edit-stop"]').click();
+    await p.waitForSelector('#f-notes');
+    await p.fill('#f-notes', currentNotes + '\nGate code 4455');
+    await p.click('[data-action="save-stop"]');
+    await p.waitForSelector('[data-action="save-stop"]', { state: 'detached' });
+    const editedCard = await p.locator('.stop', { hasText: 'Sample Market' }).innerText();
+    record(
+      'changed merged notes show as plain text and keep the added gate code',
+      editedCard.includes('Gate code 4455') && !editedCard.includes('HISTORY'),
+      editedCard.slice(0, 280)
+    );
+    record('merge QA has zero console errors', errors.length === 0, errors.join(' | '));
+    await ctx.close();
+  }
 } catch (err) {
   record('browser QA run', false, String(err && err.stack || err));
 } finally {

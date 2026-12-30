@@ -2305,10 +2305,11 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.12\.3/);
+  assert.match(sw, /route-assistant-app-v2\.12\.4/);
   assert.match(sw, /src\/locationPin\.js/);
   assert.match(sw, /src\/manifestScan\.js/);
   assert.match(sw, /src\/stopNotes\.js/);
+  assert.match(sw, /src\/accountMerge\.js/);
   assert.equal(/localStorage\.clear|indexedDB\.deleteDatabase/.test(sw), false);
   assert.match(sw, /src\/config\.js/);
   assert.match(sw, /src\/navigation\.js/);
@@ -3452,6 +3453,855 @@ await check('Culligan identifier is preset-only, migrated by stored ID, and igno
   assert.match(storeSrc, /delete prefs\.clientPreset/);
   const sidecar = localStorage.getItem(DEVICE_PREFS_KEY);
   assert.ok(sidecar);
+});
+
+await check('Culligan page dedupe keeps distinct T numbers and only collapses a repeated T', async () => {
+  const { dedupeManifestStops, flagScanReviewRows, finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { mergeManifestPageStops } = await import('../src/manifestScan.js');
+  const culligan = { clientPreset: 'culligan' };
+  const distinct = [
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 5G-WTR. Side dock', tags: ['5G-WTR'] },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: SALT-50. Ring bell', tags: ['SALT-50'] }
+  ];
+  const kept = dedupeManifestStops(distinct, culligan);
+  assert.equal(kept.length, 2);
+  assert.equal(kept[0].notes.includes('5G-WTR'), true);
+  assert.equal(kept[1].notes.includes('SALT-50'), true);
+  assert.deepEqual(kept[1].tags, ['SALT-50']);
+
+  const other = dedupeManifestStops(distinct);
+  assert.equal(other.length, 1);
+
+  const pages = mergeManifestPageStops([
+    { status: 'done', stops: distinct },
+    { status: 'done', stops: [{ stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: SALT-50. Ring bell', tags: ['SALT-50'], counts: { salt: 2 }, pieces: 2 }] }
+  ], culligan);
+  assert.deepEqual(pages.map((s) => s.stopNumber), ['T3', 'T7']);
+
+  const chain = dedupeManifestStops([
+    { stopNumber: 'T4', accountNumber: '00120021', customerName: 'Chain Market', address: '10 North Rd', notes: 'Products: 5G-WTR' },
+    { stopNumber: 'T9', accountNumber: '00120021', customerName: 'Chain Market', address: '90 South Rd', notes: 'Products: SALT-50' }
+  ], culligan);
+  assert.equal(chain.length, 2);
+  const flagged = flagScanReviewRows(finalizeClientManifestStops(chain, culligan), [], culligan);
+  assert.equal(flagged.length, 2);
+  assert.equal(flagged.every((row) => row.flags.some((flag) => flag.type === 'duplicate-account')), true);
+});
+
+await check('Culligan same-account merge keeps lowest T, sums totals, and is gated by stored preset', async () => {
+  const { finalizeClientManifestStops, isCulliganManifestProfile } = await import('../src/scanMapping.js');
+  const { parseStopList } = await import('../src/importParser.js');
+  const culligan = { clientName: 'North Route', isTestProfile: false, clientPreset: 'culligan' };
+  const rows = [
+    { stopNumber: 'T10', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 5G-WTR. Per: 1', tags: ['5G-WTR'], counts: { water: 2 }, pieces: 2, qty: 2 },
+    { stopNumber: 'T9', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: SALT-50. Per: 3', tags: ['SALT-50'], counts: { salt: 1 }, pieces: 1, qty: 1, accountConfidence: 'low' },
+    { stopNumber: 'T0', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: SKIP-ME' },
+    { stopNumber: 'T', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: BARE' }
+  ];
+  const merged = finalizeClientManifestStops(rows, culligan);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].stopNumber, 'T9');
+  assert.deepEqual(merged[0].mergedStopNumbers, ['T9', 'T10']);
+  assert.deepEqual(merged[0].counts, {});
+  assert.equal(merged[0].per, 3);
+  assert.equal(merged[0].billingPeriod, 3);
+  assert.equal(merged[0].accountConfidence, 'low');
+  assert.equal(merged[0].notes.includes('SKIP-ME'), false);
+  assert.equal(merged[0].notes.includes('T9: SALT-50'), true);
+  assert.equal(merged[0].notes.includes('T10: 5G-WTR'), true);
+
+  const again = finalizeClientManifestStops(merged, culligan);
+  assert.equal(again.length, 1);
+  assert.deepEqual(again[0].counts, {});
+  assert.equal(again[0].notes, merged[0].notes);
+  assert.equal(again[0].notes.split('T9: SALT-50').length, 2);
+
+  const repeats = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 5G-WTR', counts: { water: 2 }, pieces: 2 },
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 5G-WTR', counts: { water: 2 }, pieces: 2 }
+  ], culligan);
+  assert.equal(repeats.length, 1);
+  assert.deepEqual(repeats[0].counts || {}, {});
+
+  const blank = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 5G-WTR' },
+    { stopNumber: 'T7', accountNumber: '', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: SALT-50' }
+  ], culligan);
+  assert.equal(blank.length, 2);
+
+  const missingAddr = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '', notes: 'Products: 5G-WTR' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: SALT-50' }
+  ], culligan);
+  assert.equal(missingAddr.length, 1);
+  assert.equal(missingAddr[0].stopNumber, 'T3');
+  assert.equal(missingAddr[0].address, '10 Sample Rd');
+
+  const imported = parseStopList([
+    'Stop Number,Account #,Customer Name,Address,Notes',
+    'T3,00120021,Sample Market,10 Sample Rd,Products: 5G-WTR',
+    'T7,00120021,Sample Market,10 Sample Rd,Products: SALT-50'
+  ].join('\n'));
+  const fromFile = finalizeClientManifestStops(imported.stops, culligan);
+  assert.equal(fromFile.length, 1);
+  assert.equal(fromFile[0].stopNumber, 'T3');
+  assert.equal(fromFile[0].notes.includes('T7: SALT-50'), true);
+
+  assert.equal(isCulliganManifestProfile({ clientName: 'Culligan', isTestProfile: true }), false);
+  const generic = finalizeClientManifestStops(rows, { clientName: 'Culligan', isTestProfile: true });
+  assert.equal(generic.length, 4);
+  const renamed = finalizeClientManifestStops(rows.filter((s) => s.stopNumber !== 'T0' && s.stopNumber !== 'T'), { clientName: 'Culligan', isTestProfile: false });
+  assert.equal(renamed.length, 2);
+});
+
+await check('merged notes render grouped products, keep leftovers, and survive the 500-character cap', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml, flaggedPastDueStops } = await import('../src/stopNotes.js');
+  const { stopMatchesQuery } = await import('../src/search.js');
+  const { parseStopTimeWindows } = await import('../src/optimize.js');
+  const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.js');
+  const { normalizeState } = await import('../src/store.js');
+  const culligan = { clientPreset: 'culligan', clientName: 'Sample Client', useProductSpecifics: false };
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk. Products: 5G-WTR, SALT-50. Per: 1. History: last 2x water. leftover T3 dock. close at 3pm on Monday. Freq W. ETA 8:30' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Side door. Products: 5G-WTR. Per: 3. History: last 2x water. leftover T7 bell. close at 2pm. Freq M. ETA 9:15' }
+  ], culligan)[0];
+
+  const html = structuredStopNotesHtml(merged, {
+    esc: (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+    pastDueEnabled: true,
+    threshold: 2
+  });
+  assert.match(html, /T3: 5G-WTR, SALT-50/);
+  assert.match(html, /T7: 5G-WTR/);
+  assert.match(html, /Acct 00120021/);
+  assert.match(html, /Per 3/);
+  assert.match(html, /past-due/);
+  assert.match(html, /T3: Front desk/);
+  assert.match(html, /T7: Side door/);
+  assert.match(html, /last 2x water/);
+  assert.match(html, /leftover T3 dock/);
+  assert.match(html, /leftover T7 bell/);
+  assert.match(html, /T3: Freq W/);
+  assert.match(html, /T7: Freq M/);
+  assert.equal(html.includes('T3: 5G-WTR | T7: 5G-WTR'), false);
+  assert.equal(stopMatchesQuery(merged, 'T7'), true);
+  assert.equal(flaggedPastDueStops([merged], { enabled: true, threshold: 2 }, culligan).length, 1);
+
+  const monday = parseStopTimeWindows(merged, 1);
+  const tuesday = parseStopTimeWindows(merged, 2);
+  assert.equal(monday.closeMinutes, 14 * 60);
+  assert.equal(tuesday.closeMinutes, 14 * 60);
+  const absorbedOnly = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 5G-WTR' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: SALT-50. close at 2pm' }
+  ], culligan)[0];
+  assert.equal(parseStopTimeWindows(absorbedOnly, 2).closeMinutes, 14 * 60);
+
+  const xss = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: <img src=x onerror=alert(1)>. Products: 5G-WTR' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Side door. Products: SALT-50' }
+  ], culligan)[0];
+  const xssHtml = structuredStopNotesHtml(xss, { esc: (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') });
+  assert.equal(xssHtml.includes('<img'), false);
+  assert.equal(xssHtml.includes('&lt;img'), true);
+
+  const longA = 'Access: Front desk. Products: 5G-WTR. History: last visit. close at 3pm on Monday. ' + 'A'.repeat(420);
+  const longB = 'Access: Side door. Products: SALT-50. History: last visit. close at 2pm. ' + 'B'.repeat(420);
+  const longMerged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: longA },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: longB }
+  ], culligan)[0];
+  assert.equal(longMerged.notes.length > 500, true);
+  assert.equal(longMerged.notes.includes('5G-WTR'), true);
+  assert.equal(longMerged.notes.includes('SALT-50'), true);
+  assert.equal(longMerged.notes.includes('close at 2pm'), true);
+  assert.equal(longMerged.mergedNoteGroups[0].notes.includes('AAAA'), true);
+  assert.equal(longMerged.mergedNoteGroups[1].notes.includes('BBBB'), true);
+
+  const state = normalizeState({
+    schemaVersion: 3,
+    profile: { profileId: 'p_merge', clientId: 'cli_merge', clientName: 'Sample Client', useProductSpecifics: false, clientPreset: 'culligan' },
+    days: { '2026-12-30': { date: '2026-12-30', stops: [{ ...longMerged, id: 'st_merge', status: 'pending', counts: {} }] } }
+  });
+  const reloaded = state.days['2026-12-30'].stops[0];
+  assert.equal(reloaded.notes.length > 500, true);
+  assert.equal(reloaded.mergedNoteGroups.length, 2);
+  assert.equal(reloaded.notes.includes('SALT-50'), true);
+  assert.equal(reloaded.mergedNoteGroups[1].notes.includes('BBBB'), true);
+  assert.equal(reloaded.per, reloaded.billingPeriod);
+
+  const day = { date: '2026-12-30', stops: [merged], phaseTimes: {} };
+  const csv = buildDailyCsv(day, { profile: culligan, settings: { itemTypes: [] } });
+  assert.equal(csv.includes('5G-WTR'), true);
+  assert.equal(csv.includes('SALT-50'), true);
+  assert.equal(csv.includes('T7: 5G-WTR'), true);
+  const xml = new TextDecoder().decode(buildDailyXlsxBytes(day, { profile: culligan, settings: { itemTypes: [] } }));
+  assert.equal(xml.includes('5G-WTR'), true);
+  assert.equal(xml.includes('SALT-50'), true);
+  assert.equal(xml.includes('T7'), true);
+});
+
+await check('merged stop fields survive makeStop-style save and encrypted reload', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  await signInCulligan('culligan-merge');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk. Products: 5G-WTR. Per: 1. close at 3pm on Monday' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk. Products: SALT-50. Per: 3. close at 2pm' }
+  ], Store.get().profile)[0];
+  Store.update((st) => {
+    st.days[todayKey()] = {
+      date: todayKey(),
+      stops: [{
+        id: 'st_merge_live',
+        ...merged,
+        status: 'pending',
+        counts: {},
+        logNote: ''
+      }],
+      phaseTimes: {}
+    };
+  });
+  await Store.flush();
+  Store.lockSession();
+  await Store.unlockWithPassphrase('culligan-pass');
+  const saved = Store.getDay(todayKey()).stops[0];
+  assert.equal(saved.stopNumber, 'T3');
+  assert.deepEqual(saved.mergedStopNumbers, ['T3', 'T7']);
+  assert.equal(saved.per, 3);
+  assert.equal(saved.notes.includes('T7: SALT-50'), true);
+  assert.equal(saved.mergedNoteGroups[1].notes.includes('close at 2pm'), true);
+});
+
+await check('acceptance M5 M6 M15 M16 M17 and printed five-digit codes', async () => {
+  const {
+    finalizeClientManifestStops,
+    prepareClientManifestStops,
+    flagScanReviewRows,
+    normalizeScannedStop,
+    dedupeManifestStops
+  } = await import('../src/scanMapping.js');
+  const { parseStopNoteDetails } = await import('../src/stopNotes.js');
+  const { canMergeAccountGroup, accountMatchKey } = await import('../src/accountMerge.js');
+  const culligan = { clientPreset: 'culligan' };
+
+  assert.equal(accountMatchKey('00120021'), accountMatchKey('120021'));
+  const leading = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234' },
+    { stopNumber: 'T7', accountNumber: '120021', customerName: 'Sample Market', address: '10 Sample Road', notes: 'Products: 04567' }
+  ], culligan);
+  assert.equal(leading.length, 1);
+  assert.equal(leading[0].accountNumber, '00120021');
+  assert.equal(leading[0].notes.includes('01234'), true);
+  assert.equal(leading[0].notes.includes('04567'), true);
+
+  const tPad = dedupeManifestStops([
+    { stopNumber: 'T01', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234', productCodes: ['01234'] },
+    { stopNumber: 'T1', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234', productCodes: ['01234'] }
+  ], culligan);
+  assert.equal(tPad.length, 1);
+
+  const unitDiff = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample St Apt 1', notes: 'Products: 01234' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample St Apt 2', notes: 'Products: 04567' }
+  ], culligan);
+  assert.equal(unitDiff.length, 2);
+  assert.equal(flagScanReviewRows(unitDiff, [], culligan).every((row) => row.flags.some((f) => f.type === 'duplicate-account')), true);
+
+  const blankNamesDiffer = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'North Desk', address: '', notes: 'Products: 01234' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'South Desk', address: '', notes: 'Products: 04567' }
+  ], culligan);
+  assert.equal(blankNamesDiffer.length, 2);
+  assert.equal(canMergeAccountGroup(blankNamesDiffer), false);
+
+  const reviewRows = prepareClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 04567' }
+  ], culligan);
+  assert.equal(reviewRows.length, 2);
+  reviewRows[1].accountNumber = '00120999';
+  const split = finalizeClientManifestStops(reviewRows, culligan);
+  assert.equal(split.length, 2);
+
+  const parsed = parseStopNoteDetails({ notes: '01234', accountNumber: '' });
+  assert.equal(parsed.accountNumber, '');
+  assert.equal(parsed.period, null);
+  assert.equal(parsed.productCodes.includes('01234'), false);
+  const mapped = normalizeScannedStop({ stopNumber: 'T4', accountNumber: '01234', notes: '', productCodes: ['01234'] });
+  assert.equal(mapped.accountNumber, '');
+  assert.equal(mapped.productCodes.includes('01234'), true);
+  const keptFive = normalizeScannedStop({ stopNumber: 'T4', accountNumber: '01234', notes: '' });
+  assert.equal(keptFive.accountNumber, '01234');
+  const blankAcct = normalizeScannedStop({ stopNumber: 'T4', accountNumber: '', notes: '01234', productCodes: ['01234'] });
+  assert.equal(blankAcct.accountNumber, '');
+  const flagged = flagScanReviewRows([blankAcct], [], culligan);
+  assert.equal(flagged[0].flags.some((f) => f.type === 'digit-count' || f.type === 'mismatch' || f.type === 'duplicate-account'), false);
+});
+
+await check('review fixes keep non-Culligan five-digit accounts and preserve long source notes', async () => {
+  const { normalizeScannedStop, finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { parseStopNoteDetails, structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.js');
+
+  const generic = normalizeScannedStop({ stopNumber: 'T4', accountNumber: '01234', notes: 'Gate 83702' });
+  assert.equal(generic.accountNumber, '01234');
+  assert.equal(generic.productCodes, undefined);
+  const genericParsed = parseStopNoteDetails({ notes: 'Leave at 83702 near gate 44556', accountNumber: '' });
+  assert.equal(genericParsed.productCodes.includes('83702'), false);
+  assert.equal(genericParsed.productCodes.includes('44556'), false);
+
+  const zipNotes = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Deliver to 83702. Products: 01234' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'House 44556. Products: 07890' }
+  ], { clientPreset: 'culligan' })[0];
+  assert.equal(zipNotes.mergedNoteGroups[0].productCodes.includes('01234'), true);
+  assert.equal(zipNotes.mergedNoteGroups[0].productCodes.includes('83702'), false);
+  assert.equal(zipNotes.mergedNoteGroups[1].productCodes.includes('44556'), false);
+
+  const accessTail = 'ACCESSENDWORD';
+  const remainTail = 'REMAINENDWORD';
+  const accessNote = 'Access: Use the side door and ask for the code: desk. ' + 'pad '.repeat(96) + accessTail;
+  const remainNote = 'Ring once. Please keep the account. open after lunch. ' + 'hold '.repeat(80) + remainTail + '. close at 2pm';
+  assert.equal(accessNote.length >= 450 && accessNote.length < 500, true);
+  assert.equal(remainNote.length >= 450 && remainNote.length < 500, true);
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: accessNote },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: remainNote }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) });
+  const visible = html.replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(visible.split(accessTail).length - 1, 1);
+  assert.equal(visible.split(remainTail).length - 1, 1);
+  assert.equal(html.includes('close at 2pm'), true);
+  assert.equal(merged.notes.includes(accessTail), true);
+  assert.equal(merged.notes.includes(remainTail), true);
+  const day = { date: '2026-12-30', stops: [merged], phaseTimes: {} };
+  const state = { profile: { clientPreset: 'culligan', useProductSpecifics: false }, settings: { itemTypes: [] } };
+  assert.equal(buildDailyCsv(day, state).includes(accessTail), true);
+  assert.equal(buildDailyCsv(day, state).includes(remainTail), true);
+  const xml = new TextDecoder().decode(buildDailyXlsxBytes(day, state));
+  assert.equal(xml.includes(accessTail), true);
+  assert.equal(xml.includes(remainTail), true);
+});
+
+await check('acceptance M12 keeps three 400-character notes through reload edit history and backup', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  await signInCulligan('culligan-merge-m12');
+  const notes = (label) => ('Access: ' + label + '. Products: 01234. ' + label.repeat(400)).slice(0, 400);
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T2', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: notes('A') },
+    { stopNumber: 'T5', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: notes('B') },
+    { stopNumber: 'T8', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: notes('C') }
+  ], Store.get().profile)[0];
+  assert.equal(merged.mergedNoteGroups.length, 3);
+  assert.equal(merged.mergedNoteGroups.every((g) => g.notes.length === 400), true);
+  Store.update((st) => {
+    st.days[todayKey()] = {
+      date: todayKey(),
+      stops: [{ id: 'st_m12', ...merged, status: 'pending', counts: {}, logNote: '' }],
+      phaseTimes: {}
+    };
+  });
+  Store.update((st) => {
+    const stop = st.days[todayKey()].stops[0];
+    stop.customerName = 'Sample Market Desk';
+    stop.name = stop.customerName;
+  });
+  Store.logStopResult(todayKey(), 'st_m12', { status: 'done', counts: {}, logNote: 'left at desk' });
+  const backup = await Store.exportEncryptedBackup('culligan-pass');
+  await Store.flush();
+  Store.lockSession();
+  await Store.unlockWithPassphrase('culligan-pass');
+  const saved = Store.getDay(todayKey()).stops[0];
+  assert.equal(saved.mergedNoteGroups.length, 3);
+  assert.equal(saved.mergedNoteGroups[2].notes.includes('C'), true);
+  assert.equal(saved.notes.length > 500, true);
+  const hist = Store.get().history.find((h) => h.stopId === 'st_m12');
+  assert.equal(Array.isArray(hist.mergedStopNumbers) && hist.mergedStopNumbers.includes('T8'), true);
+  await Store.importEncryptedBackup(backup, 'culligan-pass');
+  const restored = Store.getDay(todayKey()).stops[0];
+  assert.equal(restored.mergedNoteGroups.length, 3);
+  assert.equal(restored.mergedNoteGroups[0].notes.length, 400);
+});
+
+await check('acceptance M14 M24 three stops different pages T0 and import count', async () => {
+  const { finalizeClientManifestStops, prepareClientManifestStops } = await import('../src/scanMapping.js');
+  const { mergeManifestPageStops } = await import('../src/manifestScan.js');
+  const culligan = { clientPreset: 'culligan' };
+  const pages = mergeManifestPageStops([
+    { status: 'done', stops: [
+      { stopNumber: 'T0', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 00000' },
+      { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234 x2', productCodes: ['01234'], phone: '555-0100', balance: '12.00', lat: 1.1, lng: 2.2 }
+    ] },
+    { status: 'done', stops: [
+      { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 04567', productCodes: ['04567'], willCall: true },
+      { stopNumber: 'T11', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 07890', productCodes: ['07890'] }
+    ] }
+  ], culligan);
+  const prepared = prepareClientManifestStops(pages, culligan);
+  assert.equal(prepared.some((s) => s.stopNumber === 'T0'), false);
+  assert.equal(prepared.length, 3);
+  const merged = finalizeClientManifestStops(prepared, culligan);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].stopNumber, 'T3');
+  assert.deepEqual(merged[0].mergedStopNumbers, ['T3', 'T7', 'T11']);
+  assert.equal(merged[0].phone, '555-0100');
+  assert.equal(merged[0].balance, '12.00');
+  assert.equal(merged[0].willCall, true);
+  assert.deepEqual(merged[0].counts, {});
+  assert.equal(merged[0].notes.includes('01234'), true);
+  const generic = finalizeClientManifestStops(prepared, { clientName: 'Sample Client' });
+  assert.equal(generic.length, 3);
+});
+
+await check('merged sample card partitions each source span once and keeps only the highest Per', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk. Products: 5G-WTR, SALT-50. Per: 1. History: last 2x water. leftover T3 dock. close at 3pm on Monday' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk. Products: 5G-WTR. Per: 3. History: last 2x water. leftover T7 bell. close at 2pm' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v), pastDueEnabled: true, threshold: 2 });
+  const text = html
+    .replace(/<br>/g, '\n')
+    .replace(/<span class="stop-note-label">([^<]*)<\/span>/g, (_, label) => '\n' + label.toUpperCase() + '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\n+/g, '\n')
+    .trim();
+  assert.equal(text, [
+    'ACCESS',
+    'Front desk',
+    'T3: leftover T3 dock. close at 3pm on Monday',
+    'T7: leftover T7 bell. close at 2pm',
+    'ACCOUNT',
+    'Acct 00120021',
+    'BILLING',
+    'Per 3',
+    'PRODUCTS',
+    'T3: 5G-WTR, SALT-50',
+    'T7: 5G-WTR',
+    'HISTORY',
+    'last 2x water'
+  ].join('\n'));
+  const once = (hay, needle) => hay.split(needle).length - 1;
+  for (const word of ['Front desk', '5G-WTR', 'SALT-50', 'last 2x water', 'leftover T3 dock', 'leftover T7 bell', 'close at 2pm']) {
+    assert.equal(once(text, word), word === '5G-WTR' ? 2 : 1, word);
+  }
+  assert.equal(merged.notes.includes('T3: leftover T3 dock'), true);
+  assert.equal(merged.notes.includes('History: last 2x water'), true);
+  assert.equal(merged.notes.indexOf('leftover T3 dock') < merged.notes.indexOf('History:'), true);
+  assert.equal(text.includes('Per: 1'), false);
+  assert.equal(text.includes('Access:'), false);
+  assert.equal(text.includes('Products:'), false);
+  assert.equal(merged.mergedNoteGroups[0].notes.includes('Per: 1'), true);
+  assert.equal(merged.notes.includes('Per: 1'), false);
+  assert.equal(merged.notes.includes('Per 3'), true);
+  const { composeImportedNotes } = await import('../src/stopNotes.js');
+  const imported = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: composeImportedNotes('Access: Front desk. Products: 5G-WTR, SALT-50. Per: 1. History: last 2x water. leftover T3 dock. close at 3pm on Monday', { accountNumber: '00120021' }) },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: composeImportedNotes('Access: Front desk. Products: 5G-WTR. Per: 3. History: last 2x water. leftover T7 bell. close at 2pm', { accountNumber: '00120021' }) }
+  ], { clientPreset: 'culligan' })[0];
+  const importedHtml = structuredStopNotesHtml(imported, { esc: (v) => String(v), pastDueEnabled: true, threshold: 2 });
+  const importedText = importedHtml
+    .replace(/<br>/g, '\n')
+    .replace(/<span class="stop-note-label">([^<]*)<\/span>/g, (_, label) => '\n' + label.toUpperCase() + '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\n+/g, '\n')
+    .trim();
+  assert.equal(importedText, text);
+});
+
+await check('partition keeps short-field leftovers and every composeImportedNotes value', async () => {
+  const { partitionSourceNote } = await import('../src/accountMerge.js');
+  const { composeImportedNotes } = await import('../src/stopNotes.js');
+  const cases = [
+    'Acct 00120021. Use the back door',
+    'Freq W. Use the back door',
+    'Phone 555-555-0101. Use the back door',
+    'Bal $40.00. Use the back door',
+    'Acct 00120021. Phone 555-555-0101. Per 3. Bal $40.00',
+    'Leave 2 per week',
+    composeImportedNotes('Use the back door', { accountNumber: '00120021', phone: '555-555-0101', billingPeriod: 3, balance: '40.00' }),
+    'Access: Front desk. Products: 5G-WTR. Per: 3. History: last 2x water. leftover dock',
+    'ETA 8:30. Ring twice',
+    'Products: 01234 x2. Leave at dock'
+  ];
+  for (const notes of cases) {
+    const parts = partitionSourceNote(notes);
+    const shown = [
+      parts.accessComment, parts.history, parts.remainder, parts.freq, parts.eta,
+      parts.phone, parts.balance, parts.accountNumber, parts.period, parts.printedQty,
+      ...(parts.productCodes || [])
+    ].join(' ');
+    const words = notes.split(/[^A-Za-z0-9$]+/).filter((word) => word && !/^(access|products|history|acct|account|phone|bal|balance|freq|eta|per|period)$/i.test(word));
+    for (const word of words) {
+      assert.equal(shown.toLowerCase().includes(word.toLowerCase()), true, notes + ' lost ' + word);
+    }
+  }
+  assert.equal(partitionSourceNote('Leave 2 per week').remainder.includes('per'), true);
+  assert.equal(partitionSourceNote('Acct 00120021. Use the back door').remainder, 'Use the back door');
+  assert.equal(partitionSourceNote('Acct 00120021. Phone 555-555-0101. Per 3. Bal $40.00').phone, '555-555-0101');
+  assert.equal(partitionSourceNote('Acct 00120021. Phone 555-555-0101. Per 3. Bal $40.00').remainder.includes('3.'), false);
+});
+
+await check('merged leftovers, phones, balances, and printed qty stay unique and labeled', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const culligan = { clientPreset: 'culligan' };
+  const card = (stop) => structuredStopNotesHtml(stop, { esc: (v) => String(v) });
+  const leftovers = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Ask for Sam. Ring bell' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Ask for Sam. Ring bell' }
+  ], culligan)[0];
+  const leftoverHtml = card(leftovers).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(leftoverHtml.split('Ask for Sam').length - 1, 1);
+  assert.equal(leftoverHtml.split('Ring bell').length - 1, 1);
+  assert.equal(leftoverHtml.includes('T3: Ring bell'), false);
+  assert.equal(leftovers.notes.includes('Ask for Sam. Ring bell'), true);
+  assert.equal(leftovers.notes.includes('T3:'), false);
+
+  const phones = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Phone 555-555-0101. Lunch 12-1' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Phone 555-555-0102. Lunch 12-1' }
+  ], culligan)[0];
+  const phoneHtml = card(phones);
+  assert.equal(phoneHtml.includes('555-555<'), false);
+  assert.equal((phones.productCodes || []).includes('555-555'), false);
+  assert.equal((phones.productCodes || []).includes('12-1'), false);
+  assert.equal(phoneHtml.includes('href="tel:5555550101"'), true);
+  assert.equal(phoneHtml.includes('href="tel:5555550102"'), true);
+  assert.equal(phoneHtml.includes('Lunch 12-1'), true);
+
+  const balances = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Bal 40', balance: '40' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Bal 40', balance: '40' }
+  ], culligan)[0];
+  const balanceHtml = card(balances);
+  assert.equal(balanceHtml.includes('Bal $40.00'), true);
+  assert.equal(balanceHtml.includes('Billing</span><span class="stop-note-value"><br>'), false);
+  assert.equal(balances.notes.includes('Bal $40.00'), true);
+
+  const qty = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234 x2' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 04567 x2' }
+  ], culligan)[0];
+  const qtyHtml = card(qty).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(qtyHtml.split('x2').length - 1, 2);
+  assert.equal(qty.notes.split('x2').length - 1, 2);
+});
+
+await check('editing merged notes keeps T numbers and the larger cap, and plain text survives reload', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const { applyMergedNotesEdit, notesCapForStop } = await import('../src/accountMerge.js');
+  const { stopMatchesQuery } = await import('../src/search.js');
+  const { parseStopTimeWindows } = await import('../src/optimize.js');
+  await signInCulligan('culligan-merge-edit');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk. Products: 5G-WTR. History: last 2x water. close at 3pm on Monday' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk. Products: SALT-50. History: last 2x water. close at 2pm' }
+  ], Store.get().profile)[0];
+  const unchanged = { ...merged, mergedNoteGroups: merged.mergedNoteGroups.map((g) => ({ ...g })) };
+  applyMergedNotesEdit(unchanged, unchanged.notes);
+  assert.equal(unchanged.mergedNotesPlain, undefined);
+  assert.match(structuredStopNotesHtml(unchanged, { esc: (v) => String(v) }), /T3: 5G-WTR/);
+
+  const editedNotes = merged.notes.replace('close at 2pm', '').trim() + '\nGate code 4455';
+  applyMergedNotesEdit(merged, editedNotes);
+  assert.equal(merged.mergedNotesPlain, true);
+  assert.deepEqual(merged.mergedStopNumbers, ['T3', 'T7']);
+  assert.equal(notesCapForStop(merged) > 500, true);
+  assert.equal(stopMatchesQuery(merged, 'T7'), true);
+  assert.equal(merged.notes.includes('Gate code 4455'), true);
+  assert.equal(merged.notes.includes('close at 2pm'), false);
+  assert.equal(parseStopTimeWindows(merged, 2).closeMinutes, null);
+  const plain = structuredStopNotesHtml(merged, { esc: (v) => String(v) });
+  assert.equal(plain.includes('Gate code 4455'), true);
+  assert.equal(plain.includes('stop-note-label'), false);
+
+  Store.update((st) => {
+    st.days[todayKey()] = {
+      date: todayKey(),
+      stops: [{ id: 'st_merge_edit', ...merged, status: 'pending', counts: {}, logNote: '' }],
+      phaseTimes: {}
+    };
+  });
+  await Store.flush();
+  Store.lockSession();
+  await Store.unlockWithPassphrase('culligan-pass');
+  const saved = Store.getDay(todayKey()).stops[0];
+  assert.equal(saved.notes.includes('Gate code 4455'), true);
+  assert.equal(saved.notes.includes('close at 2pm'), false);
+  assert.deepEqual(saved.mergedStopNumbers, ['T3', 'T7']);
+  assert.equal(saved.mergedNotesPlain, true);
+  assert.equal(stopMatchesQuery(saved, 'T7'), true);
+  Store.logStopResult(todayKey(), 'st_merge_edit', { status: 'done', counts: {}, logNote: 'left at desk' });
+  const hist = Store.get().history.find((h) => h.stopId === 'st_merge_edit');
+  assert.equal(hist.notes.includes('left at desk'), true);
+  assert.equal(hist.notes.includes('Gate code 4455'), true);
+});
+
+await check('account and other note labels match whole words and keep following prose', async () => {
+  const { partitionSourceNote } = await import('../src/accountMerge.js');
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  assert.equal(partitionSourceNote('Account is past due').remainder, 'Account is past due');
+  assert.equal(partitionSourceNote('Account is past due').accountNumber, '');
+  assert.equal(partitionSourceNote('Check with accounting').remainder, 'Check with accounting');
+  assert.equal(partitionSourceNote('Frequency of visits').remainder, 'Frequency of visits');
+  assert.equal(partitionSourceNote('Eternal flame').remainder, 'Eternal flame');
+  assert.equal(partitionSourceNote('Account 00120021. Use the back door').accountNumber, '00120021');
+  assert.equal(partitionSourceNote('Account 00120021. Use the back door').remainder, 'Use the back door');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Account is past due' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Check with accounting' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(html.includes('Account is past due'), true);
+  assert.equal(html.includes('Check with accounting'), true);
+});
+
+await check('each printed product quantity stays with its own code', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234 x2, 05678 x5' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234 x2, 05678 x5' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(html.includes('01234 x2, 05678 x5'), true);
+  assert.equal(html.includes('01234, 05678 x2'), false);
+  assert.equal(merged.notes.includes('01234 x2, 05678 x5'), true);
+});
+
+await check('Per 0 does not duplicate the following leftover', async () => {
+  const { partitionSourceNote } = await import('../src/accountMerge.js');
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  assert.equal(partitionSourceNote('Per 0. Ring bell').remainder, 'Per 0. Ring bell');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Per 0. Ring bell' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Per 0. Ring bell' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(html.split('Ring bell').length - 1, 1);
+  assert.equal(html.includes('0. Ring bell Ring bell'), false);
+});
+
+await check('balance amounts keep thousands commas', async () => {
+  const { partitionSourceNote } = await import('../src/accountMerge.js');
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml, formatBalanceLabel } = await import('../src/stopNotes.js');
+  assert.equal(partitionSourceNote('Bal $1,250.00').balance, '$1,250.00');
+  assert.equal(partitionSourceNote('Bal $1,250.00').remainder, '');
+  assert.equal(formatBalanceLabel('$1,250.00'), 'Bal $1250.00');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Bal $1,250.00' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Bal $1,250.00' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(html.includes('Bal $1250.00'), true);
+  assert.equal(html.includes('250.00') && html.includes('>$1<'), false);
+  assert.equal(html.includes('>250.00<'), false);
+});
+
+await check('a product list does not repeat the last code under Access', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234, 05678. Ring bell' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234, 05678. Ring bell' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(html.split('05678').length - 1, 2);
+  assert.equal(html.includes('Ring bell'), true);
+  const access = (html.match(/stop-note-access[\s\S]*?<\/div>/) || [''])[0];
+  assert.equal(access.includes('05678'), false);
+  assert.equal(access.includes('Ring bell'), true);
+});
+
+await check('edited merged notes keep line breaks without changing other stop notes', async () => {
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const fs = await import('node:fs');
+  const css = fs.readFileSync(new URL('../styles/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.stop-notes\.merged-plain\s*\{\s*white-space:\s*pre-line;\s*\}/);
+  const plain = structuredStopNotesHtml({
+    notes: 'Gate code 4455\nUse the side door',
+    mergedNotesPlain: true,
+    mergedNoteGroups: [{ stopNumber: 'T3' }, { stopNumber: 'T7' }]
+  }, { esc: (v) => String(v) });
+  assert.equal(plain.includes('merged-plain'), true);
+  assert.equal(plain.includes('Gate code 4455\nUse the side door'), true);
+  const other = structuredStopNotesHtml({ notes: 'Leave at desk\nRing bell' }, { esc: (v) => String(v) });
+  assert.equal(other.includes('merged-plain'), false);
+});
+
+await check('unmerged stops match main and merged stops show each product code once', async () => {
+  const { finalizeClientManifestStops, normalizeScannedStop } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.js');
+  await signInCulligan('culligan-unmerged-codes');
+  const stop = finalizeClientManifestStops([
+    normalizeScannedStop({ stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk', productCodes: ['01234'] })
+  ], Store.get().profile)[0];
+  assert.equal(structuredStopNotesHtml(stop, { esc: (v) => String(v) }).includes('01234'), false);
+  const day = { date: todayKey(), stops: [stop], phaseTimes: {} };
+  assert.equal(buildDailyCsv(day, { profile: Store.get().profile, settings: { itemTypes: [] } }).includes('01234'), false);
+  assert.equal(new TextDecoder().decode(buildDailyXlsxBytes(day, { profile: Store.get().profile, settings: { itemTypes: [] } })).includes('01234'), false);
+  Store.update((st) => {
+    st.days[todayKey()] = { date: todayKey(), stops: [{ id: 'st_code', ...stop, status: 'pending', counts: {}, logNote: '' }], phaseTimes: {} };
+  });
+  Store.update((st) => {
+    const saved = st.days[todayKey()].stops[0];
+    saved.notes = 'Access: Front desk. Gate 9';
+  });
+  await Store.flush();
+  Store.lockSession();
+  await Store.unlockWithPassphrase('culligan-pass');
+  const reloaded = Store.getDay(todayKey()).stops[0];
+  assert.deepEqual(reloaded.productCodes, ['01234']);
+  assert.equal(structuredStopNotesHtml(reloaded, { esc: (v) => String(v) }).includes('01234'), false);
+  Store.logStopResult(todayKey(), 'st_code', { status: 'done', counts: {}, logNote: 'left at desk' });
+  const hist = Store.get().history.find((h) => h.stopId === 'st_code');
+  assert.equal(hist.notes, 'left at desk');
+  const merged = finalizeClientManifestStops([
+    { ...reloaded, notes: '01234 left at dock' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234', productCodes: ['01234'] }
+  ], Store.get().profile)[0];
+  const mergedHtml = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(merged.mergedNoteGroups[0].productCodes.filter((code) => String(code).startsWith('01234')).length, 1);
+  assert.equal(mergedHtml.split('01234').length - 1, 2);
+  const access = (mergedHtml.match(/stop-note-access[\s\S]*?<\/div>/) || [''])[0];
+  assert.equal(access.includes('01234'), false);
+  assert.equal(access.includes('left at dock'), true);
+});
+
+await check('blank-account T repeats stay separate and oversized account groups stay unmerged', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const culligan = { clientPreset: 'culligan' };
+  const blank = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '', customerName: 'Acme', address: '10 Sample Rd', notes: 'Acme note' },
+    { stopNumber: 'T3', accountNumber: '', customerName: 'Other Co', address: '90 Other Rd', notes: 'Other note' }
+  ], culligan);
+  assert.equal(blank.length, 2);
+  assert.equal(blank.some((stop) => stop.customerName === 'Acme'), true);
+  assert.equal(blank.some((stop) => stop.customerName === 'Other Co'), true);
+  const splitT = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'North', address: '10 North Rd', notes: 'north' },
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'South', address: '90 South Rd', notes: 'south' }
+  ], culligan);
+  assert.equal(splitT.length, 2);
+  const big = Array.from({ length: 17 }, (_, i) => ({
+    stopNumber: 'T' + (i + 1),
+    accountNumber: '00120021',
+    customerName: 'Sample Market',
+    address: '10 Sample Rd',
+    notes: 'note ' + (i + 1)
+  }));
+  const oversized = finalizeClientManifestStops(big, culligan);
+  assert.equal(oversized.length, 17);
+  assert.equal(oversized.every((stop) => !stop.mergedNoteGroups), true);
+});
+
+await check('scan review warns only for account groups that will not merge, including leading-zero matches', async () => {
+  const { flagScanReviewRows } = await import('../src/scanMapping.js');
+  const culligan = { clientPreset: 'culligan' };
+  const mergeable = flagScanReviewRows([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd' }
+  ], [], culligan);
+  assert.equal(mergeable.some((row) => row.flags.some((flag) => flag.type === 'duplicate-account')), false);
+  const split = flagScanReviewRows([
+    { stopNumber: 'T4', accountNumber: '00128456', customerName: 'North', address: '10 North Rd' },
+    { stopNumber: 'T9', accountNumber: '128456', customerName: 'South', address: '90 South Rd' }
+  ], [], culligan);
+  assert.equal(split.every((row) => row.flags.some((flag) => flag.type === 'duplicate-account')), true);
+  const edited = flagScanReviewRows([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd' },
+    { stopNumber: 'T7', accountNumber: '00999999', customerName: 'Sample Market', address: '10 Sample Rd' }
+  ], [], culligan);
+  assert.equal(edited.some((row) => row.flags.some((flag) => flag.type === 'duplicate-account')), false);
+  const noT = flagScanReviewRows([
+    { stopNumber: '', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd' }
+  ], [], culligan);
+  assert.equal(noT.every((row) => row.flags.some((flag) => flag.type === 'duplicate-account')), true);
+  const oversized = flagScanReviewRows(Array.from({ length: 17 }, (_, i) => ({
+    stopNumber: 'T' + (i + 1), accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd'
+  })), [], culligan);
+  assert.equal(oversized.length, 17);
+  assert.equal(oversized.every((row) => row.flags.some((flag) => flag.type === 'duplicate-account')), true);
+  const typed = flagScanReviewRows([
+    { stopNumber: 'T3', accountNumber: '0012', customerName: 'Sample Market', address: '10 Sample Rd' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd' }
+  ], [], culligan, { dedupe: false });
+  assert.equal(typed.length, 2);
+  const generic = flagScanReviewRows([
+    { accountNumber: '00128456', customerName: 'North', address: '10 North Rd' },
+    { accountNumber: '128456', customerName: 'South', address: '90 South Rd' }
+  ], [], { clientPreset: '' });
+  assert.equal(generic.some((row) => row.flags.some((flag) => flag.type === 'duplicate-account')), false);
+});
+
+await check('product-code filtering clears only five-digit account matches and keeps printed quantities', async () => {
+  const { normalizeScannedStop } = await import('../src/scanMapping.js');
+  const kept = normalizeScannedStop({ stopNumber: 'T3', accountNumber: '00120021', notes: '', productCodes: ['00120021', '01234 x2'] });
+  assert.equal(kept.accountNumber, '00120021');
+  assert.deepEqual(kept.productCodes, ['01234 x2']);
+  const cleared = normalizeScannedStop({ stopNumber: 'T3', accountNumber: '01234', notes: '', productCodes: ['01234 x2'] });
+  assert.equal(cleared.accountNumber, '');
+  assert.deepEqual(cleared.productCodes, ['01234 x2']);
+});
+
+await check('clearing merged notes sticks across normalize', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { applyMergedNotesEdit, normalizeMergedStopFields } = await import('../src/accountMerge.js');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Side door' }
+  ], { clientPreset: 'culligan' })[0];
+  applyMergedNotesEdit(merged, '');
+  normalizeMergedStopFields(merged);
+  assert.equal(merged.notes, '');
+  assert.equal(merged.mergedNotesPlain, true);
+  assert.deepEqual(merged.mergedStopNumbers, ['T3', 'T7']);
+});
+
+await check('Culligan merge reads Codes lists without a colon and keeps them under Products', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Codes 01234, 05678' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Codes 01234' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(html.includes('T3: 01234, 05678'), true);
+  assert.equal(html.includes('Codes 01234'), false);
+  assert.equal(html.includes('stop-note-access'), false);
+});
+
+await check('Live Voice keeps merged notes longer than 500 characters', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { dispatchLiveVoiceTool, createLiveVoiceToolContext } = await import('../src/liveVoice.js');
+  await signInCulligan('culligan-voice-notes');
+  const longA = 'Access: Front desk. ' + 'A'.repeat(420);
+  const longB = 'Access: Side door. ' + 'B'.repeat(420);
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: longA },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: longB }
+  ], Store.get().profile)[0];
+  assert.equal(merged.notes.length > 500, true);
+  Store.update((st) => {
+    st.days[todayKey()] = { date: todayKey(), stops: [{ id: 'st_voice_merge', ...merged, status: 'pending', counts: {}, logNote: '' }], phaseTimes: {} };
+  });
+  const ctx = createLiveVoiceToolContext({ store: Store, date: todayKey(), undoStack: [] });
+  const result = dispatchLiveVoiceTool('append_stop_note', { stopId: 'st_voice_merge', mode: 'append', note: 'Gate 12' }, ctx);
+  assert.equal(result.ok, true);
+  const saved = Store.getDay(todayKey()).stops[0];
+  assert.equal(saved.notes.length > 500, true);
+  assert.equal(saved.notes.includes('Gate 12'), true);
+  assert.equal(saved.notes.includes('BBBB'), true);
 });
 
 console.log('\n' + passed + ' unit checks passed');

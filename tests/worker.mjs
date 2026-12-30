@@ -62,19 +62,23 @@ await check('CORS allows localhost and rejects unknown origins', async () => {
   assert.equal(blockedLocal.headers.get('Access-Control-Allow-Origin'), null);
 });
 
-await check('CORS allows the Grok app origin and rejects lookalikes', async () => {
-  const origin = 'https://route-assistant.apps.grok.bot';
+await check('CORS allows the GitHub Pages origin, rejects the retired Grok app origin, and rejects lookalikes', async () => {
+  const origin = 'https://jesse354.github.io';
   const res = await worker.fetch(req('/health', { origin }), {});
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), origin);
   const preflight = await worker.fetch(req('/api/voice-parse', { method: 'OPTIONS', origin }), {});
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), origin);
+  const retired = await worker.fetch(req('/health', { origin: 'https://route-assistant.apps.grok.bot' }), {});
+  assert.equal(retired.headers.get('Access-Control-Allow-Origin'), null);
+  const retiredPreflight = await worker.fetch(req('/api/voice-parse', { method: 'OPTIONS', origin: 'https://route-assistant.apps.grok.bot' }), {});
+  assert.equal(retiredPreflight.headers.get('Access-Control-Allow-Origin'), null);
   for (const lookalike of [
-    'https://route-assistant.apps.grok.bot.evil.example',
-    'https://evil.route-assistant.apps.grok.bot',
-    'http://route-assistant.apps.grok.bot',
-    'https://route-assistant.apps.grok.bot/'
+    'https://jesse354.github.io.evil.example',
+    'https://evil.jesse354.github.io',
+    'http://jesse354.github.io',
+    'https://jesse354.github.io/'
   ]) {
     const denied = await worker.fetch(req('/health', { origin: lookalike }), {});
     assert.equal(denied.headers.get('Access-Control-Allow-Origin'), null, lookalike);
@@ -626,6 +630,93 @@ await check('voice session mint failure returns 502 upstreamStatus and trims the
     assert.equal(raw.includes('test-key-not-real'), false);
     assert.equal(raw.includes('permission-secret'), false);
     assert.equal(sawAuth, 'Bearer test-key-not-real');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('manifest-scan without printedProductCodes keeps the v2.12.3 prompt and response', async () => {
+  const original = globalThis.fetch;
+  let promptText = '';
+  globalThis.fetch = async (_url, opts) => {
+    promptText = JSON.stringify(JSON.parse(opts.body).messages);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({
+          stops: [{ stopNumber: 'T14', accountNumber: '00128456', customerName: 'Acme Bottling', address: '123 Sample St', notes: '01234', products: ['5G-WTR'], productCodes: ['01234'], per: 2 }]
+        }) } }]
+      })
+    };
+  };
+  try {
+    const res = await worker.fetch(req('/api/manifest-scan', {
+      method: 'POST',
+      body: {
+        imageDataUrl: 'data:image/jpeg;base64,abc',
+        useProductSpecifics: true,
+        itemTypes: [{ name: '5-Gallon Purified Water', code: '5G-WTR' }]
+      }
+    }), { XAI_API_KEY: 'test-key-not-real' });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(promptText.includes('productCodes'), false);
+    assert.equal(promptText.includes('01234'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(data.stops[0], 'productCodes'), false);
+    assert.deepEqual(data.stops[0].products, ['5G-WTR']);
+    assert.equal(data.stops[0].accountNumber, '00128456');
+    assert.equal(data.stops[0].notes, '01234');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('manifest-scan printedProductCodes returns five-digit codes as text and never as Account #', async () => {
+  const original = globalThis.fetch;
+  let promptText = '';
+  globalThis.fetch = async (_url, opts) => {
+    promptText = JSON.stringify(JSON.parse(opts.body).messages);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({
+          stops: [
+            { stopNumber: 'T3', accountNumber: '', customerName: 'Sample Market', address: '10 Sample Rd', notes: '', products: [], productCodes: ['01234', '04567'], per: 1 },
+            { stopNumber: 'T7', accountNumber: '01234', customerName: 'Sample Market', address: '10 Sample Rd', notes: '', products: [], productCodes: ['01234'], per: null },
+            { stopNumber: 'T8', accountNumber: '04567', customerName: 'Sample Cafe', address: '9 Sample Ave', notes: '', products: [], productCodes: ['01234'], per: null },
+            { stopNumber: 'T9', accountNumber: '00120021', customerName: 'Sample Depot', address: '1 Sample Rd', notes: '01234', products: [], productCodes: ['00120021', '04567 x2'], per: null }
+          ]
+        }) } }]
+      })
+    };
+  };
+  try {
+    const res = await worker.fetch(req('/api/manifest-scan', {
+      method: 'POST',
+      body: {
+        imageDataUrl: 'data:image/jpeg;base64,abc',
+        useProductSpecifics: true,
+        printedProductCodes: true,
+        itemTypes: [{ name: '5-Gallon Purified Water', code: '5G-WTR' }]
+      }
+    }), { XAI_API_KEY: 'test-key-not-real' });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.match(promptText, /productCodes/);
+    assert.match(promptText, /01234/);
+    assert.equal(promptText.includes('or notes'), false);
+    assert.deepEqual(data.stops[0].productCodes, ['01234', '04567']);
+    assert.equal(data.stops[0].accountNumber, '');
+    assert.equal(data.stops[0].notes.includes('01234'), false);
+    assert.equal(data.stops[1].accountNumber, '');
+    assert.equal(data.stops[1].productCodes.includes('01234'), true);
+    assert.equal(data.stops[2].accountNumber, '04567');
+    assert.equal(data.stops[3].accountNumber, '00120021');
+    assert.deepEqual(data.stops[3].productCodes, ['04567 x2']);
+    assert.equal(data.stops[3].notes.includes('01234'), true);
+    assert.equal(typeof data.stops[0].productCodes[0], 'string');
   } finally {
     globalThis.fetch = original;
   }

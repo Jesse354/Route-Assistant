@@ -289,7 +289,8 @@ function buildLogSheet(day, state) {
     }
     cells.push(cellStr(`${colLetter(clockCol)}${r}`, fmtClock(s.statusAt)));
     cells.push(cellStr(`${colLetter(statusCol)}${r}`, STOP_STATUS_LABELS[s.status] || s.status || 'Pending'));
-    const combinedNote = [s.logNote, s.notes].filter(Boolean).join(' | ');
+    const culligan = String(profileOf(state).clientPreset || '').trim().toLowerCase() === 'culligan';
+    const combinedNote = culligan ? csvNotesOf(s) : [s.logNote, s.notes].filter(Boolean).join(' | ');
     cells.push(cellStr(`${colLetter(notesCol)}${r}`, combinedNote));
     rowsXml.push(`<row r="${r}">${cells.join('')}</row>`);
   });
