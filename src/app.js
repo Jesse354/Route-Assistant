@@ -12,6 +12,7 @@ import {
   DEFAULT_AUTO_LOCK_MINUTES
 } from './store.js';
 import { parseStopList } from './importParser.js';
+import { notesCapForStop, normalizeMergedStopFields } from './accountMerge.js';
 import { optimizeRoadRoute, hasCoords } from './optimize.js';
 import { buildDailyCsv, buildDailyXlsxBlob, csvCell } from './xlsxExport.js';
 import { icon } from './icons.js';
@@ -242,20 +243,26 @@ const itemByName = (name) => {
 function makeStop(p) {
   const stopNumber = sanitizeText(String(p.stopNumber != null && p.stopNumber !== '' ? p.stopNumber : (p.code || '')), 48);
   const customerName = sanitizeText(p.customerName || p.name || '', 160);
-  return {
+  const stop = {
     id: makeUid('st'),
     stopNumber,
     code: stopNumber,
     customerName,
     name: customerName,
     address: sanitizeText(p.address || '', 240),
-    notes: sanitizeText(p.notes || '', 500),
+    notes: sanitizeText(p.notes || '', notesCapForStop(p)),
     accountNumber: sanitizeText(asAccountNumber(p.accountNumber || p.account || ''), 40),
     phone: sanitizeText(p.phone || '', 32),
     balance: sanitizeText(p.balance == null ? '' : String(p.balance), 24),
     billingPeriod: parseManifestPeriod(p, p.notes || ''),
+    per: parseManifestPeriod(p, p.notes || ''),
+    accountConfidence: p.accountConfidence === 'low' ? 'low' : (p.accountConfidence ? 'high' : undefined),
+    mergedNoteGroups: Array.isArray(p.mergedNoteGroups) ? p.mergedNoteGroups : undefined,
+    mergedStopNumbers: Array.isArray(p.mergedStopNumbers) ? p.mergedStopNumbers : undefined,
+    pieces: Number.isFinite(Number(p.pieces)) ? Math.trunc(Number(p.pieces)) : undefined,
+    qty: Number.isFinite(Number(p.qty != null ? p.qty : p.quantity)) ? Math.trunc(Number(p.qty != null ? p.qty : p.quantity)) : undefined,
     pastDueKept: false,
-    tags: Array.isArray(p.tags) ? p.tags.map((t) => sanitizeText(t, 60)).filter(Boolean) : [],
+    tags: (Array.isArray(p.tags) && p.tags.length ? p.tags : (Array.isArray(p.products) ? p.products : [])).map((t) => sanitizeText(t, 60)).filter(Boolean),
     willCall: !!p.willCall,
     lat: toNumOrNull(p.lat),
     lng: toNumOrNull(p.lng),
@@ -264,11 +271,12 @@ function makeStop(p) {
     locationPin: p.locationPin && typeof p.locationPin === 'object' ? { lat: p.locationPin.lat, lng: p.locationPin.lng } : undefined,
     status: 'pending',
     statusAt: null,
-    counts: {},
-    bottleReturns: 0,
+    counts: p.counts && typeof p.counts === 'object' ? p.counts : {},
+    bottleReturns: Number.isFinite(Number(p.bottleReturns)) ? Math.trunc(Number(p.bottleReturns)) : 0,
     bottleReturnsManuallyEdited: false,
     logNote: ''
   };
+  return normalizeMergedStopFields(stop);
 }
 
 function defaultSetupDraft() {
@@ -1823,13 +1831,13 @@ function scanReviewHtml() {
 }
 
 function prepareScanReview() {
-  const stops = finalizeClientManifestStops(mergeManifestPageStops(scanState.pages), profile());
+  const stops = finalizeClientManifestStops(mergeManifestPageStops(scanState.pages, profile()), profile());
   const saved = collectSavedCustomerStops(state(), { excludeDate: selectedDate });
-  scanState.reviewStops = flagScanReviewRows(stops, saved);
+  scanState.reviewStops = flagScanReviewRows(stops, saved, profile());
 }
 
 function extractedScanStopCount() {
-  return finalizeClientManifestStops(mergeManifestPageStops(scanState.pages), profile()).length;
+  return finalizeClientManifestStops(mergeManifestPageStops(scanState.pages, profile()), profile()).length;
 }
 
 function scanSheet() {
@@ -2488,7 +2496,7 @@ async function runManifestScanQueue({ retryFailedOnly = false } = {}) {
     }
     if (generation !== scanGeneration) return;
     const failed = failedManifestPages(scanState.pages);
-    const stops = mergeManifestPageStops(scanState.pages);
+    const stops = mergeManifestPageStops(scanState.pages, profile());
     if (!failed.length && stops.length) {
       scanState.busy = false;
       prepareScanReview();
@@ -3037,7 +3045,12 @@ document.addEventListener('click', async (e) => {
         s.customerName = sanitizeText(p.customerName || p.name, 160);
         s.name = s.customerName;
         s.address = sanitizeText(p.address, 240);
-        s.notes = sanitizeText(p.notes, 500);
+        const previousNotes = s.notes;
+        s.notes = sanitizeText(p.notes, notesCapForStop(s));
+        if (sanitizeText(p.notes, 8000) !== sanitizeText(previousNotes, 8000)) {
+          delete s.mergedNoteGroups;
+          delete s.mergedStopNumbers;
+        }
         const parsedNotes = parseStopNoteDetails({ notes: s.notes, tags: p.tags, accountNumber: p.accountNumber });
         s.accountNumber = sanitizeText(asAccountNumber(p.accountNumber || parsedNotes.accountNumber), 40);
         s.phone = parsedNotes.phone;
@@ -3151,7 +3164,7 @@ document.addEventListener('click', async (e) => {
     const stops = finalizeClientManifestStops(
       (scanState.reviewStops && scanState.reviewStops.length)
         ? scanState.reviewStops
-        : mergeManifestPageStops(scanState.pages),
+        : mergeManifestPageStops(scanState.pages, profile()),
       profile()
     );
     if (stops.length) finishImportedScan(stops);

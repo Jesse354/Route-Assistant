@@ -13,7 +13,6 @@ import {
 export { VoiceQuotaDO };
 
 const ALLOWED_GITHUB_ORIGIN = 'https://jesse354.github.io';
-const ALLOWED_GROK_APP_ORIGIN = 'https://route-assistant.apps.grok.bot';
 const XAI_CHAT_URL = 'https://api.x.ai/v1/chat/completions';
 const XAI_CLIENT_SECRETS_URL = 'https://api.x.ai/v1/realtime/client_secrets';
 const DEFAULT_MODEL = 'grok-4.3';
@@ -47,7 +46,7 @@ function upstreamFailure(message, err) {
 
 function isAllowedOrigin(origin) {
   if (!origin) return false;
-  if (origin === ALLOWED_GITHUB_ORIGIN || origin === ALLOWED_GROK_APP_ORIGIN) return true;
+  if (origin === ALLOWED_GITHUB_ORIGIN) return true;
   try {
     const url = new URL(origin);
     if (url.protocol === 'capacitor:' && url.hostname === 'localhost') return true;

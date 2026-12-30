@@ -3,6 +3,7 @@
 
 import { normalizeCustomerKey } from './locationPin.js';
 import { parsePeriodValue, parseStopNoteDetails } from './stopNotes.js';
+import { culliganRepeatDedupeStops, mergeCulliganSameAccountStops } from './accountMerge.js';
 
 export function asAccountNumber(value) {
   if (value == null || value === '') return '';
@@ -163,7 +164,8 @@ export function applyCulliganStopRules(stops, profile = {}) {
 
 export function finalizeClientManifestStops(stops, profile = {}) {
   const mapped = (Array.isArray(stops) ? stops : []).map((stop) => normalizeScannedStop(stop));
-  return applyCulliganStopRules(mapped, profile);
+  const kept = applyCulliganStopRules(mapped, profile);
+  return mergeCulliganSameAccountStops(kept, profile);
 }
 
 function normalizedName(stop) {
@@ -184,8 +186,13 @@ export function sameScanCustomerSite(a, b) {
   return false;
 }
 
-export function dedupeManifestStops(stops) {
+export function dedupeManifestStops(stops, profile = {}) {
   const list = Array.isArray(stops) ? stops : [];
+  if (isCulliganManifestProfile(profile)) {
+    // Culligan page overlap is a true repeat only when the T number matches.
+    // Distinct T numbers must stay intact for the later same-account merge.
+    return culliganRepeatDedupeStops(list.map((stop) => normalizeScannedStop(stop)));
+  }
   const out = [];
   const byAccount = new Map();
   const byPlace = new Map();
@@ -271,8 +278,8 @@ export function findSavedAccountForCustomer(stop, savedStops) {
   return '';
 }
 
-export function flagScanReviewRows(stops, savedStops = []) {
-  const rows = dedupeManifestStops(stops);
+export function flagScanReviewRows(stops, savedStops = [], profile = {}) {
+  const rows = dedupeManifestStops(stops, profile);
   const modal = modalAccountDigitCount(rows);
   const accountCounts = new Map();
   for (const stop of rows) {

@@ -62,19 +62,23 @@ await check('CORS allows localhost and rejects unknown origins', async () => {
   assert.equal(blockedLocal.headers.get('Access-Control-Allow-Origin'), null);
 });
 
-await check('CORS allows the Grok app origin and rejects lookalikes', async () => {
-  const origin = 'https://route-assistant.apps.grok.bot';
+await check('CORS allows the GitHub Pages origin, rejects the retired Grok app origin, and rejects lookalikes', async () => {
+  const origin = 'https://jesse354.github.io';
   const res = await worker.fetch(req('/health', { origin }), {});
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('Access-Control-Allow-Origin'), origin);
   const preflight = await worker.fetch(req('/api/voice-parse', { method: 'OPTIONS', origin }), {});
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), origin);
+  const retired = await worker.fetch(req('/health', { origin: 'https://route-assistant.apps.grok.bot' }), {});
+  assert.equal(retired.headers.get('Access-Control-Allow-Origin'), null);
+  const retiredPreflight = await worker.fetch(req('/api/voice-parse', { method: 'OPTIONS', origin: 'https://route-assistant.apps.grok.bot' }), {});
+  assert.equal(retiredPreflight.headers.get('Access-Control-Allow-Origin'), null);
   for (const lookalike of [
-    'https://route-assistant.apps.grok.bot.evil.example',
-    'https://evil.route-assistant.apps.grok.bot',
-    'http://route-assistant.apps.grok.bot',
-    'https://route-assistant.apps.grok.bot/'
+    'https://jesse354.github.io.evil.example',
+    'https://evil.jesse354.github.io',
+    'http://jesse354.github.io',
+    'https://jesse354.github.io/'
   ]) {
     const denied = await worker.fetch(req('/health', { origin: lookalike }), {});
     assert.equal(denied.headers.get('Access-Control-Allow-Origin'), null, lookalike);

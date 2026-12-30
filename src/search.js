@@ -39,7 +39,10 @@ function fieldText(stop, key) {
   if (!stop) return '';
   if (key === 'name') return String(stop.customerName || stop.name || '');
   if (key === 'account') return String(stop.accountNumber || stop.account || '');
-  if (key === 'stop') return String(stop.stopNumber || stop.code || '');
+  if (key === 'stop') {
+    const extra = Array.isArray(stop.mergedStopNumbers) ? stop.mergedStopNumbers.join(' ') : '';
+    return String([stop.stopNumber || stop.code || '', extra].filter(Boolean).join(' '));
+  }
   if (key === 'address') return String(stop.address || '');
   if (key === 'notes') return String([stop.notes, stop.logNote, stop.phone].filter(Boolean).join(' '));
   return '';

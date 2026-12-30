@@ -702,6 +702,30 @@ function parseClock(text) {
   return h * 60 + min;
 }
 
+function mergeParsedWindows(windows) {
+  const out = { openMinutes: null, closeMinutes: null, avoid: [], raw: '' };
+  for (const win of windows) {
+    if (!win) continue;
+    if (win.openMinutes != null) {
+      out.openMinutes = out.openMinutes == null ? win.openMinutes : Math.max(out.openMinutes, win.openMinutes);
+    }
+    if (win.closeMinutes != null) {
+      out.closeMinutes = out.closeMinutes == null ? win.closeMinutes : Math.min(out.closeMinutes, win.closeMinutes);
+    }
+    if (Array.isArray(win.avoid)) out.avoid.push(...win.avoid);
+    if (win.raw) out.raw = out.raw ? (out.raw + ' | ' + win.raw) : win.raw;
+  }
+  return out;
+}
+
+export function parseStopTimeWindows(stop, weekday = null) {
+  const groups = stop && Array.isArray(stop.mergedNoteGroups) ? stop.mergedNoteGroups : [];
+  if (groups.length > 1) {
+    return mergeParsedWindows(groups.map((group) => parseTimeWindows(group && group.notes, weekday)));
+  }
+  return parseTimeWindows(stop && stop.notes, weekday);
+}
+
 export function parseTimeWindows(notes, weekday = null) {
   const text = String(notes || '');
   const windows = { openMinutes: null, closeMinutes: null, avoid: [], raw: text };
@@ -769,7 +793,7 @@ function estimateArrivals(stops, start, durationFn, startMinutes, serviceMinutes
 }
 
 function windowViolation(stop, arrival, weekday) {
-  const win = parseTimeWindows(stop.notes, weekday);
+  const win = parseStopTimeWindows(stop, weekday);
   if (win.openMinutes != null && arrival + 0.5 < win.openMinutes) return { type: 'early', wait: win.openMinutes - arrival, win };
   if (win.closeMinutes != null && arrival > win.closeMinutes) return { type: 'late', win };
   for (const block of win.avoid) {

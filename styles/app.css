@@ -405,7 +405,7 @@ label { display: block; font-size: 0.82rem; font-weight: 650; margin: 10px 0 4px
   text-transform: uppercase;
   color: var(--ink-muted);
 }
-.stop-note-value { font-size: 0.92rem; font-weight: 600; }
+.stop-note-value { font-size: 0.92rem; font-weight: 600; white-space: pre-line; }
 .stop-note-access .stop-note-value { font-size: 0.98rem; font-weight: 750; }
 .stop-note-account .stop-note-value { font-size: 1.02rem; font-weight: 800; }
 .stop-note-billing.past-due .stop-note-value { color: var(--danger); font-weight: 800; }

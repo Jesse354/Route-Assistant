@@ -61,6 +61,7 @@ import {
   ROLE_ADMIN,
   ROLE_DRIVER
 } from './accounts.js';
+import { notesCapForStop, normalizeMergedStopFields } from './accountMerge.js';
 import {
   assertAuthNotLockedOut,
   assertPinNotLockedOut,
@@ -335,13 +336,18 @@ function normalizeStop(stop) {
   stop.customerName = customerName;
   stop.name = customerName;
   stop.address = sanitizeText(stop.address || '', 240);
-  stop.notes = sanitizeText(stop.notes || '', 500);
+  normalizeMergedStopFields(stop);
+  stop.notes = sanitizeText(stop.notes || '', notesCapForStop(stop));
   stop.logNote = sanitizeText(stop.logNote || '', 500);
   stop.accountNumber = sanitizeText(stop.accountNumber || stop.account || '', 40);
   stop.phone = sanitizeText(stop.phone || '', 32);
   stop.balance = sanitizeText(stop.balance == null ? '' : String(stop.balance), 24);
   const periodNum = Number(stop.billingPeriod != null ? stop.billingPeriod : (stop.per != null ? stop.per : stop.period));
   stop.billingPeriod = Number.isFinite(periodNum) && periodNum > 0 ? Math.floor(periodNum) : null;
+  stop.per = stop.billingPeriod;
+  stop.period = stop.billingPeriod;
+  if (stop.accountConfidence === 'low') stop.accountConfidence = 'low';
+  else if (stop.accountConfidence) stop.accountConfidence = 'high';
   stop.pastDueKept = stop.pastDueKept === true;
   stop.tags = Array.isArray(stop.tags) ? stop.tags.map((x) => sanitizeText(x, 60)).filter(Boolean) : [];
   stop.willCall = !!stop.willCall;

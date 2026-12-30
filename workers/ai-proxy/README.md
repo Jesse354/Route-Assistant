@@ -21,6 +21,6 @@ Live Voice metering uses Durable Object `VoiceQuotaDO`. Entitlement tokens are v
 
 The PWA calls `https://route-assistant.curtis-jesse22.workers.dev` in the background. Drivers do not configure a Worker URL in Settings.
 
-CORS allows `https://jesse354.github.io`, `https://route-assistant.apps.grok.bot`, `http://localhost:*`, `https://localhost`, `http://127.0.0.1:*`, Capacitor Android `https://localhost`, and Capacitor iOS `capacitor://localhost`. Payloads, audio, transcripts, and keys are never logged. Voice parse calls abort after 25 seconds. Manifest vision calls abort after 80 seconds. Live Voice connect secrets expire in 60 seconds or less.
+CORS allows `https://jesse354.github.io`, `http://localhost:*`, `https://localhost`, `http://127.0.0.1:*`, Capacitor Android `https://localhost`, and Capacitor iOS `capacitor://localhost`. Payloads, audio, transcripts, and keys are never logged. Voice parse calls abort after 25 seconds. Manifest vision calls abort after 80 seconds. Live Voice connect secrets expire in 60 seconds or less.
 
 Quota windows: Tier 3 Light 2 hrs/month, Tier 3 Standard 5 hrs/month, Tier 4 Full-Shift 10 hrs/week. Each mint reserves a 10-minute lease up front (clamped to remaining balance and the session cap). One concurrent call per account.
