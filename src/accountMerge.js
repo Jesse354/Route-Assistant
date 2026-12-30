@@ -104,6 +104,21 @@ export function mergedStopNumbersOf(stop) {
   return labels;
 }
 
+function uniqueProductCodes(list) {
+  const seen = new Set();
+  const out = [];
+  for (const item of Array.isArray(list) ? list : []) {
+    const text = sanitizeText(item, 60);
+    if (!text) continue;
+    const key = text.replace(/\s+x\d+$/i, '').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+    if (out.length >= MERGED_TAGS_MAX) break;
+  }
+  return out;
+}
+
 function uniqueStrings(list, maxLen, maxCount) {
   const seen = new Set();
   const out = [];
@@ -184,15 +199,15 @@ function keepNoteText(text) {
 }
 
 const NOTE_FIELD_LABELS = [
-  { key: 'accessComment', re: /\b(?:access(?:\s+comment)?|access\s+notes?|instructions?)\s*[:\-]\s*/gi },
-  { key: 'productText', re: /\b(?:products|codes|items)\s*[:\-]\s*/gi },
-  { key: 'periodText', re: /\b(?:per(?:iod)?)\s*[:.#]?\s*(?=\d)/gi },
-  { key: 'history', re: /\b(?:history|last(?:\s+del(?:ivery)?)?)\s*[:\-]\s*/gi },
-  { key: 'accountNumber', re: /\b(?:acct|account)\s*(?:#|no\.?|number)?\s*[:#]?\s*(?=[A-Za-z0-9])/gi },
-  { key: 'phone', re: /\b(?:phone|tel(?:ephone)?|mobile|cell)\s*[:.#]?\s*(?=[+\d(])/gi },
-  { key: 'balance', re: /\b(?:bal(?:ance)?)\s*[:.]?\s*(?=\$?\s*-?\d)/gi },
-  { key: 'freq', re: /\bfreq(?:uency)?\s*[:.]?\s*/gi },
-  { key: 'eta', re: /\beta\s*[:.]?\s*/gi }
+  { key: 'accessComment', re: /\b(?:access(?:\s+comment)?|access\s+notes?|instructions?)\b\s*[:\-]\s*/gi },
+  { key: 'productText', re: /\b(?:products|codes|items)\b\s*[:\-]\s*/gi },
+  { key: 'periodText', re: /\b(?:per|period)\b\s*[:.#]?\s*(?=\d)/gi },
+  { key: 'history', re: /\b(?:history|last(?:\s+del(?:ivery)?)?)\b\s*[:\-]\s*/gi },
+  { key: 'accountNumber', re: /\b(?:acct|account)\b\s*(?:#|no\.?|number)?\s*[:#]?\s*(?=\d)/gi },
+  { key: 'phone', re: /\b(?:phone|tel(?:ephone)?|mobile|cell)\b\s*[:.#]?\s*(?=[+\d(])/gi },
+  { key: 'balance', re: /\b(?:bal|balance)\b\s*[:.]?\s*(?=\$?\s*-?\d)/gi },
+  { key: 'freq', re: /\b(?:freq|frequency)\b\s*[:.]?\s*/gi },
+  { key: 'eta', re: /\beta\b\s*[:.]?\s*/gi }
 ];
 const PHONE_VALUE_RE = /^([+\d(][\d\s().-]{6,20}\d)/;
 const BARE_PHONE_RE = /(?:\+?1[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?)\d{3}[\s.-]?\d{4}/;
@@ -228,8 +243,8 @@ function takeShortValue(key, span) {
   let match = null;
   if (key === 'accountNumber') match = text.match(/^([A-Za-z0-9][A-Za-z0-9-]{0,31})/);
   else if (key === 'phone') match = text.match(PHONE_VALUE_RE);
-  else if (key === 'balance') match = text.match(/^(\$?\s*-?\d{1,7}(?:\.\d{1,2})?)/);
-  else if (key === 'freq') match = text.match(/^([A-Za-z0-9][A-Za-z0-9\/-]{0,16})/);
+  else if (key === 'balance') match = text.match(/^(\$?\s*-?(?:\d{1,3}(?:,\d{3})+|\d{1,7})(?:\.\d{1,2})?)/);
+  else if (key === 'freq') match = text.match(/^(\d+[A-Za-z0-9\/-]*|[A-Za-z]|BW|EOW|EO)\b/i);
   else if (key === 'eta') match = text.match(/^(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)/i);
   else if (key === 'periodText') match = text.match(/^(\d{1,2})\b/);
   if (!match) return { value: '', rest: cleanFieldValue(text) };
@@ -249,18 +264,27 @@ function looksLikeProductCode(code) {
 
 function parseProductList(value) {
   const codes = [];
-  const qtys = [];
   const leftovers = [];
-  for (const token of String(value || '').split(/[,/]| and /i).map((item) => item.trim()).filter(Boolean)) {
-    const match = token.match(/^([A-Za-z0-9][A-Za-z0-9+_-]{0,15})(?:\s+(x\s*\d+))?[.]?$/i);
+  const text = String(value || '').trim();
+  const parts = text.split(/,|\/| and /i).map((item) => item.trim()).filter(Boolean);
+  parts.forEach((token, index) => {
+    const match = token.match(/^([A-Za-z0-9][A-Za-z0-9+_-]{0,15})(?:\s+(x\s*\d+))?(?:[.](?=\s|$)|$|\s+)(.*)$/i);
     if (match && looksLikeProductCode(match[1])) {
-      codes.push(match[1]);
-      if (match[2]) qtys.push(match[2].replace(/\s+/g, ''));
-      continue;
+      const qty = match[2] ? match[2].replace(/\s+/g, '') : '';
+      codes.push(qty ? match[1] + ' ' + qty : match[1]);
+      const rest = String(match[3] || '').trim();
+      if (rest) leftovers.push(rest.replace(/[.]+$/g, ''));
+      return;
     }
     leftovers.push(token.replace(/[.]+$/g, ''));
-  }
-  return { codes, qty: qtys[0] || '', leftover: leftovers.filter(Boolean).join(' ') };
+    if (index === parts.length - 1) return;
+  });
+  const sameQty = codes.length && codes.every((code) => /\sx\d+$/i.test(code) && code.replace(/^.*\s/, '') === codes[0].replace(/^.*\s/, ''));
+  return {
+    codes,
+    qty: codes.length === 1 && /\sx\d+$/i.test(codes[0]) ? codes[0].replace(/^.*\s/, '') : (sameQty ? codes[0].replace(/^.*\s/, '') : ''),
+    leftover: leftovers.filter(Boolean).join(' ')
+  };
 }
 
 export function partitionSourceNote(notes) {
@@ -277,7 +301,8 @@ export function partitionSourceNote(notes) {
     accountNumber: '',
     period: null,
     printedQty: '',
-    productCodes: []
+    productCodes: [],
+    productDisplay: []
   };
   if (!text) return fields;
   const labels = findNoteLabels(text);
@@ -294,12 +319,16 @@ export function partitionSourceNote(notes) {
         if (label.key === 'periodText') {
           const n = parsePeriodValue(taken.value);
           if (n != null) fields.period = n;
-          else if (value) leftovers.push(value);
-        } else if (taken.value && !fields[label.key]) {
-          fields[label.key] = taken.value;
-        } else if (taken.value) {
-          leftovers.push(taken.value);
+          else leftovers.push(cleanFieldValue(text.slice(label.start, stop)));
+          if (n != null && taken.rest) leftovers.push(taken.rest);
+          return;
         }
+        if (!taken.value) {
+          leftovers.push(cleanFieldValue(text.slice(label.start, stop)));
+          return;
+        }
+        if (!fields[label.key]) fields[label.key] = taken.value;
+        else leftovers.push(taken.value);
         if (taken.rest) leftovers.push(taken.rest);
         return;
       }
@@ -316,8 +345,9 @@ export function partitionSourceNote(notes) {
       if (label.key === 'productText') {
         const parsed = parseProductList(value);
         fields.productText = value;
-        fields.productCodes = parsed.codes;
-        fields.printedQty = parsed.qty;
+        fields.productCodes = parsed.codes.map((code) => code.replace(/\s+x\d+$/i, ''));
+        fields.productDisplay = parsed.codes;
+        fields.printedQty = parsed.codes.length === 1 ? parsed.qty : '';
         if (parsed.leftover) leftovers.push(parsed.leftover);
         return;
       }
@@ -342,7 +372,7 @@ export function partitionSourceNote(notes) {
 function codesFromNotes(notes) {
   const text = String(notes || '');
   const labeled = text.match(PRODUCT_LABEL_RE);
-  const fromLabel = labeled ? parseProductList(labeled[1]).codes : [];
+  const fromLabel = labeled ? parseProductList(labeled[1]).codes.map((code) => code.replace(/\s+x\d+$/i, '')) : [];
   const hits = (text.match(PRODUCT_CODE_RE) || []).filter((code) => looksLikeProductCode(code) && !BARE_PHONE_RE.test(text.slice(Math.max(0, text.indexOf(code) - 4), text.indexOf(code) + code.length + 6)));
   return uniqueStrings(fromLabel.concat(hits), 60, MERGED_TAGS_MAX);
 }
@@ -355,20 +385,20 @@ export function noteGroupFromStop(stop = {}) {
   const notes = sanitizeText(stop.notes || '', SOURCE_NOTES_MAX);
   const parts = partitionSourceNote(notes);
   const t = culliganPositiveT(stop.stopNumber || stop.code);
-  const labeledCodes = Array.isArray(parts.productCodes) ? parts.productCodes : [];
+  const labeledCodes = Array.isArray(parts.productDisplay) && parts.productDisplay.length
+    ? parts.productDisplay
+    : (Array.isArray(parts.productCodes) ? parts.productCodes : []);
   return {
     stopNumber: t ? t.label : sanitizeText(stop.stopNumber || stop.code || '', 48),
     tNumber: t ? t.n : null,
     notes,
-    productCodes: uniqueStrings(
+    productCodes: uniqueProductCodes(
       []
+        .concat(labeledCodes)
         .concat(Array.isArray(stop.productCodes) ? stop.productCodes : [])
         .concat(Array.isArray(stop.products) ? stop.products : [])
         .concat(Array.isArray(stop.tags) ? stop.tags : [])
-        .concat(labeledCodes)
-        .concat(codesFromNotes(notes)),
-      60,
-      MERGED_TAGS_MAX
+        .concat(codesFromNotes(notes))
     ),
     accessComment: parts.accessComment,
     history: parts.history,
@@ -489,7 +519,7 @@ export function composeMergedNotes(stop = {}) {
 
   const productLines = groups
     .filter((g) => g.productCodes.length)
-    .map((g) => g.stopNumber + ': ' + g.productCodes.join(', ') + (g.printedQty ? ' ' + g.printedQty : ''));
+    .map((g) => g.stopNumber + ': ' + g.productCodes.join(', ') + (g.printedQty && !g.productCodes.some((code) => /\sx\d+$/i.test(code)) ? ' ' + g.printedQty : ''));
   if (productLines.length) lines.push('Products:\n' + productLines.join('\n'));
 
   const freq = groupedLines(groups, (g) => (g.freq ? 'Freq ' + g.freq : ''));

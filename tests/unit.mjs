@@ -4042,4 +4042,99 @@ await check('editing merged notes keeps T numbers and the larger cap, and plain 
   assert.equal(hist.notes.includes('Gate code 4455'), true);
 });
 
+await check('account and other note labels match whole words and keep following prose', async () => {
+  const { partitionSourceNote } = await import('../src/accountMerge.js');
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  assert.equal(partitionSourceNote('Account is past due').remainder, 'Account is past due');
+  assert.equal(partitionSourceNote('Account is past due').accountNumber, '');
+  assert.equal(partitionSourceNote('Check with accounting').remainder, 'Check with accounting');
+  assert.equal(partitionSourceNote('Frequency of visits').remainder, 'Frequency of visits');
+  assert.equal(partitionSourceNote('Eternal flame').remainder, 'Eternal flame');
+  assert.equal(partitionSourceNote('Account 00120021. Use the back door').accountNumber, '00120021');
+  assert.equal(partitionSourceNote('Account 00120021. Use the back door').remainder, 'Use the back door');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Account is past due' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Check with accounting' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(html.includes('Account is past due'), true);
+  assert.equal(html.includes('Check with accounting'), true);
+});
+
+await check('each printed product quantity stays with its own code', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234 x2, 05678 x5' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234 x2, 05678 x5' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(html.includes('01234 x2, 05678 x5'), true);
+  assert.equal(html.includes('01234, 05678 x2'), false);
+  assert.equal(merged.notes.includes('01234 x2, 05678 x5'), true);
+});
+
+await check('Per 0 does not duplicate the following leftover', async () => {
+  const { partitionSourceNote } = await import('../src/accountMerge.js');
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  assert.equal(partitionSourceNote('Per 0. Ring bell').remainder, 'Per 0. Ring bell');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Per 0. Ring bell' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Per 0. Ring bell' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(html.split('Ring bell').length - 1, 1);
+  assert.equal(html.includes('0. Ring bell Ring bell'), false);
+});
+
+await check('balance amounts keep thousands commas', async () => {
+  const { partitionSourceNote } = await import('../src/accountMerge.js');
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml, formatBalanceLabel } = await import('../src/stopNotes.js');
+  assert.equal(partitionSourceNote('Bal $1,250.00').balance, '$1,250.00');
+  assert.equal(partitionSourceNote('Bal $1,250.00').remainder, '');
+  assert.equal(formatBalanceLabel('$1,250.00'), 'Bal $1250.00');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Bal $1,250.00' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Bal $1,250.00' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(html.includes('Bal $1250.00'), true);
+  assert.equal(html.includes('250.00') && html.includes('>$1<'), false);
+  assert.equal(html.includes('>250.00<'), false);
+});
+
+await check('a product list does not repeat the last code under Access', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234, 05678. Ring bell' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234, 05678. Ring bell' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(html.split('05678').length - 1, 2);
+  assert.equal(html.includes('Ring bell'), true);
+  const access = (html.match(/stop-note-access[\s\S]*?<\/div>/) || [''])[0];
+  assert.equal(access.includes('05678'), false);
+  assert.equal(access.includes('Ring bell'), true);
+});
+
+await check('edited merged notes keep line breaks without changing other stop notes', async () => {
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const fs = await import('node:fs');
+  const css = fs.readFileSync(new URL('../styles/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.stop-notes\.merged-plain\s*\{\s*white-space:\s*pre-line;\s*\}/);
+  const plain = structuredStopNotesHtml({
+    notes: 'Gate code 4455\nUse the side door',
+    mergedNotesPlain: true,
+    mergedNoteGroups: [{ stopNumber: 'T3' }, { stopNumber: 'T7' }]
+  }, { esc: (v) => String(v) });
+  assert.equal(plain.includes('merged-plain'), true);
+  assert.equal(plain.includes('Gate code 4455\nUse the side door'), true);
+  const other = structuredStopNotesHtml({ notes: 'Leave at desk\nRing bell' }, { esc: (v) => String(v) });
+  assert.equal(other.includes('merged-plain'), false);
+});
+
 console.log('\n' + passed + ' unit checks passed');

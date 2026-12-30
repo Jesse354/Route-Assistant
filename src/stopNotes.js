@@ -77,8 +77,13 @@ export function formatBalanceLabel(balance) {
   if (balance == null || balance === '') return '';
   const raw = String(balance).trim();
   if (!raw) return '';
-  if (/^\$/.test(raw) || /^bal/i.test(raw)) return raw.replace(/^balance\s*[:.]?\s*/i, 'Bal ').replace(/^bal\s*[:.]?\s*/i, 'Bal ');
-  const n = Number(String(raw).replace(/[^0-9.-]/g, ''));
+  if (/^\$/.test(raw) || /^bal/i.test(raw)) {
+    const labeled = raw.replace(/^balance\s*[:.]?\s*/i, 'Bal ').replace(/^bal\s*[:.]?\s*/i, 'Bal ');
+    const amount = Number(String(labeled).replace(/,/g, '').replace(/[^0-9.-]/g, ''));
+    if (Number.isFinite(amount) && /,/.test(labeled)) return 'Bal $' + amount.toFixed(2);
+    return labeled;
+  }
+  const n = Number(String(raw).replace(/,/g, '').replace(/[^0-9.-]/g, ''));
   if (!Number.isFinite(n)) return raw;
   return 'Bal $' + n.toFixed(2);
 }
@@ -361,7 +366,11 @@ function mergedStopNotesHtml(stop, groups, { escape, pastDueEnabled, threshold }
       : '');
   const productLines = sorted
     .filter((g) => Array.isArray(g && g.productCodes) && g.productCodes.length)
-    .map((g) => sanitizeText(g.stopNumber || '', 48) + ': ' + g.productCodes.map((code) => sanitizeText(code, 60)).filter(Boolean).join(', ') + (g.printedQty ? ' ' + sanitizeText(g.printedQty, 80) : ''));
+    .map((g) => {
+      const codes = g.productCodes.map((code) => sanitizeText(code, 60)).filter(Boolean);
+      const qty = g.printedQty && !codes.some((code) => /\sx\d+$/i.test(code)) ? ' ' + sanitizeText(g.printedQty, 80) : '';
+      return sanitizeText(g.stopNumber || '', 48) + ': ' + codes.join(', ') + qty;
+    });
   const freq = groupedNoteLines(sorted, (g) => (g && g.freq ? 'Freq ' + g.freq : ''));
   const eta = groupedNoteLines(sorted, (g) => (g && g.eta ? 'ETA ' + g.eta : ''));
   const products = productLines.concat(freq, eta);
@@ -436,7 +445,7 @@ export function structuredStopNotesHtml(stop, { esc, pastDueEnabled = false, thr
   if (stop && stop.mergedNotesPlain && groups.length) {
     const rawNotes = sanitizeText(stop.notes || '', 8000);
     if (!rawNotes) return '';
-    return '<div class="stop-notes" data-raw-notes="' + escape(rawNotes) + '">' + escape(rawNotes) + '</div>';
+    return '<div class="stop-notes merged-plain" data-raw-notes="' + escape(rawNotes) + '">' + escape(rawNotes) + '</div>';
   }
   if (groups.length) return mergedStopNotesHtml(stop, groups, { escape, pastDueEnabled, threshold });
   const details = parseStopNoteDetails(stop);
