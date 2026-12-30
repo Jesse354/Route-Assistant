@@ -640,6 +640,32 @@ await check('Dec 29 appended-tail bug: main leaves failed geocodes in T-number o
   assert.equal(failIds.has(last.id) && pending.slice(-failIds.size).every((s) => failIds.has(s.id)), false);
 });
 
+await check('optimize warning counts use singular and plural and omit zero counts', async () => {
+  const { optimizeWarningCounts, ROUTE_COPY } = await import('../src/routeCopy.js');
+  assert.equal(optimizeWarningCounts([]), '');
+  assert.equal(
+    optimizeWarningCounts([{ status: 'pending', needsPin: true }]),
+    '1 stop needs a pin.'
+  );
+  assert.equal(
+    optimizeWarningCounts([
+      { status: 'pending', needsPin: true },
+      { status: 'pending', needsPin: true },
+      { status: 'pending', needsPin: true },
+      { status: 'pending', timeWindowWarning: ROUTE_COPY.windowEarly }
+    ]),
+    '3 stops need a pin. 1 may miss its open hours.'
+  );
+  assert.equal(
+    optimizeWarningCounts([
+      { status: 'pending', timeWindowWarning: ROUTE_COPY.windowLate },
+      { status: 'pending', timeWindowWarning: ROUTE_COPY.windowLate }
+    ]),
+    '2 may miss their close times.'
+  );
+  assert.equal(ROUTE_COPY.optimizedOnDevice, 'Optimized on this device.');
+});
+
 await check('side-of-road and left-turn hooks stay disabled; point-address provider stays off', async () => {
   assert.equal(leftArrivalPenaltyMeters({ addressSide: 'L' }, 90), 0);
   assert.equal(unprotectedLeftPenaltyMeters({}, {}), 0);

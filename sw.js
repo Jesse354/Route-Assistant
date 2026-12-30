@@ -17,6 +17,7 @@ const APP_SHELL = [
   './src/optimize.js',
   './src/geocode.js',
   './src/routeParams.js',
+  './src/routeCopy.js',
   './src/xlsxExport.js',
   './src/aiClient.js',
   './src/manifestScan.js',

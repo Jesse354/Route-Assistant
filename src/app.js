@@ -13,6 +13,7 @@ import {
 } from './store.js';
 import { parseStopList } from './importParser.js';
 import { optimizeRoadRoute, hasCoords } from './optimize.js';
+import { ROUTE_COPY, optimizeWarningCounts } from './routeCopy.js';
 import { buildDailyCsv, buildDailyXlsxBlob, csvCell } from './xlsxExport.js';
 import { icon } from './icons.js';
 import { sanitizeText } from './crypto.js';
@@ -797,9 +798,9 @@ function stopCard(s, idx, isNext, total) {
     '<div class="stop-body">' +
       '<div class="stop-name">' + esc(formatStopDisplay(s)) +
         (s.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (isNext ? '<span class="badge next">Next</span>' : '') +
-        (hasCustomPin(s) ? '<span class="badge pin">Pin</span>' : '') + (s.needsPin ? '<span class="badge pin-needed">Pin needed</span>' : '') + pastDueBadgeHtml(s) + statusBadge(s) + '</div>' +
+        (hasCustomPin(s) ? '<span class="badge pin">Pin</span>' : '') + (s.needsPin ? '<span class="badge pin-needed">' + esc(ROUTE_COPY.pinNeededBadge) + '</span>' : '') + pastDueBadgeHtml(s) + statusBadge(s) + '</div>' +
       '<div class="stop-address">' + maps + '</div>' +
-      (s.needsPin ? '<div class="stop-meta warn-text">Could not confirm this address. Pin the stop so it stays with nearby deliveries.</div>' : '') +
+      (s.needsPin ? '<div class="stop-meta warn-text">' + esc(ROUTE_COPY.pinNeededHint) + '</div>' : '') +
       (s.timeWindowWarning ? '<div class="stop-meta warn-text">' + esc(s.timeWindowWarning) + '</div>' : '') +
       stopNotesHtml(s) +
       (tags ? '<div class="chips">' + tags + '</div>' : '') +
@@ -867,9 +868,9 @@ function renderRoute() {
   if (nextIdx >= 0) {
     const n = stops[nextIdx];
     html += '<div class="card next-card"><div class="muted small">NEXT STOP &middot; #' + (nextIdx + 1) + '</div>' +
-      '<div class="stop-name">' + esc(formatStopDisplay(n)) + (n.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (hasCustomPin(n) ? '<span class="badge pin">Pin</span>' : '') + (n.needsPin ? '<span class="badge pin-needed">Pin needed</span>' : '') + pastDueBadgeHtml(n) + '</div>' +
+      '<div class="stop-name">' + esc(formatStopDisplay(n)) + (n.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (hasCustomPin(n) ? '<span class="badge pin">Pin</span>' : '') + (n.needsPin ? '<span class="badge pin-needed">' + esc(ROUTE_COPY.pinNeededBadge) + '</span>' : '') + pastDueBadgeHtml(n) + '</div>' +
       '<div class="stop-address">' + esc(n.address) + '</div>' +
-      (n.needsPin ? '<div class="stop-meta warn-text">Could not confirm this address. Pin the stop so it stays with nearby deliveries.</div>' : '') +
+      (n.needsPin ? '<div class="stop-meta warn-text">' + esc(ROUTE_COPY.pinNeededHint) + '</div>' : '') +
       (n.timeWindowWarning ? '<div class="stop-meta warn-text">' + esc(n.timeWindowWarning) + '</div>' : '') +
       stopNotesHtml(n) +
       '<div class="stop-actions mt-10">' + navigateButtonHtml(n) +
@@ -1943,18 +1944,18 @@ async function optimizeRoute() {
       if (hasCoords(start)) st.settings.depotStart = { ...st.settings.depotStart, lat: start.lat, lng: start.lng };
       if (!st.settings.depotEnd.sameAsStart && hasCoords(end)) st.settings.depotEnd = { ...st.settings.depotEnd, lat: end.lat, lng: end.lng };
     });
-    const warnBits = Array.isArray(result.warnings) ? result.warnings.filter(Boolean) : [];
     if (result.mode === 'osrm') {
       const mins = result.durationSec ? Math.round(result.durationSec / 60) : null;
       optimizeStatus = 'Optimized by driving time' + (mins ? ' (about ' + mins + ' min)' : '') + '. Use Undo Optimize to restore the previous order.';
     } else if (result.mode === 'coords') {
-      optimizeStatus = 'Optimized by neighborhood sweep on this device. Driving-time lookup was unavailable.';
+      optimizeStatus = ROUTE_COPY.optimizedOnDevice;
     } else if (result.mode === 'street') {
       optimizeStatus = 'Grouped by street and house number. Add addresses or go online for road optimization.';
     } else {
       optimizeStatus = 'Route order is unchanged.';
     }
-    if (warnBits.length) optimizeStatus += ' ' + warnBits.slice(0, 3).join(' ');
+    const warnCounts = optimizeWarningCounts(result.stops);
+    if (warnCounts) optimizeStatus += ' ' + warnCounts;
   } catch (_) {
     optimizeStatus = 'Could not optimize right now. The current order was kept.';
   }

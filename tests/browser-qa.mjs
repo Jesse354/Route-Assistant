@@ -2327,12 +2327,21 @@ try {
     }, { timeout: 15000 });
     const pinNeeded = await p.locator('.badge.pin-needed').count();
     const pinCopy = await p.locator('body').innerText();
+    const noticeText = await p.locator('.notice').innerText();
     record('optimize flags an ungeocoded stop for the driver to pin', pinNeeded >= 1 && /Pin needed/i.test(pinCopy), 'badges=' + pinNeeded);
+    record(
+      'optimize status lists warning counts without customer names',
+      /1 stop needs a pin/i.test(noticeText) &&
+        /1 may miss its close time/i.test(noticeText) &&
+        !/Stop A|Stop B|Stop C/.test(noticeText) &&
+        /Optimized on this device/i.test(noticeText),
+      noticeText
+    );
     const warnCopy = await p.locator('.warn-text, .notice').allInnerTexts();
     const warnJoined = warnCopy.join(' | ');
     record(
       'optimize shows a time-window warning when a close time cannot be met',
-      /May arrive after this stop closes|close/i.test(warnJoined) || /CLOSE AT 1:00 AM/i.test(pinCopy),
+      /May arrive after this stop closes/i.test(warnJoined),
       warnJoined.slice(0, 180)
     );
     record('routing flag QA has zero console errors', errors.length === 0, errors.join(' | '));

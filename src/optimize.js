@@ -2,6 +2,7 @@
 // with an offline fallback (haversine cluster-then-sweep, or street clustering).
 
 import { ROUTE_PARAMS, routeParams } from './routeParams.js';
+import { timeWindowWarningText } from './routeCopy.js';
 import {
   hasCoords as geoHasCoords,
   parseAddressParts,
@@ -25,10 +26,6 @@ export function hasCoords(p) {
   return geoHasCoords(p);
 }
 
-export function distanceKm(a, b) {
-  return haversineMeters(a, b) / 1000;
-}
-
 /** Split "123 N Oak St Apt 2" into { num, street }. Units such as D-1 are stripped. */
 export function parseAddress(address) {
   const parsed = parseAddressParts(address);
@@ -45,17 +42,6 @@ export function parseAddress(address) {
       .join(' ');
   }
   return { num: parsed.num, street };
-}
-
-export function pathLengthKm(points, start, end) {
-  let total = 0;
-  let prev = hasCoords(start) ? start : null;
-  for (const p of points) {
-    if (prev && hasCoords(p)) total += distanceKm(prev, p);
-    if (hasCoords(p)) prev = p;
-  }
-  if (prev && hasCoords(end)) total += distanceKm(prev, end);
-  return total;
 }
 
 function sleep(ms, signal) {
@@ -878,11 +864,9 @@ function repairTimeWindows(stops, start, durationFn, opts, params) {
       order[i].timeWindowWarning = '';
       continue;
     }
-    const label = v.type === 'late'
-      ? 'May arrive after this stop closes'
-      : (v.type === 'early' ? 'May arrive before this stop opens' : 'May arrive during a closed lunch window');
+    const label = timeWindowWarningText(v.type);
     order[i].timeWindowWarning = label;
-    warnings.push(label + ': ' + (order[i].name || order[i].customerName || order[i].address || 'stop'));
+    warnings.push(label);
   }
   return { stops: order, warnings, arrivals: arrivalsOf(order) };
 }
@@ -985,7 +969,7 @@ export function planPendingRoute(pendingStops, start, end, opts = {}) {
     return {
       stops: ordered,
       mode: mapped.length ? 'coords' : 'street',
-      warnings: unmapped.map((s) => 'Pin needed: ' + (s.name || s.address || 'stop')),
+      warnings: unmapped.length ? ['pin'] : [],
       clusters: [],
       distanceMeters: null
     };
@@ -1044,7 +1028,7 @@ export function planPendingRoute(pendingStops, start, end, opts = {}) {
   }
   if (hasCoords(prev) && hasCoords(end)) distanceMeters += metersBetween(prev, end, distanceMatrix, indexOf, pairDistance);
 
-  const warnings = repaired.warnings.concat(placed.flagged.map((s) => 'Pin needed: ' + (s.name || s.customerName || s.address || 'stop')));
+  const warnings = repaired.warnings.concat(placed.flagged.length ? ['pin'] : []);
   return {
     stops: repaired.stops,
     mode: (opts.distanceMatrix || opts.pairDistance) ? 'osrm' : 'coords',
@@ -1054,61 +1038,6 @@ export function planPendingRoute(pendingStops, start, end, opts = {}) {
     distanceMeters: Math.round(distanceMeters),
     arrivals: repaired.arrivals
   };
-}
-
-/** Nearest-neighbor tour + 2-opt. Kept for callers; pending optimization uses cluster-then-sweep. */
-export function nearestNeighbor(stops, start, end) {
-  const withC = stops.filter(hasCoords);
-  const without = stops.filter((s) => !hasCoords(s));
-  const remaining = withC.slice();
-  const route = [];
-  let cur = hasCoords(start) ? start : null;
-  if (!cur && remaining.length) {
-    const c = {
-      lat: remaining.reduce((a, s) => a + s.lat, 0) / remaining.length,
-      lng: remaining.reduce((a, s) => a + s.lng, 0) / remaining.length
-    };
-    remaining.sort((a, b) => distanceKm(c, b) - distanceKm(c, a));
-    route.push(remaining.shift());
-    cur = route[0];
-  }
-  while (remaining.length) {
-    let best = 0;
-    let bestD = Infinity;
-    for (let i = 0; i < remaining.length; i++) {
-      const d = distanceKm(cur, remaining[i]);
-      if (d < bestD) { bestD = d; best = i; }
-    }
-    const next = remaining.splice(best, 1)[0];
-    route.push(next);
-    cur = next;
-  }
-  let ordered = twoOpt(route, start, end);
-  if (hasCoords(end) && !hasCoords(start)) {
-    const rev = ordered.slice().reverse();
-    if (pathLengthKm(rev, start, end) < pathLengthKm(ordered, start, end)) ordered = rev;
-  }
-  const clusteredWithout = without.length ? without.map((s) => ({ ...s, needsPin: true })) : without;
-  return ordered.concat(clusteredWithout);
-}
-
-export function twoOpt(route, start, end) {
-  let best = route.slice();
-  if (best.length < 4) return best;
-  let bestLen = pathLengthKm(best, start, end);
-  let improved = true;
-  let guard = 0;
-  while (improved && guard++ < 50) {
-    improved = false;
-    for (let i = 0; i < best.length - 1; i++) {
-      for (let k = i + 1; k < best.length; k++) {
-        const cand = best.slice(0, i).concat(best.slice(i, k + 1).reverse(), best.slice(k + 1));
-        const len = pathLengthKm(cand, start, end);
-        if (len + 1e-9 < bestLen) { best = cand; bestLen = len; improved = true; }
-      }
-    }
-  }
-  return best;
 }
 
 export function clusterByStreet(stops) {
