@@ -3770,8 +3770,9 @@ await check('review fixes keep non-Culligan five-digit accounts and preserve lon
     { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: remainNote }
   ], { clientPreset: 'culligan' })[0];
   const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) });
-  assert.equal(html.includes(accessTail), true);
-  assert.equal(html.includes(remainTail), true);
+  const visible = html.replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(visible.split(accessTail).length - 1, 1);
+  assert.equal(visible.split(remainTail).length - 1, 1);
   assert.equal(html.includes('close at 2pm'), true);
   assert.equal(merged.notes.includes(accessTail), true);
   assert.equal(merged.notes.includes(remainTail), true);
@@ -3852,6 +3853,60 @@ await check('acceptance M14 M24 three stops different pages T0 and import count'
   assert.equal(merged[0].notes.includes('01234'), true);
   const generic = finalizeClientManifestStops(prepared, { clientName: 'Sample Client' });
   assert.equal(generic.length, 3);
+});
+
+await check('merged sample card partitions each source span once and keeps only the highest Per', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk. Products: 5G-WTR, SALT-50. Per: 1. History: last 2x water. leftover T3 dock. close at 3pm on Monday' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk. Products: 5G-WTR. Per: 3. History: last 2x water. leftover T7 bell. close at 2pm' }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v), pastDueEnabled: true, threshold: 2 });
+  const text = html
+    .replace(/<br>/g, '\n')
+    .replace(/<span class="stop-note-label">([^<]*)<\/span>/g, (_, label) => '\n' + label.toUpperCase() + '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\n+/g, '\n')
+    .trim();
+  assert.equal(text, [
+    'ACCESS',
+    'Front desk.',
+    'ACCOUNT',
+    'Acct 00120021',
+    'BILLING',
+    'Per 3',
+    'PRODUCTS',
+    'T3: 5G-WTR, SALT-50',
+    'T7: 5G-WTR',
+    'HISTORY',
+    'last 2x water',
+    'T3: leftover T3 dock. close at 3pm on Monday',
+    'T7: leftover T7 bell. close at 2pm'
+  ].join('\n'));
+  const once = (hay, needle) => hay.split(needle).length - 1;
+  for (const word of ['Front desk.', '5G-WTR', 'SALT-50', 'last 2x water', 'leftover T3 dock', 'leftover T7 bell', 'close at 2pm']) {
+    assert.equal(once(text, word), word === '5G-WTR' ? 2 : 1, word);
+  }
+  assert.equal(text.includes('Per: 1'), false);
+  assert.equal(text.includes('Access:'), false);
+  assert.equal(text.includes('Products:'), false);
+  assert.equal(merged.mergedNoteGroups[0].notes.includes('Per: 1'), true);
+  assert.equal(merged.notes.includes('Per: 1'), false);
+  assert.equal(merged.notes.includes('Per 3'), true);
+  const { composeImportedNotes } = await import('../src/stopNotes.js');
+  const imported = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: composeImportedNotes('Access: Front desk. Products: 5G-WTR, SALT-50. Per: 1. History: last 2x water. leftover T3 dock. close at 3pm on Monday', { accountNumber: '00120021' }) },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: composeImportedNotes('Access: Front desk. Products: 5G-WTR. Per: 3. History: last 2x water. leftover T7 bell. close at 2pm', { accountNumber: '00120021' }) }
+  ], { clientPreset: 'culligan' })[0];
+  const importedHtml = structuredStopNotesHtml(imported, { esc: (v) => String(v), pastDueEnabled: true, threshold: 2 });
+  const importedText = importedHtml
+    .replace(/<br>/g, '\n')
+    .replace(/<span class="stop-note-label">([^<]*)<\/span>/g, (_, label) => '\n' + label.toUpperCase() + '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\n+/g, '\n')
+    .trim();
+  assert.equal(importedText, text);
 });
 
 console.log('\n' + passed + ' unit checks passed');

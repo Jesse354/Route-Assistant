@@ -172,17 +172,113 @@ function periodOf(stop) {
 }
 
 const PRODUCT_CODE_RE = /\b(?:\d[A-Z0-9]{0,6}-[A-Z0-9]{1,8}|[A-Z]{2,8}-\d{1,4}|\dG-[A-Z]{2,6})\b/g;
-const PRODUCT_LABEL_RE = /\b(?:products?|codes?|items?)\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9 ,+/_-]{0,80})/i;
+const PRODUCT_LABEL_RE = /\b(?:products|codes|items)\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9 ,+/_-]{0,80})/i;
 const WINDOW_SNIPPET_RE = /\b(?:opens?\s+at\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|closes?\s+at\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?(?:\s+on\s+[a-z]+)?|close\s+at\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|lunch\s+\d{1,2}(?::\d{2})?\s*[-–]\s*\d{1,2}(?::\d{2})?)/ig;
 
 function keepNoteText(text) {
   return sanitizeText(text || '', SOURCE_NOTES_MAX);
 }
 
+const NOTE_FIELD_LABELS = [
+  { key: 'accessComment', re: /\b(?:access(?:\s+comment)?|access\s+notes?|instructions?)\s*[:\-]\s*/gi },
+  { key: 'productText', re: /\b(?:products|codes|items)\s*[:\-]\s*/gi },
+  { key: 'periodText', re: /\b(?:per(?:iod)?)\s*[:.#]?\s*/gi },
+  { key: 'history', re: /\b(?:history|last(?:\s+del(?:ivery)?)?)\s*[:\-]\s*/gi },
+  { key: 'accountNumber', re: /\b(?:acct|account)\s*(?:#|no\.?|number)?\s*[:#]?\s*(?=\d)/gi },
+  { key: 'phone', re: /\b(?:phone|tel(?:ephone)?|mobile|cell)\s*[:.#]\s*/gi },
+  { key: 'balance', re: /\b(?:bal(?:ance)?)\s*[:.]\s*/gi },
+  { key: 'freq', re: /\bfreq(?:uency)?\s*[:.]?\s*/gi },
+  { key: 'eta', re: /\beta\s*[:.]?\s*/gi }
+];
+
+function findNoteLabels(notes) {
+  const hits = [];
+  for (const field of NOTE_FIELD_LABELS) {
+    const re = new RegExp(field.re.source, 'gi');
+    let match;
+    while ((match = re.exec(notes))) {
+      hits.push({ key: field.key, start: match.index, end: match.index + match[0].length });
+    }
+  }
+  hits.sort((a, b) => a.start - b.start || b.end - a.end);
+  const kept = [];
+  for (const hit of hits) {
+    if (kept.some((prev) => hit.start < prev.end)) continue;
+    kept.push(hit);
+  }
+  return kept;
+}
+
+function cleanFieldValue(text) {
+  return keepNoteText(String(text || '').replace(/^[\s,;|]+|[\s,;|]+$/g, '').trim());
+}
+
+export function partitionSourceNote(notes) {
+  const text = keepNoteText(notes);
+  const fields = {
+    accessComment: '',
+    productText: '',
+    history: '',
+    remainder: '',
+    freq: '',
+    eta: '',
+    phone: '',
+    balance: '',
+    accountNumber: '',
+    period: null
+  };
+  if (!text) return fields;
+  const labels = findNoteLabels(text);
+  const leftovers = [];
+  if (!labels.length) {
+    fields.remainder = text;
+    return fields;
+  }
+  if (labels[0].start > 0) leftovers.push(cleanFieldValue(text.slice(0, labels[0].start)));
+  labels.forEach((label, index) => {
+    const stop = index + 1 < labels.length ? labels[index + 1].start : text.length;
+    let value = cleanFieldValue(text.slice(label.end, stop));
+    if (label.key === 'periodText') {
+      const n = parsePeriodValue(String(value || '').replace(/[.]+$/g, ''));
+      if (n != null) fields.period = n;
+      else if (value) leftovers.push(value);
+      return;
+    }
+    if (label.key === 'history') {
+      const split = value.match(/^(.*?[.!?])\s+(.+)$/);
+      if (split) {
+        fields.history = cleanFieldValue(split[1]).replace(/[.]+$/g, '');
+        leftovers.push(cleanFieldValue(split[2]));
+      } else {
+        fields.history = value.replace(/[.]+$/g, '');
+      }
+      return;
+    }
+    if (label.key === 'productText') {
+      fields.productText = value;
+      const tokens = value.split(/[,/]| and /i).map((item) => item.trim()).filter(Boolean);
+      const leftoverBits = [];
+      for (const token of tokens) {
+        const code = token.replace(/[.]+$/g, '');
+        if (/^[A-Za-z0-9][A-Za-z0-9+_-]{0,15}$/.test(code)) continue;
+        const rest = token.replace(/^[A-Za-z0-9][A-Za-z0-9+_-]{0,15}\.?\s*/, '').trim();
+        leftoverBits.push(rest || token);
+      }
+      if (leftoverBits.length) leftovers.push(cleanFieldValue(leftoverBits.join(' ')));
+      return;
+    }
+    if (!fields[label.key]) fields[label.key] = value;
+    else if (value) leftovers.push(value);
+  });
+  fields.remainder = leftovers.filter(Boolean).join(' ');
+  if (fields.accountNumber && fields.remainder) fields.remainder = fields.remainder.replace(/[.]+$/g, '');
+  return fields;
+}
+
 function codesFromNotes(notes) {
   const text = String(notes || '');
   const labeled = text.match(PRODUCT_LABEL_RE);
-  const fromLabel = labeled ? labeled[1].split(/[,/]| and /i).map((s) => s.trim()).filter(Boolean) : [];
+  const fromLabel = labeled ? labeled[1].split(/[,/]| and /i).map((s) => s.trim().replace(/[.]+$/g, '')).filter(Boolean) : [];
   const hits = text.match(PRODUCT_CODE_RE) || [];
   return uniqueStrings(fromLabel.concat(hits), 60, MERGED_TAGS_MAX);
 }
@@ -191,60 +287,36 @@ function windowSnippets(notes) {
   return uniqueStrings((String(notes || '').match(WINDOW_SNIPPET_RE) || []).map((item) => item.replace(/[.,;:]+$/g, '')), 80, 8);
 }
 
-function visibleNoteText(parts) {
-  return parts.map((part) => String(part || '')).join(' ').toLowerCase();
-}
-
-function leftoverOf(details, notes) {
-  const original = keepNoteText(notes);
-  if (!original) return '';
-  const shown = visibleNoteText([
-    details && details.accessComment,
-    details && details.history,
-    details && details.remainder
-  ]);
-  const words = original.split(/\s+/).filter((word) => word.replace(/[^A-Za-z0-9]/g, '').length >= 4);
-  const missing = words.some((word) => !shown.includes(word.toLowerCase().replace(/[^a-z0-9]/g, '')) && !shown.includes(word.toLowerCase()));
-  if (missing || !shown.trim()) return original;
-  const remainder = keepNoteText(details && details.remainder || '');
-  if (remainder) return remainder;
-  return '';
-}
-
 export function noteGroupFromStop(stop = {}) {
   const notes = sanitizeText(stop.notes || '', SOURCE_NOTES_MAX);
-  const details = parseStopNoteDetails({
-    notes,
-    tags: stop.tags,
-    accountNumber: stop.accountNumber || stop.account,
-    phone: stop.phone,
-    billingPeriod: stop.billingPeriod != null ? stop.billingPeriod : stop.per,
-    per: stop.per,
-    balance: stop.balance,
-    freq: stop.freq,
-    eta: stop.eta
-  });
+  const parts = partitionSourceNote(notes);
   const t = culliganPositiveT(stop.stopNumber || stop.code);
-  const cleaned = {
-    ...details,
-    accessComment: keepNoteText(details.accessComment),
-    history: keepNoteText(details.history),
-    remainder: keepNoteText(details.remainder)
-  };
+  const labeledCodes = parts.productText
+    ? parts.productText.split(/[,/]| and /i).map((item) => item.trim().replace(/[.]+$/g, '')).filter((item) => /^[A-Za-z0-9][A-Za-z0-9+_-]{0,15}$/.test(item))
+    : [];
   return {
     stopNumber: t ? t.label : sanitizeText(stop.stopNumber || stop.code || '', 48),
     tNumber: t ? t.n : null,
     notes,
-    productCodes: uniqueStrings(productCodesOf(stop).concat(codesFromNotes(notes)), 60, MERGED_TAGS_MAX),
-    accessComment: cleaned.accessComment,
-    history: cleaned.history,
-    remainder: leftoverOf(cleaned, notes),
-    freq: sanitizeText(details.freq || '', 24),
-    eta: sanitizeText(details.eta || '', 24),
-    period: periodOf(stop),
-    phone: sanitizeText(details.phone || stop.phone || '', 32),
-    balance: sanitizeText(details.balance || stop.balance || '', 24),
-    accountNumber: sanitizeText(asAccount(stop.accountNumber || details.accountNumber || ''), 40),
+    productCodes: uniqueStrings(
+      []
+        .concat(Array.isArray(stop.productCodes) ? stop.productCodes : [])
+        .concat(Array.isArray(stop.products) ? stop.products : [])
+        .concat(Array.isArray(stop.tags) ? stop.tags : [])
+        .concat(labeledCodes)
+        .concat(codesFromNotes(notes)),
+      60,
+      MERGED_TAGS_MAX
+    ),
+    accessComment: parts.accessComment,
+    history: parts.history,
+    remainder: parts.remainder,
+    freq: sanitizeText(parts.freq || stop.freq || '', 24),
+    eta: sanitizeText(parts.eta || stop.eta || '', 24),
+    period: periodOf(stop) != null ? periodOf(stop) : parts.period,
+    phone: sanitizeText(parts.phone || stop.phone || '', 32),
+    balance: sanitizeText(parts.balance || stop.balance || '', 24),
+    accountNumber: sanitizeText(asAccount(stop.accountNumber || parts.accountNumber || ''), 40),
     address: sanitizeText(stop.address || '', 240),
     customerName: sanitizeText(stop.customerName || stop.name || '', 160),
     tags: uniqueStrings([].concat(stop.tags || [], stop.products || [], stop.productCodes || []), 60, MERGED_TAGS_MAX),
@@ -370,13 +442,6 @@ export function composeMergedNotes(stop = {}) {
     const first = leftovers[0].value;
     if (leftovers.every((row) => sameText(row.value, first))) lines.push(first);
     else leftovers.forEach((row) => lines.push(row.stopNumber + ': ' + row.value));
-  }
-
-  for (const group of groups) {
-    for (const snippet of windowSnippets(group.notes)) {
-      const blob = lines.join('\n').toLowerCase();
-      if (!blob.includes(snippet.toLowerCase())) lines.push(group.stopNumber + ': ' + snippet);
-    }
   }
 
   return sanitizeText(lines.filter(Boolean).join('\n'), MERGED_NOTES_MAX);

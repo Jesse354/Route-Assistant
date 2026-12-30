@@ -2619,12 +2619,17 @@ try {
       'Culligan import merges same-account T3 and T7 into one rendered card',
       (await cards.count()) === 3 &&
         mergedText.includes('T3') &&
+        mergedText.includes('Front desk.') &&
         mergedText.includes('T3: 5G-WTR, SALT-50') &&
         mergedText.includes('T7: 5G-WTR') &&
         mergedText.includes('Per 3') &&
+        mergedText.includes('last 2x water') &&
         mergedText.includes('leftover T3 dock') &&
         mergedText.includes('leftover T7 bell') &&
-        mergedText.includes('00120021'),
+        mergedText.includes('00120021') &&
+        !mergedText.includes('Per: 1') &&
+        !mergedText.includes('Access:') &&
+        mergedText.split('Front desk.').length === 2,
       mergedText.slice(0, 320)
     );
     const chainText = await p.locator('#app-view').innerText();
