@@ -1384,9 +1384,15 @@ try {
   const uploadCapture = await page.getAttribute('#manifest-upload-input', 'capture');
   const fallbackCapture = await page.getAttribute('#manifest-camera-fallback', 'capture');
   const fallbackAccept = await page.getAttribute('#manifest-camera-fallback', 'accept');
+  const uploadAccept = await page.getAttribute('#manifest-upload-input', 'accept');
   record(
     'Take Photo and Upload Photo are separate actions',
-    takePhoto.includes('Take Photo') && uploadPhoto.includes('Upload Photo') && uploadCapture == null && fallbackCapture === 'environment' && fallbackAccept === 'image/*'
+    takePhoto.includes('Take Photo') && uploadPhoto.includes('Upload Photo') && uploadCapture == null && fallbackCapture === 'environment' && /jpe?g/i.test(fallbackAccept || '') && !/image\/\*/.test(fallbackAccept || '')
+  );
+  record(
+    'manifest picker accepts JPG, PNG, and WebP',
+    /jpe?g/i.test(uploadAccept || '') && /png/i.test(uploadAccept || '') && /webp/i.test(uploadAccept || '') && !/heic|heif|image\/\*/i.test(uploadAccept || ''),
+    uploadAccept
   );
 
   await page.evaluate(async () => {
@@ -1626,7 +1632,9 @@ try {
   await page.waitForFunction(() => /Page 1 of 3 done/.test(document.body.innerText) && /Scanning page 2 of 3/.test(document.body.innerText), { timeout: 8000 });
   const secondProgress = await page.locator('body').innerText();
   await scanStarted;
-  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 20000 });
+  await page.waitForSelector('#scan-review', { timeout: 20000 });
+  await page.click('[data-action="import-scanned-stops"]');
+  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 8000 });
   const mergedCopy = await page.locator('#app-view').innerText();
   const posted = scanMock.calls[0] && scanMock.calls[0].imageDataUrl;
   const compressed = posted ? await page.evaluate(async (dataUrl) => {
@@ -1669,7 +1677,7 @@ try {
   const stopsAfterPartial = await page.locator('.stop').count();
   record(
     'a failed page keeps earlier extracted stops and names the failed page',
-    /Page 1/.test(failCopy) && /Scanned/.test(failCopy) && /Page 2 of 2 failed/.test(failCopy) && /timed out/i.test(failCopy) && /Retry failed page/.test(failCopy) && /Import 1 scanned stop/.test(failCopy) && stopsAfterPartial === 10,
+    /Page 1/.test(failCopy) && /Scanned/.test(failCopy) && /Page 2 of 2 failed/.test(failCopy) && /timed out/i.test(failCopy) && /Retry failed page/.test(failCopy) && /Import scanned stops/.test(failCopy) && stopsAfterPartial === 10,
     failCopy + ' | stops=' + stopsAfterPartial
   );
   record(
@@ -1681,7 +1689,9 @@ try {
 
   scanMock.failPages = new Set();
   await page.click('[data-action="retry-scan"]');
-  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 20000 });
+  await page.waitForSelector('#scan-review', { timeout: 20000 });
+  await page.click('[data-action="import-scanned-stops"]');
+  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 8000 });
   const afterRetry = await page.locator('#app-view').innerText();
   record(
     'retrying the failed page imports merged stops without dropping the successful page',
@@ -1704,7 +1714,7 @@ try {
   const afterRemoveCopy = await page.locator('.sheet').innerText();
   record(
     'removing a failed page after partial success keeps the Import scanned stops button',
-    /Import 1 scanned stop/.test(afterRemoveCopy) &&
+    /Import scanned stops/.test(afterRemoveCopy) &&
       (await page.locator('[data-action="import-scanned-stops"]').count()) === 1 &&
       (await page.locator('[data-action="retry-scan"]').count()) === 0 &&
       (await page.locator('.scan-page').count()) === 1,
@@ -1745,6 +1755,189 @@ try {
 
   const overflowScan = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
   record('multi-page scanner layout has zero horizontal overflow', overflowScan);
+
+  scanMock.calls = [];
+  scanMock.successes = 0;
+  scanMock.failPages = new Set();
+  scanMock.stopsForSuccess = () => ([
+    { stopNumber: '00128456', accountNumber: '', customerName: 'Acme Bottling', address: '123 Sample St', notes: '', products: [] },
+    { stopNumber: 'T14', accountNumber: '00120002', customerName: 'Sample Cafe', address: '9 Sample Ave', notes: '', products: [] }
+  ]);
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const accountChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await accountChooser).setFiles([page1]);
+  await page.click('[data-action="scan-manifest-pages"]');
+  await page.waitForSelector('#scan-review', { timeout: 20000 });
+  const reviewAccount = await page.inputValue('[data-review-account="0"]');
+  const reviewStop = await page.inputValue('[data-review-stop="0"]');
+  const reviewAccount2 = await page.inputValue('[data-review-account="1"]');
+  record(
+    'scan review maps leading-zero account numbers and leaves Stop Number blank without a route code',
+    reviewAccount === '00128456' && reviewStop === '' && reviewAccount2 === '00120002',
+    reviewAccount + ' / ' + reviewStop + ' / ' + reviewAccount2
+  );
+  await page.fill('[data-review-account="0"]', '00128456');
+  await page.click('[data-action="import-scanned-stops"]');
+  await page.waitForFunction(() => !document.querySelector('#sheet-root').innerHTML, { timeout: 8000 });
+  if (await page.locator('#past-due-review-modal').count()) {
+    await page.click('[data-action="past-due-done"]');
+  }
+  const importedText = await page.locator('#app-view').innerText();
+  record('imported scanned stop keeps Account # 00128456', importedText.includes('Acme Bottling') && importedText.includes('00128456'));
+
+  const searchBox = page.locator('#today-search');
+  record('Today search is a full-width search field', (await searchBox.count()) === 1 && (await searchBox.getAttribute('type')) === 'search');
+  await searchBox.fill('128456');
+  await page.waitForTimeout(150);
+  const searchHit = await page.locator('#app-view').innerText();
+  record('searching 128456 finds account 00128456', searchHit.includes('Acme Bottling') && (await page.locator('#stop-detail').count()) === 1);
+  if (await page.locator('#stop-detail [data-action="close-sheet"]').count()) {
+    await page.click('#stop-detail [data-action="close-sheet"]');
+  }
+  await page.fill('#today-search', 'zzzz-no-match');
+  await page.waitForSelector('#today-search-empty');
+  const emptySearch = await page.locator('#today-search-empty').innerText();
+  record('unmatched search shows empty state without an in-card Clear button', emptySearch.includes('No stops today match') && (await page.locator('#today-search-empty [data-action="clear-today-search"]').count()) === 0);
+  await page.locator('.today-search [data-action="clear-today-search"]').click();
+  await page.waitForSelector('#today-search-empty', { state: 'detached', timeout: 8000 });
+  record('Clear restores the full Today list', (await page.locator('.stop').count()) > 1 && (await page.inputValue('#today-search')) === '');
+
+  await page.locator('.next-card [data-action="complete"]').click();
+  await page.waitForSelector('[data-action="save-complete"]');
+  await page.click('[data-action="save-complete"]');
+  await page.waitForSelector('[data-action="save-complete"]', { state: 'detached' });
+  record(
+    'Complete with 0 pieces saves Delivered the same way as main',
+    (await page.locator('#zero-piece-prompt').count()) === 0 && (await page.locator('.badge.done').count()) > 0
+  );
+
+  async function pngFile(name, width, height, label) {
+    const dataUrl = await page.evaluate(async ({ width, height, label }) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+      ctx.fillStyle = '#111111';
+      ctx.font = '28px sans-serif';
+      ctx.fillText(label, 20, 40);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      return await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(blob);
+      });
+    }, { width, height, label });
+    return {
+      name,
+      mimeType: 'image/png',
+      buffer: Buffer.from(dataUrl.split(',')[1], 'base64')
+    };
+  }
+
+  const pngPage = await pngFile('manifest-page-2.png', 800, 600, 'PAGE PNG');
+  scanMock.calls = [];
+  scanMock.successes = 0;
+  scanMock.failPages = new Set();
+  scanMock.stopsForSuccess = (n) => (n === 1
+    ? [{ stopNumber: 'T3', accountNumber: '00120003', customerName: 'Sample Library', address: '75 Sample St', notes: '', products: [] }]
+    : [{ stopNumber: 'T4', accountNumber: '00120004', customerName: 'Sample Gym', address: '330 Sample St', notes: '', products: [] }]);
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const mixedChooser = page.waitForEvent('filechooser', { timeout: 8000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await mixedChooser).setFiles([page1, pngPage]);
+  await page.waitForFunction(() => document.querySelectorAll('.scan-page').length === 2);
+  record('mixed JPG and PNG pages can be queued together', (await page.locator('.scan-page').count()) === 2);
+  await page.click('[data-action="scan-manifest-pages"]');
+  await page.waitForSelector('#scan-review', { timeout: 25000 });
+  const mixedPosted = scanMock.calls.every((call) => String(call.imageDataUrl || '').startsWith('data:image/jpeg'));
+  record('JPG and PNG pages are both transcoded to JPEG before upload', scanMock.calls.length === 2 && mixedPosted, JSON.stringify(scanMock.calls.map((c) => String(c.imageDataUrl || '').slice(0, 23))));
+  await page.click('[data-action="close-sheet"]');
+
+  const badHeic = { name: 'page.HEIC', mimeType: '', buffer: Buffer.from('not-a-supported-photo') };
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const heicChooser = page.waitForEvent('filechooser', { timeout: 8000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await heicChooser).setFiles([badHeic]);
+  await page.waitForSelector('.sheet [role="alert"]');
+  const heicCopy = await page.locator('.sheet').innerText();
+  record(
+    'picking a HEIC file fails fast with the JPG/PNG/WebP choose message',
+    heicCopy.includes('Choose a JPG, PNG, or WebP photo.') && (await page.locator('.scan-page').count()) === 0,
+    heicCopy.slice(0, 240)
+  );
+  await page.click('[data-action="close-sheet"]');
+
+  const badJpg = { name: 'broken.jpg', mimeType: 'image/jpeg', buffer: Buffer.from('not-a-jpeg-file') };
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const badChooser = page.waitForEvent('filechooser', { timeout: 8000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await badChooser).setFiles([page1, badJpg]);
+  await page.click('[data-action="scan-manifest-pages"]');
+  await page.waitForSelector('[data-action="retry-scan"]', { timeout: 20000 });
+  const badCopy = await page.locator('.sheet').innerText();
+  record(
+    'an unreadable photo fails with a plain error and does not block the other page',
+    badCopy.includes('Couldn\'t read this photo. Try retaking it, or upload a JPG or PNG.') && /Scanned|Page 1/i.test(badCopy),
+    badCopy.slice(0, 240)
+  );
+  await page.click('[data-action="close-sheet"]');
+
+  scanMock.calls = [];
+  scanMock.successes = 0;
+  scanMock.failPages = new Set();
+  scanMock.stopsForSuccess = () => ([
+    { stopNumber: 'T0', accountNumber: '00120010', customerName: 'Skip Stop', address: '1 Sample St', notes: 'Per: 4', products: [] },
+    { stopNumber: 'T', accountNumber: '00120011', customerName: 'Bare Stop', address: '2 Sample St', notes: 'Per: 5', products: [] },
+    { stopNumber: 'T11', accountNumber: '00120012', customerName: 'Acme Bottling', address: '123 Sample St', notes: 'Per: 0', products: [] },
+    { stopNumber: 'T12', accountNumber: '00120013', customerName: 'Sample Cafe', address: '9 Sample Ave', per: 2, products: [] },
+    { stopNumber: 'T13', accountNumber: '00120014', customerName: 'Sample Library', address: '75 Sample St', notes: 'PER:2', products: [] },
+    { stopNumber: 'T14', accountNumber: '00120015', customerName: 'Sample Gym', address: '330 Sample St', notes: 'Per 3', products: [] },
+    { stopNumber: 'T15', accountNumber: '00120016', customerName: 'Sample Depot', address: '1 Sample Rd', notes: 'Side door', products: [] }
+  ]);
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const pastDueChooser = page.waitForEvent('filechooser', { timeout: 8000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await pastDueChooser).setFiles([page1]);
+  await page.click('[data-action="scan-manifest-pages"]');
+  await page.waitForSelector('#scan-review', { timeout: 20000 });
+  const reviewCopy = await page.locator('#scan-review').innerText();
+  record(
+    'Culligan scan review silently drops T0 and bare T rows',
+    !reviewCopy.includes('Skip Stop') && !reviewCopy.includes('Bare Stop') && reviewCopy.includes('Sample Cafe') && !/excluded/i.test(reviewCopy),
+    reviewCopy.slice(0, 240)
+  );
+  await page.click('[data-action="import-scanned-stops"]');
+  await page.waitForSelector('#past-due-review-modal', { timeout: 8000 });
+  const scanPastDue = await page.locator('#past-due-review-modal').innerText();
+  const scanPastDueRows = await page.locator('.past-due-row').count();
+  record(
+    'one scan past-due sheet lists every Per >= 2 stop and drops none',
+    (await page.locator('#past-due-review-modal').count()) === 1 &&
+      scanPastDueRows === 3 &&
+      scanPastDue.includes('00120013') &&
+      scanPastDue.includes('00120014') &&
+      scanPastDue.includes('00120015') &&
+      !scanPastDue.includes('00120012') &&
+      !scanPastDue.includes('00120016') &&
+      !scanPastDue.includes('Skip Stop') &&
+      !scanPastDue.includes('Bare Stop'),
+    scanPastDue.slice(0, 260)
+  );
+  await page.click('[data-action="past-due-done"]');
+  await page.waitForSelector('#past-due-review-modal', { state: 'detached' });
+  const afterScanImport = await page.locator('#app-view').innerText();
+  record(
+    'T0 and bare T scan rows stay off the Today list with no exclusion notice',
+    !afterScanImport.includes('Skip Stop') && !afterScanImport.includes('Bare Stop') && afterScanImport.includes('Sample Cafe') && !/excluded/i.test(afterScanImport)
+  );
 
   await page.unroute('https://route-assistant.curtis-jesse22.workers.dev/**');
 
@@ -1851,9 +2044,12 @@ try {
   }
   await page.click('[data-action="admin-unlock-open"]');
   await page.waitForSelector('#admin-unlock-form');
+  const adminLockCopy = await page.locator('#auth-root').innerText();
+  if (/Try again in \d+s/.test(adminLockCopy)) await page.waitForTimeout(6000);
   await page.fill('#admin-target', 'fedex-driver');
   await page.fill('#admin-username', 'fedexqa');
   await page.fill('#admin-pass', 'fedex-qa-pass');
+  await page.waitForTimeout(200);
   if ((await page.inputValue('#admin-username')) !== 'fedexqa') await page.fill('#admin-username', 'fedexqa');
   await page.click('[data-action="admin-clear-lockout"]');
   try {
@@ -2132,6 +2328,25 @@ try {
         genericNotes.includes('leave at back door') === false,
       genericNotes.slice(0, 220)
     );
+    await p.click('[data-tab="settings"]');
+    await p.fill('#client-name', 'Culligan');
+    await p.click('[data-action="save-profile"]');
+    await p.click('[data-tab="route"]');
+    await importCsv(p, [
+      'Stop,Customer,Address,Notes',
+      'T0,Skip Stop,1 Sample St,"Per: 4"',
+      'T10,Acme Bottling,123 Sample St,"Per: 2"',
+      'T20,Sample Cafe,9 Sample Ave,"Per: 3"'
+    ].join('\n'));
+    await p.waitForSelector('.stop');
+    const renamedToday = await p.locator('#app-view').innerText();
+    record(
+      'generic profile renamed to Culligan does not drop T0 or open past-due review',
+      renamedToday.includes('Skip Stop') &&
+        renamedToday.includes('Acme Bottling') &&
+        (await p.locator('#past-due-review-modal').count()) === 0,
+      renamedToday.slice(0, 220)
+    );
     record('generic past-due QA has zero console errors', errors.length === 0, errors.join(' | '));
     await ctx.close();
   }
@@ -2156,6 +2371,33 @@ try {
       culliganSettings.slice(0, 180)
     );
     await p.click('[data-tab="route"]');
+    await importCsv(p, [
+      'Stop,Customer,Address,Account #,Notes',
+      'T1,Oak St Bakery,120 Oak St,99001001,"Per 1"',
+      'T2,Pine Dental Clinic,410 Pine Ave,99001002,"Per 2"',
+      'T3,Maple Street Library,75 Maple St,99001003,"Per 3"',
+      'T4,Cedar Park Cafe,902 Cedar Rd,99001004,"Per 4"',
+      'T5,Sample Depot,1 Sample Rd,99001005,"Side door"',
+      'T0,Skip Stop,2 Sample St,99001009,"Per 6"',
+      'T,Bare Stop,3 Sample St,99001008,"Per 7"'
+    ].join('\n'));
+    await p.waitForSelector('#past-due-review-modal');
+    const mixedModal = await p.locator('#past-due-review-modal').innerText();
+    record(
+      'one Culligan import past-due sheet lists every Per >= 2 stop and drops none',
+      (await p.locator('#past-due-review-modal').count()) === 1 &&
+        (await p.locator('.past-due-row').count()) === 3 &&
+        mixedModal.includes('99001002') &&
+        mixedModal.includes('99001003') &&
+        mixedModal.includes('99001004') &&
+        !mixedModal.includes('99001001') &&
+        !mixedModal.includes('99001005') &&
+        !mixedModal.includes('Skip Stop') &&
+        !mixedModal.includes('Bare Stop'),
+      mixedModal.slice(0, 260)
+    );
+    await p.click('[data-action="past-due-done"]');
+    await p.waitForSelector('#past-due-review-modal', { state: 'detached' });
     await importCsv(p, PAST_DUE_CSV);
     await p.waitForSelector('#past-due-review-modal');
     const modal = await p.locator('#past-due-review-modal').innerText();

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'route-assistant-app-v2.12.1';
+const CACHE_NAME = 'route-assistant-app-v2.12.3';
 const APP_SHELL = [
   './',
   './index.html',
@@ -17,7 +17,6 @@ const APP_SHELL = [
   './src/optimize.js',
   './src/geocode.js',
   './src/routeParams.js',
-  './src/routeCopy.js',
   './src/xlsxExport.js',
   './src/aiClient.js',
   './src/manifestScan.js',
@@ -31,7 +30,10 @@ const APP_SHELL = [
   './src/pcmCapture.worklet.js',
   './src/navigation.js',
   './src/locationPin.js',
-  './src/stopNotes.js'
+  './src/stopNotes.js',
+  './src/uiCopy.js',
+  './src/scanMapping.js',
+  './src/search.js'
 ];
 
 self.addEventListener('install', (event) => {

@@ -217,6 +217,7 @@ function buildLogSheet(day, state) {
 
   const headers = [
     'Stop Number',
+    'Account #',
     'Customer Name',
     'Address',
     ...(productsOn ? itemTypes.map((t) => productLabel(t, mode)) : []),
@@ -229,7 +230,7 @@ function buildLogSheet(day, state) {
   ];
 
   const colWidths = [
-    16, 26, 36,
+    16, 16, 26, 36,
     ...(productsOn ? itemTypes.map((t) => Math.max(14, Math.min(28, productLabel(t, mode).length + 3))) : []),
     ...(productsOn ? retItems.map(() => 16) : []),
     ...(productsOn && returnsEnabled(itemTypes) ? [15] : []),
@@ -247,11 +248,11 @@ function buildLogSheet(day, state) {
   const retSums = retItems.map(() => 0);
   let totalReturns = 0;
   let totalPiecesAll = 0;
-  const productStart = 3;
+  const productStart = 4;
   const retStart = productStart + itemTypes.length;
   const bottleCol = retStart + retItems.length;
   const piecesCol = bottleCol + (productsOn && returnsEnabled(itemTypes) ? 1 : 0);
-  const clockCol = productsOn ? piecesCol + 1 : 3;
+  const clockCol = productsOn ? piecesCol + 1 : 4;
   const statusCol = clockCol + 1;
   const notesCol = statusCol + 1;
 
@@ -259,8 +260,9 @@ function buildLogSheet(day, state) {
     const r = firstDataRow + idx;
     const cells = [];
     cells.push(cellStr(`A${r}`, stopNumberOf(s)));
-    cells.push(cellStr(`B${r}`, customerNameOf(s)));
-    cells.push(cellStr(`C${r}`, s.address || ''));
+    cells.push(cellStr(`B${r}`, accountNumberOf(s)));
+    cells.push(cellStr(`C${r}`, customerNameOf(s)));
+    cells.push(cellStr(`D${r}`, s.address || ''));
 
     const counts = (s.counts && typeof s.counts === 'object') ? s.counts : {};
     if (productsOn) {
@@ -296,8 +298,9 @@ function buildLogSheet(day, state) {
   const totalsRow = Math.max(firstDataRow, lastDataRow + 1);
   const totCells = [
     cellStr(`A${totalsRow}`, 'TOTALS', 2),
-    cellStr(`B${totalsRow}`, `${stops.length} stops`, 2),
-    cellStr(`C${totalsRow}`, '', 2)
+    cellStr(`B${totalsRow}`, '', 2),
+    cellStr(`C${totalsRow}`, `${stops.length} stops`, 2),
+    cellStr(`D${totalsRow}`, '', 2)
   ];
   if (productsOn) {
     itemTypes.forEach((_, ti) => {
@@ -423,6 +426,7 @@ function escapeRegExp(value) {
 export function accountNumberOf(stop) {
   if (!stop || typeof stop !== 'object') return '';
   const dedicated = String(stop.accountNumber || stop.account || '').trim();
+  // Keep the value as text. Never coerce through Number(), which drops leading zeros.
   if (dedicated) return dedicated;
   const fromNotes = parseStopNoteDetails(stop).accountNumber;
   if (fromNotes) return fromNotes;

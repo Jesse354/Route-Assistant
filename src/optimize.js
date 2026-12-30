@@ -2,7 +2,7 @@
 // with an offline fallback (haversine cluster-then-sweep, or street clustering).
 
 import { ROUTE_PARAMS, routeParams } from './routeParams.js';
-import { timeWindowWarningText } from './routeCopy.js';
+import { timeWindowWarningText } from './uiCopy.js';
 import {
   hasCoords as geoHasCoords,
   parseAddressParts,

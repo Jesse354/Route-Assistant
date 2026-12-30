@@ -677,7 +677,7 @@ await check('Dec 29 appended-tail bug: main leaves failed geocodes in T-number o
 });
 
 await check('optimize warning counts use singular and plural and omit zero counts', async () => {
-  const { optimizeWarningCounts, ROUTE_COPY } = await import('../src/routeCopy.js');
+  const { optimizeWarningCounts, ROUTE_COPY } = await import('../src/uiCopy.js');
   assert.equal(optimizeWarningCounts([]), '');
   assert.equal(
     optimizeWarningCounts([{ status: 'pending', needsPin: true }]),
@@ -709,7 +709,7 @@ await check('optimize warning counts use singular and plural and omit zero count
 });
 
 await check('warning counts follow stored kind even if display copy changes', async () => {
-  const copy = await import('../src/routeCopy.js');
+  const copy = await import('../src/uiCopy.js');
   const original = copy.ROUTE_COPY.windowEarly;
   copy.ROUTE_COPY.windowEarly = 'Changed opening copy';
   try {

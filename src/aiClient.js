@@ -1,6 +1,8 @@
 // Background client for the Route Assistant Cloudflare Worker.
 // The Worker URL is fixed; drivers never configure it in Settings.
 
+import { PHOTO_CHOOSE } from './uiCopy.js';
+
 export const AI_PROXY_BASE = 'https://route-assistant.curtis-jesse22.workers.dev';
 export const AI_TIMEOUT_MS = 30000;
 export const MANIFEST_SCAN_TIMEOUT_MS = 90000;
@@ -196,7 +198,7 @@ export async function scanManifestPhoto(imageDataUrl, opts = {}) {
 export function validateImageDataUrl(value) {
   const dataUrl = String(value || '');
   if (!/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(dataUrl)) {
-    return { ok: false, error: 'Choose a JPEG, PNG, or WebP photo.' };
+    return { ok: false, error: PHOTO_CHOOSE };
   }
   if (dataUrl.length > 2_400_000) {
     return { ok: false, error: 'That photo is too large. Try a closer picture.' };

@@ -51,6 +51,7 @@ export const CULLIGAN_PRODUCTS = [
 
 export const CULLIGAN_TEST_CLIENT_NAME = 'Culligan (Test Profile)';
 export const CULLIGAN_TEST_PRESET_LABEL = 'Load Culligan Test Preset';
+export const CULLIGAN_CLIENT_PRESET = 'culligan';
 
 export const CULLIGAN_PRESET = {
   clientName: CULLIGAN_TEST_CLIENT_NAME,
@@ -58,8 +59,13 @@ export const CULLIGAN_PRESET = {
   productDisplayMode: 'names',
   products: CULLIGAN_PRODUCTS.map((p) => ({ ...p })),
   isTestProfile: true,
+  clientPreset: CULLIGAN_CLIENT_PRESET,
   billingPlan: { ...DEFAULT_BILLING_PLAN }
 };
+
+export function normalizeClientPreset(value) {
+  return String(value || '').trim().toLowerCase() === CULLIGAN_CLIENT_PRESET ? CULLIGAN_CLIENT_PRESET : '';
+}
 
 export function cloneCulliganProducts() {
   return CULLIGAN_PRODUCTS.map((p) => ({ ...p }));
