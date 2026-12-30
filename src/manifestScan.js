@@ -4,7 +4,7 @@
 import { PHOTO_CHOOSE, PHOTO_UNREADABLE } from './uiCopy.js';
 import { dedupeManifestStops, normalizeScannedStop } from './scanMapping.js';
 
-export const MANIFEST_ACCEPT = 'image/jpeg,image/jpg,image/png,image/webp,.jpg,.jpeg,.JPG,.JPEG,.png,.PNG,.webp,.WEBP,image/*';
+export const MANIFEST_ACCEPT = 'image/jpeg,image/jpg,image/png,image/webp,.jpg,.jpeg,.JPG,.JPEG,.png,.PNG,.webp,.WEBP';
 
 export function isLikelyManifestImage(file) {
   if (!file) return false;

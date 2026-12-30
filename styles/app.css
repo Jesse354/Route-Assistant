@@ -681,9 +681,6 @@ mark {
   padding: 0 1px;
   border-radius: 3px;
 }
-.sheet-actions.stack {
-  flex-direction: column;
-}
 .camera-viewfinder {
   position: relative;
   width: 100%;

@@ -14,7 +14,14 @@ export function stripLeadingZeros(value) {
   return digits.replace(/^0+/, '') || '0';
 }
 
+export function isAccountDigitQuery(query) {
+  const raw = String(query == null ? '' : query).trim();
+  if (!raw || !/\d/.test(raw)) return false;
+  return /^#?[\d\s-]+$/.test(raw);
+}
+
 export function accountNumbersMatch(query, account) {
+  if (!isAccountDigitQuery(query)) return false;
   const q = stripLeadingZeros(query);
   const a = stripLeadingZeros(account);
   if (!q || !a) return false;
@@ -22,9 +29,10 @@ export function accountNumbersMatch(query, account) {
 }
 
 export function accountsExactMatch(query, account) {
+  if (!isAccountDigitQuery(query)) return false;
   const q = stripLeadingZeros(query);
   const a = stripLeadingZeros(account);
-  return !!(q && a && q === a && /\d/.test(String(query || '')));
+  return !!(q && a && q === a);
 }
 
 function fieldText(stop, key) {
@@ -79,7 +87,7 @@ export function highlightEscaped(text, query, esc) {
   let idx = needle ? lower.indexOf(needle) : -1;
   let len = needle.length;
 
-  if (idx < 0) {
+  if (idx < 0 && isAccountDigitQuery(q)) {
     const strippedQuery = stripLeadingZeros(q);
     const rawDigits = raw.replace(/\D/g, '');
     if (strippedQuery && rawDigits.includes(strippedQuery)) {

@@ -191,9 +191,6 @@ async function runAutoNavigateQa(label, viewport, extras = {}) {
   await p.locator('.stop.done [data-action="complete"]').first().click();
   await p.waitForSelector('[data-action="save-complete"]');
   await p.click('[data-action="save-complete"]');
-  if (await p.locator('[data-action="zero-piece-delivered"]').count()) {
-    await p.click('[data-action="zero-piece-delivered"]');
-  }
   await p.waitForSelector('[data-action="save-complete"]', { state: 'detached' });
   record(
     label + ' editing an already-completed stop does not auto-launch',
@@ -566,9 +563,6 @@ async function completeNextStop(p) {
   await p.locator('.next-card [data-action="complete"]').click();
   await p.waitForSelector('[data-action="save-complete"]');
   await p.click('[data-action="save-complete"]');
-  if (await p.locator('[data-action="zero-piece-delivered"]').count()) {
-    await p.click('[data-action="zero-piece-delivered"]');
-  }
   await p.waitForSelector('[data-action="save-complete"]', { state: 'detached' });
 }
 
@@ -1393,11 +1387,11 @@ try {
   const uploadAccept = await page.getAttribute('#manifest-upload-input', 'accept');
   record(
     'Take Photo and Upload Photo are separate actions',
-    takePhoto.includes('Take Photo') && uploadPhoto.includes('Upload Photo') && uploadCapture == null && fallbackCapture === 'environment' && /image\/\*/.test(fallbackAccept || '')
+    takePhoto.includes('Take Photo') && uploadPhoto.includes('Upload Photo') && uploadCapture == null && fallbackCapture === 'environment' && /jpe?g/i.test(fallbackAccept || '') && !/image\/\*/.test(fallbackAccept || '')
   );
   record(
     'manifest picker accepts JPG, PNG, and WebP',
-    /jpe?g/i.test(uploadAccept || '') && /png/i.test(uploadAccept || '') && /webp/i.test(uploadAccept || '') && !/heic|heif/i.test(uploadAccept || ''),
+    /jpe?g/i.test(uploadAccept || '') && /png/i.test(uploadAccept || '') && /webp/i.test(uploadAccept || '') && !/heic|heif|image\/\*/i.test(uploadAccept || ''),
     uploadAccept
   );
 
@@ -1813,26 +1807,11 @@ try {
   await page.locator('.next-card [data-action="complete"]').click();
   await page.waitForSelector('[data-action="save-complete"]');
   await page.click('[data-action="save-complete"]');
-  await page.waitForSelector('#zero-piece-prompt');
-  const zeroCopy = await page.locator('#zero-piece-prompt').innerText();
-  const attemptedClass = await page.locator('[data-action="zero-piece-attempted"]').getAttribute('class');
-  const deliveredClass = await page.locator('[data-action="zero-piece-delivered"]').getAttribute('class');
-  const cancelClass = await page.locator('[data-action="zero-piece-cancel"]').getAttribute('class');
+  await page.waitForSelector('[data-action="save-complete"]', { state: 'detached' });
   record(
-    'Complete with 0 pieces opens the in-app No pieces entered sheet',
-    zeroCopy.includes('No pieces entered') && zeroCopy.includes('Mark Attempted') && zeroCopy.includes('Save as Delivered') &&
-      /\battempted\b/.test(attemptedClass || '') && /\boutline\b/.test(deliveredClass || '') && /\bghost\b/.test(cancelClass || '')
+    'Complete with 0 pieces saves Delivered the same way as main',
+    (await page.locator('#zero-piece-prompt').count()) === 0 && (await page.locator('.badge.done').count()) > 0
   );
-  await page.click('[data-action="zero-piece-cancel"]');
-  await page.waitForSelector('[data-action="save-complete"]');
-  record('Cancel returns to the Complete sheet without saving', (await page.locator('.next-card').count()) === 1);
-  await page.click('[data-action="save-complete"]');
-  await page.waitForSelector('[data-action="zero-piece-attempted"]');
-  await page.click('[data-action="zero-piece-attempted"]');
-  await page.waitForSelector('[data-action="save-attempted"]');
-  await page.click('[data-action="save-attempted"]');
-  await page.waitForSelector('.badge.attempted');
-  record('Mark Attempted from the zero-piece prompt saves Attempted', (await page.locator('.badge.attempted').count()) > 0);
 
   async function pngFile(name, width, height, label) {
     const dataUrl = await page.evaluate(async ({ width, height, label }) => {

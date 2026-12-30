@@ -110,13 +110,9 @@ import {
   SCAN_USE_SCANNED_ACCOUNT,
   SCAN_LOW_CONFIDENCE,
   SCAN_DIGIT_COUNT,
+  SCAN_DUPLICATE_ACCOUNT,
   STOP_ACCOUNT_LABEL,
   STOP_DETAIL_TITLE,
-  ZERO_PIECE_TITLE,
-  ZERO_PIECE_BODY,
-  ZERO_PIECE_ATTEMPTED,
-  ZERO_PIECE_DELIVERED,
-  ZERO_PIECE_CANCEL,
   PHOTO_CHOOSE,
   PHOTO_ACCEPT_HINT,
   searchEmptyText,
@@ -124,9 +120,11 @@ import {
 } from './uiCopy.js';
 import {
   asAccountNumber,
+  applyCulliganStopRules,
   collectSavedCustomerStops,
   flagScanReviewRows,
-  normalizeScannedStop
+  normalizeScannedStop,
+  parseManifestPeriod
 } from './scanMapping.js';
 import {
   exactAccountMatchStops,
@@ -146,8 +144,6 @@ let todaySearchQuery = '';
 let todaySearchScrollY = 0;
 let todaySearchHistoryPushed = false;
 let todaySearchAutoOpened = '';
-let completeDraft = null;
-let zeroPiecePrompt = null;
 let optimizeStatus = '';
 let optimizeBusy = false;
 let pinBuffer = '';
@@ -256,9 +252,7 @@ function makeStop(p) {
     accountNumber: sanitizeText(asAccountNumber(p.accountNumber || p.account || ''), 40),
     phone: sanitizeText(p.phone || '', 32),
     balance: sanitizeText(p.balance == null ? '' : String(p.balance), 24),
-    billingPeriod: Number.isFinite(Number(p.billingPeriod != null ? p.billingPeriod : p.period)) && Number(p.billingPeriod != null ? p.billingPeriod : p.period) > 0
-      ? Math.floor(Number(p.billingPeriod != null ? p.billingPeriod : p.period))
-      : null,
+    billingPeriod: parseManifestPeriod(p, p.notes || ''),
     pastDueKept: false,
     tags: Array.isArray(p.tags) ? p.tags.map((t) => sanitizeText(t, 60)).filter(Boolean) : [],
     willCall: !!p.willCall,
@@ -1292,7 +1286,6 @@ function closeSheet() {
   scanState.busy = false;
   resetScanPages(scanState.pages);
   scanState = emptyScanState();
-  zeroPiecePrompt = null;
   $('#sheet-root').innerHTML = '';
 }
 
@@ -1469,8 +1462,6 @@ function clearSessionBuffers() {
   todaySearchScrollY = 0;
   todaySearchHistoryPushed = false;
   todaySearchAutoOpened = '';
-  completeDraft = null;
-  zeroPiecePrompt = null;
   teamCache = [];
   auditCache = [];
   adminUnlockOpen = false;
@@ -1650,36 +1641,8 @@ function completeSheet(stop, draft = null) {
   sanitizeQtyFields($('#sheet-root') || document);
 }
 
-function snapshotCompleteDraft(stopId) {
-  return {
-    stopId,
-    note: $('#c-note') ? $('#c-note').value : '',
-    productRows: productRows.map((row) => ({ itemId: row.itemId, qty: row.qty })),
-    bottleReturnsValue,
-    bottleReturnsManual
-  };
-}
-
-function needsZeroPiecePrompt() {
-  if (!useProducts()) return false;
-  const pieces = sumDeliveredPieces(countsFromRows(), itemTypes());
-  const returns = Math.abs(Number(bottleReturnsValue) || 0);
-  return pieces === 0 && returns === 0;
-}
-
-function zeroPieceSheet(stop) {
-  openSheet('<div id="zero-piece-prompt">' +
-    '<h2>' + esc(ZERO_PIECE_TITLE) + '</h2>' +
-    '<p>' + esc(ZERO_PIECE_BODY) + '</p>' +
-    '<div class="sheet-actions stack">' +
-      '<button class="btn attempted" data-action="zero-piece-attempted" data-id="' + stop.id + '">' + esc(ZERO_PIECE_ATTEMPTED) + '</button>' +
-      '<button class="btn outline" data-action="zero-piece-delivered" data-id="' + stop.id + '">' + esc(ZERO_PIECE_DELIVERED) + '</button>' +
-      '<button class="btn ghost" data-action="zero-piece-cancel" data-id="' + stop.id + '">' + esc(ZERO_PIECE_CANCEL) + '</button>' +
-    '</div></div>');
-}
-
-function attemptedSheet(stop, noteOverride) {
-  const noteValue = noteOverride != null ? noteOverride : (stop.logNote || '');
+function attemptedSheet(stop) {
+  const noteValue = stop.logNote || '';
   openSheet('<h2>Attempted — Nothing Delivered</h2>' +
     '<p class="muted">' + esc(formatStopDisplay(stop)) + '</p>' +
     '<p class="muted small">Use this when you reached the stop but delivered nothing, such as a locked door or product already on hand.</p>' +
@@ -1842,6 +1805,8 @@ function scanReviewHtml() {
         html += '<div class="notice warn" role="status">' + esc(SCAN_LOW_CONFIDENCE) + '</div>';
       } else if (flag.type === 'digit-count') {
         html += '<div class="notice warn" role="status">' + esc(SCAN_DIGIT_COUNT) + '</div>';
+      } else if (flag.type === 'duplicate-account') {
+        html += '<div class="notice warn" role="status">' + esc(SCAN_DUPLICATE_ACCOUNT) + '</div>';
       }
     }
     html += '</article>';
@@ -1851,7 +1816,7 @@ function scanReviewHtml() {
 }
 
 function prepareScanReview() {
-  const stops = mergeManifestPageStops(scanState.pages);
+  const stops = applyCulliganStopRules(mergeManifestPageStops(scanState.pages), profile());
   const saved = collectSavedCustomerStops(state(), { excludeDate: selectedDate });
   scanState.reviewStops = flagScanReviewRows(stops, saved);
 }
@@ -1968,24 +1933,6 @@ function stopDetailSheet(stop) {
     '<div class="sheet-actions"><button class="btn ghost" data-action="close-sheet">Close</button></div></div>');
 }
 
-function saveCompletedStop(stop, noteOverride) {
-  const previousStatus = stop.status;
-  const counts = useProducts() ? countsFromRows() : {};
-  const note = sanitizeText(noteOverride != null ? noteOverride : (($('#c-note') && $('#c-note').value) || ''), 500);
-  Store.logStopResult(selectedDate, stop.id, {
-    status: 'done',
-    counts,
-    bottleReturns: useProducts() ? bottleReturnsValue : 0,
-    bottleReturnsManuallyEdited: useProducts() ? bottleReturnsManual : false,
-    logNote: note
-  });
-  completeDraft = null;
-  zeroPiecePrompt = null;
-  closeSheet();
-  render();
-  toast('Logged at ' + fmtTime(findStop(stop.id) && findStop(stop.id).statusAt));
-  maybeAutoNavigateAfterCompletion(previousStatus, 'done', { userGesture: true });
-}
 
 function setTodaySearchQuery(value) {
   const next = String(value == null ? '' : value);
@@ -2453,11 +2400,14 @@ function queueManifestFiles(fileList) {
 function finishImportedScan(stops) {
   const pageCount = scanState.pages.length;
   scanState.imported = true;
-  const mapped = (Array.isArray(stops) ? stops : []).map((stop) => normalizeScannedStop(stop));
+  const mapped = applyCulliganStopRules(
+    (Array.isArray(stops) ? stops : []).map((stop) => normalizeScannedStop(stop)),
+    profile()
+  );
   const added = addStops(mapped, false);
   closeSheet();
   render();
-  toast('Imported ' + stops.length + ' stop' + (stops.length > 1 ? 's' : '') + ' from ' + (pageCount > 1 ? 'the manifest pages' : 'the photo'));
+  toast('Imported ' + mapped.length + ' stop' + (mapped.length === 1 ? '' : 's') + ' from ' + (pageCount > 1 ? 'the manifest pages' : 'the photo'));
   maybeOpenPastDueReview(added);
 }
 
@@ -2511,7 +2461,7 @@ async function runManifestScanQueue({ retryFailedOnly = false } = {}) {
         if (generation !== scanGeneration) return;
         const stops = Array.isArray(result.stops) ? result.stops : [];
         if (!stops.length) throw new Error('No stops were found on that photo.');
-        page.stops = stops.map((stop) => normalizeScannedStop(stop));
+        page.stops = applyCulliganStopRules(stops.map((stop) => normalizeScannedStop(stop)), profile());
         page.status = 'done';
         scanState.progress = scanProgressText({ page: i + 1, total, phase: 'done', donePage: i + 1 });
         scanSheet();
@@ -2932,16 +2882,7 @@ document.addEventListener('click', async (e) => {
 
   if (a === 'sheet-backdrop') {
     if (pastDueReviewState) return;
-    if (e.target === el) {
-      if (zeroPiecePrompt) {
-        const stop = findStop(zeroPiecePrompt.stopId);
-        zeroPiecePrompt = null;
-        if (stop) completeSheet(stop, completeDraft);
-        else closeSheet();
-        return;
-      }
-      closeSheet();
-    }
+    if (e.target === el) closeSheet();
     return;
   }
   if (a === 'clear-today-search') {
@@ -3122,7 +3063,9 @@ document.addEventListener('click', async (e) => {
   if (a === 'import') { importSheet(); return; }
   if (a === 'do-import') {
     const text = $('#import-text').value;
-    const { stops, warnings } = parseStopList(text);
+    const parsed = parseStopList(text);
+    const stops = applyCulliganStopRules(parsed.stops, profile());
+    const warnings = parsed.warnings;
     if (!stops.length) { const p = $('#import-preview'); p.hidden = false; p.textContent = warnings.join(' ') || 'No stops found.'; return; }
     const added = addStops(stops, $('#import-replace').checked);
     closeSheet(); render(); toast('Imported ' + stops.length + ' stop' + (stops.length > 1 ? 's' : ''));
@@ -3255,42 +3198,18 @@ document.addEventListener('click', async (e) => {
   if (a === 'save-complete') {
     const s = findStop(id);
     if (!s) { closeSheet(); return; }
-    if (needsZeroPiecePrompt()) {
-      completeDraft = snapshotCompleteDraft(id);
-      zeroPiecePrompt = { stopId: id };
-      zeroPieceSheet(s);
-      return;
-    }
-    saveCompletedStop(s);
-    return;
-  }
-  if (a === 'zero-piece-cancel') {
-    const stop = findStop(id || (completeDraft && completeDraft.stopId));
-    zeroPiecePrompt = null;
-    if (stop) completeSheet(stop, completeDraft);
-    else closeSheet();
-    return;
-  }
-  if (a === 'zero-piece-attempted') {
-    const stop = findStop(id || (completeDraft && completeDraft.stopId));
-    const note = completeDraft ? completeDraft.note : '';
-    zeroPiecePrompt = null;
-    completeDraft = null;
-    if (stop) attemptedSheet(stop, note);
-    else closeSheet();
-    return;
-  }
-  if (a === 'zero-piece-delivered') {
-    const stop = findStop(id || (completeDraft && completeDraft.stopId));
-    if (!stop) { closeSheet(); return; }
-    if (completeDraft) {
-      productRows = completeDraft.productRows.map((row) => ({ itemId: row.itemId, qty: row.qty }));
-      bottleReturnsValue = completeDraft.bottleReturnsValue;
-      bottleReturnsManual = completeDraft.bottleReturnsManual;
-    }
-    zeroPiecePrompt = null;
-    saveCompletedStop(stop, completeDraft && completeDraft.note);
-    completeDraft = null;
+    const previousStatus = s.status;
+    const counts = useProducts() ? countsFromRows() : {};
+    const note = sanitizeText($('#c-note').value, 500);
+    Store.logStopResult(selectedDate, id, {
+      status: 'done',
+      counts,
+      bottleReturns: useProducts() ? bottleReturnsValue : 0,
+      bottleReturnsManuallyEdited: useProducts() ? bottleReturnsManual : false,
+      logNote: note
+    });
+    closeSheet(); render(); toast('Logged at ' + fmtTime(findStop(id) && findStop(id).statusAt));
+    maybeAutoNavigateAfterCompletion(previousStatus, 'done', { userGesture: true });
     return;
   }
   if (a === 'save-attempted') {
@@ -3855,12 +3774,6 @@ document.addEventListener('keydown', (e) => {
     }
     if (scanState.busy) abortAiRequest();
     stopCameraTracks();
-    if (zeroPiecePrompt) {
-      const stop = findStop(zeroPiecePrompt.stopId);
-      zeroPiecePrompt = null;
-      if (stop) completeSheet(stop, completeDraft);
-      return;
-    }
     if (sheetOpen()) closeSheet();
   }
 });

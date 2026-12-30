@@ -2,7 +2,7 @@
 // Account numbers stay strings so leading zeros survive. Stop Number never falls back to Account #.
 
 import { normalizeCustomerKey } from './locationPin.js';
-import { parseStopNoteDetails } from './stopNotes.js';
+import { parsePeriodValue, parseStopNoteDetails } from './stopNotes.js';
 
 export function asAccountNumber(value) {
   if (value == null || value === '') return '';
@@ -59,6 +59,7 @@ export function normalizeScannedStop(raw = {}) {
 
   const confidenceRaw = String(src.accountConfidence || src.confidence || '').toLowerCase();
   const accountConfidence = (src.lowConfidence === true || confidenceRaw === 'low') ? 'low' : 'high';
+  const billingPeriod = parseManifestPeriod(src, notes);
 
   return {
     ...src,
@@ -69,8 +70,76 @@ export function normalizeScannedStop(raw = {}) {
     name: String(src.customerName || src.name || ''),
     address: String(src.address || ''),
     notes,
-    accountConfidence
+    accountConfidence,
+    billingPeriod,
+    period: billingPeriod
   };
+}
+
+export function parseManifestPeriod(src = {}, notes = '') {
+  const direct = src.billingPeriod != null && src.billingPeriod !== ''
+    ? src.billingPeriod
+    : (src.per != null && src.per !== '' ? src.per : src.period);
+  const fromField = parsePeriodValue(direct);
+  if (fromField != null) return fromField;
+  if (direct != null && direct !== '' && parsePeriodValue(String(direct)) == null && !/^\s*per\b/i.test(String(direct))) {
+    const labeled = parsePeriodValue('Per: ' + String(direct).trim());
+    if (labeled != null) return labeled;
+  }
+  const fromNotes = parseStopNoteDetails({ notes: notes || src.notes || '' }).period;
+  return fromNotes != null ? fromNotes : null;
+}
+
+export function isCulliganManifestProfile(profile = {}) {
+  const name = String(profile && profile.clientName || '').toLowerCase();
+  return /\bculligan\b/.test(name);
+}
+
+export function parseCulliganTStop(value) {
+  const raw = String(value == null ? '' : value).trim();
+  if (!raw) return { exclude: false, stopNumber: '' };
+  if (/^T$/i.test(raw)) return { exclude: true, stopNumber: '' };
+  const match = raw.match(/^T\s*(\d+)$/i);
+  if (!match) return { exclude: false, stopNumber: raw };
+  const digits = match[1];
+  if (/^0+$/.test(digits)) return { exclude: true, stopNumber: '' };
+  return { exclude: false, stopNumber: 'T' + digits };
+}
+
+export function applyCulliganStopRules(stops, profile = {}) {
+  const list = Array.isArray(stops) ? stops : [];
+  if (!isCulliganManifestProfile(profile)) return list.slice();
+  const kept = [];
+  for (const raw of list) {
+    const stop = raw && typeof raw === 'object' ? { ...raw } : raw;
+    if (!stop || typeof stop !== 'object') continue;
+    const parsed = parseCulliganTStop(stop.stopNumber || stop.code);
+    if (parsed.exclude) continue;
+    if (parsed.stopNumber) {
+      stop.stopNumber = parsed.stopNumber;
+      stop.code = parsed.stopNumber;
+    }
+    kept.push(stop);
+  }
+  return kept;
+}
+
+function normalizedName(stop) {
+  return normalizeCustomerKey(stop && (stop.customerName || stop.name));
+}
+
+function normalizedAddress(stop) {
+  return normalizeCustomerKey(stop && stop.address);
+}
+
+export function sameScanCustomerSite(a, b) {
+  const nameA = normalizedName(a);
+  const nameB = normalizedName(b);
+  const addrA = normalizedAddress(a);
+  const addrB = normalizedAddress(b);
+  if (nameA && nameB && nameA === nameB) return true;
+  if (addrA && addrB && addrA === addrB) return true;
+  return false;
 }
 
 export function dedupeManifestStops(stops) {
@@ -98,15 +167,18 @@ export function dedupeManifestStops(stops) {
     const stop = normalizeScannedStop(raw);
     const acct = asAccountNumber(stop.accountNumber);
     if (acct) {
-      if (byAccount.has(acct)) {
-        mergeInto(out[byAccount.get(acct)], stop);
+      const indices = byAccount.get(acct) || [];
+      const matchIdx = indices.find((index) => sameScanCustomerSite(out[index], stop));
+      if (matchIdx != null) {
+        mergeInto(out[matchIdx], stop);
         continue;
       }
-      byAccount.set(acct, out.length);
+      indices.push(out.length);
+      byAccount.set(acct, indices);
       out.push(stop);
       continue;
     }
-    const place = normalizeCustomerKey(stop.customerName || stop.name) + '|' + normalizeCustomerKey(stop.address);
+    const place = normalizedName(stop) + '|' + normalizedAddress(stop);
     if (place !== '|' && byPlace.has(place)) {
       mergeInto(out[byPlace.get(place)], stop);
       continue;
@@ -136,17 +208,14 @@ export function modalAccountDigitCount(stops) {
 }
 
 export function findSavedAccountForCustomer(stop, savedStops) {
-  const name = normalizeCustomerKey(stop && (stop.customerName || stop.name));
-  const address = normalizeCustomerKey(stop && stop.address);
-  if (!name && !address) return '';
+  const name = normalizedName(stop);
+  if (!name) return '';
   for (const prev of Array.isArray(savedStops) ? savedStops : []) {
     const saved = asAccountNumber(prev && (prev.accountNumber || prev.account));
     if (!saved) continue;
-    const prevName = normalizeCustomerKey(prev.customerName || prev.name);
-    const prevAddr = normalizeCustomerKey(prev.address);
-    if ((name && prevName && name === prevName) || (address && prevAddr && address === prevAddr)) {
-      return saved;
-    }
+    const prevName = normalizedName(prev);
+    if (!prevName || prevName !== name) continue;
+    return saved;
   }
   return '';
 }
@@ -154,12 +223,21 @@ export function findSavedAccountForCustomer(stop, savedStops) {
 export function flagScanReviewRows(stops, savedStops = []) {
   const rows = dedupeManifestStops(stops);
   const modal = modalAccountDigitCount(rows);
+  const accountCounts = new Map();
+  for (const stop of rows) {
+    const acct = asAccountNumber(stop.accountNumber);
+    if (!acct) continue;
+    accountCounts.set(acct, (accountCounts.get(acct) || 0) + 1);
+  }
   return rows.map((stop, index) => {
     const flags = [];
     const savedAccount = findSavedAccountForCustomer(stop, savedStops);
     const scanned = asAccountNumber(stop.accountNumber);
     if (savedAccount && scanned && savedAccount !== scanned) {
       flags.push({ type: 'mismatch', savedAccount, scannedAccount: scanned });
+    }
+    if (scanned && (accountCounts.get(scanned) || 0) > 1) {
+      flags.push({ type: 'duplicate-account', accountNumber: scanned });
     }
     if (stop.accountConfidence === 'low') flags.push({ type: 'low-confidence' });
     const digits = accountDigits(scanned);

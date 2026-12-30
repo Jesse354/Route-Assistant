@@ -337,6 +337,7 @@ await check('manifest-scan keeps account numbers as text and never uses them as 
     assert.match(promptText, /accountNumber/);
     assert.match(promptText, /leading zeros/);
     assert.match(promptText, /Re-read/);
+    assert.match(promptText, /\\"per\\"/);
     const heic = await worker.fetch(req('/api/manifest-scan', {
       method: 'POST',
       body: { imageDataUrl: 'data:image/heic;base64,abc' }

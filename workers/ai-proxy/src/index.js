@@ -452,11 +452,12 @@ async function handleManifestScan(request, env) {
               'Read this route manifest photo. It may be printed or handwritten.',
               'If the photo is not a manifest or is too blurry, return {"unreadable":true}.',
               'Otherwise return ONLY JSON with this shape:',
-              '{"stops":[{"stopNumber": string, "accountNumber": string, "accountConfidence": "high"|"low", "customerName": string, "address": string, "notes": string, "products": [string]}]}',
+              '{"stops":[{"stopNumber": string, "accountNumber": string, "accountConfidence": "high"|"low", "per": string, "customerName": string, "address": string, "notes": string, "products": [string]}]}',
               'stopNumber is the route or sequence code such as "T14", "380-3026", or "042-0105". If the row has no route code, stopNumber must be an empty string.',
               'accountNumber is the customer account number as printed, returned as a string. Keep leading zeros, for example "00128456". Never put the account number in stopNumber.',
+              'per is the payments-behind value from a Per: field, returned as a string of digits such as "2" or "10". Use an empty string when Per is missing, zero, or not a number.',
               'Re-read account numbers and other numeric fields digit by digit before answering. If a digit is unclear, still return your best reading and set accountConfidence to "low".',
-              'stopNumber and accountNumber must stay strings. Never convert them to JSON numbers.',
+              'stopNumber, accountNumber, and per must stay strings. Never convert them to JSON numbers.',
               'Keep original stop order. Use empty strings when a field is missing.',
               useProductSpecifics
                 ? ('Configured products: ' + (itemNames.join(', ') || 'none') + '. products may list visible configured product names or codes.')
@@ -489,11 +490,15 @@ async function handleManifestScan(request, env) {
         ? (s.products || s.tags).map((t) => clip(t, 60)).filter(Boolean).slice(0, 8)
         : [];
       const confidence = String(s && (s.accountConfidence || s.confidence) || '').toLowerCase() === 'low' ? 'low' : 'high';
+      const perRaw = clip(s && (s.per != null ? s.per : (s.billingPeriod != null ? s.billingPeriod : s.period)), 8);
+      const perDigits = /^\d{1,2}$/.test(perRaw) ? perRaw : '';
       return {
         stopNumber,
         code: stopNumber,
         accountNumber,
         accountConfidence: confidence,
+        per: perDigits,
+        billingPeriod: perDigits ? Number(perDigits) : null,
         customerName,
         name: customerName,
         address: clip(s && s.address, 240),
