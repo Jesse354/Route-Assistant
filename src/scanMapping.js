@@ -6,7 +6,6 @@ import { parsePeriodValue, parseStopNoteDetails } from './stopNotes.js';
 import {
   culliganRepeatDedupeStops,
   isCulliganMergeEligible,
-  looksLikePrintedProductCode,
   mergeCulliganSameAccountStops
 } from './accountMerge.js';
 
@@ -50,18 +49,15 @@ export function normalizeScannedStop(raw = {}) {
     .concat(Array.isArray(src.productCodes) ? src.productCodes : [])
     .map((code) => String(code == null ? '' : code).trim())
     .filter(Boolean);
-  if (looksLikePrintedProductCode(accountNumber) && (!printedCodes.length || printedCodes.includes(accountNumber))) {
-    if (!printedCodes.includes(accountNumber)) printedCodes.push(accountNumber);
-    accountNumber = '';
-  }
+  if (accountNumber && printedCodes.includes(accountNumber)) accountNumber = '';
   if (!accountNumber) {
     const fromNotes = parseStopNoteDetails({ notes, accountNumber: '' }).accountNumber;
-    if (fromNotes && !looksLikePrintedProductCode(fromNotes)) accountNumber = asAccountNumber(fromNotes);
+    if (fromNotes && !printedCodes.includes(asAccountNumber(fromNotes))) accountNumber = asAccountNumber(fromNotes);
   }
 
   // Old scans (and manifests with no T-code) stuffed the account into Stop Number.
   // Never keep that fallback: move account-like values into Account # and leave Stop Number blank.
-  if (stopNumber && looksLikePrintedProductCode(stopNumber) && printedCodes.includes(stopNumber)) {
+  if (stopNumber && printedCodes.includes(stopNumber)) {
     stopNumber = '';
   }
   if (stopNumber && looksLikeAccountNumber(stopNumber) && !looksLikeRouteCode(stopNumber)) {
@@ -90,7 +86,7 @@ export function normalizeScannedStop(raw = {}) {
     accountConfidence,
     billingPeriod,
     period: billingPeriod,
-    productCodes: printedCodes
+    ...(printedCodes.length ? { productCodes: printedCodes } : {})
   };
 }
 

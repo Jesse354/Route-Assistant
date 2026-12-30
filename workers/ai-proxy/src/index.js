@@ -521,14 +521,8 @@ async function handleManifestScan(request, env) {
       const productCodes = printedProductCodes && Array.isArray(s && s.productCodes)
         ? s.productCodes.map((t) => clip(t == null ? '' : String(t), MAX_PRINTED_CODE_LEN)).filter(Boolean).slice(0, MAX_PRINTED_CODES)
         : [];
-      if (printedProductCodes && /^\d{5}$/.test(accountNumber)) {
-        if (!productCodes.includes(accountNumber) && productCodes.length < MAX_PRINTED_CODES) productCodes.push(accountNumber);
-        accountNumber = '';
-      }
-      if (printedProductCodes && /^\d{5}$/.test(stopNumber)) {
-        if (!productCodes.includes(stopNumber) && productCodes.length < MAX_PRINTED_CODES) productCodes.push(stopNumber);
-        stopNumber = '';
-      }
+      if (printedProductCodes && accountNumber && productCodes.includes(accountNumber)) accountNumber = '';
+      if (printedProductCodes && stopNumber && productCodes.includes(stopNumber)) stopNumber = '';
       const confidence = String(s && (s.accountConfidence || s.confidence) || '').toLowerCase() === 'low' ? 'low' : 'high';
       const per = sanitizeScanPer(s && (s.per != null ? s.per : (s.billingPeriod != null ? s.billingPeriod : s.period)));
       const row = {

@@ -171,15 +171,12 @@ function periodOf(stop) {
   return fromField;
 }
 
-const PRODUCT_CODE_RE = /\b(?:\d[A-Z0-9]{0,6}-[A-Z0-9]{1,8}|[A-Z]{2,8}-\d{1,4}|\dG-[A-Z]{2,6}|\d{5})\b/g;
+const PRODUCT_CODE_RE = /\b(?:\d[A-Z0-9]{0,6}-[A-Z0-9]{1,8}|[A-Z]{2,8}-\d{1,4}|\dG-[A-Z]{2,6})\b/g;
 const PRODUCT_LABEL_RE = /\b(?:products?|codes?|items?)\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9 ,+/_-]{0,80})/i;
 const WINDOW_SNIPPET_RE = /\b(?:opens?\s+at\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|closes?\s+at\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?(?:\s+on\s+[a-z]+)?|close\s+at\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|lunch\s+\d{1,2}(?::\d{2})?\s*[-–]\s*\d{1,2}(?::\d{2})?)/ig;
 
-function trimField(text) {
-  return sanitizeText(String(text || '')
-    .split(/\b(?:products?|codes?|items?|history|per(?:iod)?|acct|account|freq(?:uency)?|eta|bal(?:ance)?)\s*[:.#\-]/i)[0]
-    .replace(/[.,;|]+$/g, '')
-    .trim(), 240);
+function keepNoteText(text) {
+  return sanitizeText(text || '', SOURCE_NOTES_MAX);
 }
 
 function codesFromNotes(notes) {
@@ -194,44 +191,23 @@ function windowSnippets(notes) {
   return uniqueStrings((String(notes || '').match(WINDOW_SNIPPET_RE) || []).map((item) => item.replace(/[.,;:]+$/g, '')), 80, 8);
 }
 
-function leftoverTail(notes, details) {
-  let rest = String(notes || '');
-  const drop = [
-    details && details.accessComment,
-    details && details.history,
-    details && details.freq,
-    details && details.eta,
-    details && details.phone,
-    details && details.balance,
-    details && details.accountNumber
-  ].concat(details && details.productCodes || []);
-  for (const bit of drop) {
-    if (!bit) continue;
-    rest = rest.replace(String(bit), ' ');
-  }
-  rest = rest
-    .replace(/\b(?:access|products?|codes?|items?|history|acct|account|per(?:iod)?|freq|eta|bal(?:ance)?)\b\s*[:.#\-]?/ig, ' ')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
-  return sanitizeText(rest, SOURCE_NOTES_MAX);
+function visibleNoteText(parts) {
+  return parts.map((part) => String(part || '')).join(' ').toLowerCase();
 }
 
 function leftoverOf(details, notes) {
-  const remainder = trimField((details && details.remainder) || '');
-  const windows = windowSnippets(notes);
-  const bits = [];
-  if (remainder) bits.push(remainder);
-  for (const snippet of windows) {
-    const hay = bits.join(' ').toLowerCase();
-    if (!hay.includes(snippet.toLowerCase()) &&
-        !String(details && details.history || '').toLowerCase().includes(snippet.toLowerCase()) &&
-        !String(details && details.accessComment || '').toLowerCase().includes(snippet.toLowerCase()) &&
-        !String(details && details.remainder || '').toLowerCase().includes(snippet.toLowerCase())) {
-      bits.push(snippet);
-    }
-  }
-  if (bits.length) return sanitizeText(bits.join('. '), SOURCE_NOTES_MAX);
-  if (!details || !details.structured) return sanitizeText(notes || '', SOURCE_NOTES_MAX);
+  const original = keepNoteText(notes);
+  if (!original) return '';
+  const shown = visibleNoteText([
+    details && details.accessComment,
+    details && details.history,
+    details && details.remainder
+  ]);
+  const words = original.split(/\s+/).filter((word) => word.replace(/[^A-Za-z0-9]/g, '').length >= 4);
+  const missing = words.some((word) => !shown.includes(word.toLowerCase().replace(/[^a-z0-9]/g, '')) && !shown.includes(word.toLowerCase()));
+  if (missing || !shown.trim()) return original;
+  const remainder = keepNoteText(details && details.remainder || '');
+  if (remainder) return remainder;
   return '';
 }
 
@@ -249,24 +225,20 @@ export function noteGroupFromStop(stop = {}) {
     eta: stop.eta
   });
   const t = culliganPositiveT(stop.stopNumber || stop.code);
-  const historyRaw = trimField(details.history);
-  const historyParts = historyRaw.split(/\.\s+/).map((part) => part.trim()).filter(Boolean);
-  const historyHead = historyParts[0] || '';
-  const historyTail = historyParts.slice(1).join('. ');
   const cleaned = {
     ...details,
-    accessComment: trimField(details.accessComment),
-    history: historyHead
+    accessComment: keepNoteText(details.accessComment),
+    history: keepNoteText(details.history),
+    remainder: keepNoteText(details.remainder)
   };
-  if (historyTail) cleaned.remainder = [historyTail, details.remainder].filter(Boolean).join('. ');
   return {
     stopNumber: t ? t.label : sanitizeText(stop.stopNumber || stop.code || '', 48),
     tNumber: t ? t.n : null,
     notes,
     productCodes: uniqueStrings(productCodesOf(stop).concat(codesFromNotes(notes)), 60, MERGED_TAGS_MAX),
-    accessComment: sanitizeText(cleaned.accessComment || '', 240),
-    history: sanitizeText(cleaned.history || '', 240),
-    remainder: leftoverOf({ ...cleaned, history: historyHead }, notes) || leftoverTail(notes, cleaned),
+    accessComment: cleaned.accessComment,
+    history: cleaned.history,
+    remainder: leftoverOf(cleaned, notes),
     freq: sanitizeText(details.freq || '', 24),
     eta: sanitizeText(details.eta || '', 24),
     period: periodOf(stop),
@@ -296,8 +268,8 @@ export function normalizeMergedNoteGroup(raw) {
     tNumber: t ? t.n : (Number.isFinite(Number(raw.tNumber)) ? Math.floor(Number(raw.tNumber)) : null),
     notes: sanitizeText(raw.notes || '', SOURCE_NOTES_MAX),
     productCodes: uniqueStrings(raw.productCodes, 60, MERGED_TAGS_MAX),
-    accessComment: sanitizeText(raw.accessComment || '', 240),
-    history: sanitizeText(raw.history || '', 240),
+    accessComment: sanitizeText(raw.accessComment || '', SOURCE_NOTES_MAX),
+    history: sanitizeText(raw.history || '', SOURCE_NOTES_MAX),
     remainder: sanitizeText(raw.remainder || '', SOURCE_NOTES_MAX),
     freq: sanitizeText(raw.freq || '', 24),
     eta: sanitizeText(raw.eta || '', 24),

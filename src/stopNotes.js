@@ -18,7 +18,7 @@ const FREQ_RE = /\bfreq(?:uency)?\s*[:.]?\s*([A-Za-z0-9][A-Za-z0-9\/-]{0,16})/i;
 const ETA_RE = /\beta\s*[:.]?\s*(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)/i;
 const HISTORY_RE = /\b(?:history|last(?:\s+del(?:ivery)?)?)\s*[:\-]\s*(.+?)(?=(?:\s+\b(?:acct|account|phone|tel|per(?:iod)?|bal(?:ance)?|freq|eta|access)\b)|$)/i;
 const PRODUCT_LABEL_RE = /\b(?:products?|codes?|items?)\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9 ,+/_-]{0,80})/i;
-const PRODUCT_CODE_RE = /\b(?:\d[A-Z0-9]{0,6}-[A-Z0-9]{1,8}|[A-Z]{2,8}-\d{1,4}|\dG-[A-Z]{2,6}|\d{5})\b/g;
+const PRODUCT_CODE_RE = /\b(?:\d[A-Z0-9]{0,6}-[A-Z0-9]{1,8}|[A-Z]{2,8}-\d{1,4}|\dG-[A-Z]{2,6})\b/g;
 
 export function profileUsesPastDueReviewByDefault(profile = {}) {
   if (!profile || typeof profile !== 'object') return false;

@@ -3727,14 +3727,61 @@ await check('acceptance M5 M6 M15 M16 M17 and printed five-digit codes', async (
   const parsed = parseStopNoteDetails({ notes: '01234', accountNumber: '' });
   assert.equal(parsed.accountNumber, '');
   assert.equal(parsed.period, null);
-  assert.equal(parsed.productCodes.includes('01234'), true);
+  assert.equal(parsed.productCodes.includes('01234'), false);
   const mapped = normalizeScannedStop({ stopNumber: 'T4', accountNumber: '01234', notes: '', productCodes: ['01234'] });
   assert.equal(mapped.accountNumber, '');
   assert.equal(mapped.productCodes.includes('01234'), true);
+  const keptFive = normalizeScannedStop({ stopNumber: 'T4', accountNumber: '01234', notes: '' });
+  assert.equal(keptFive.accountNumber, '01234');
   const blankAcct = normalizeScannedStop({ stopNumber: 'T4', accountNumber: '', notes: '01234', productCodes: ['01234'] });
   assert.equal(blankAcct.accountNumber, '');
   const flagged = flagScanReviewRows([blankAcct], [], culligan);
   assert.equal(flagged[0].flags.some((f) => f.type === 'digit-count' || f.type === 'mismatch' || f.type === 'duplicate-account'), false);
+});
+
+await check('review fixes keep non-Culligan five-digit accounts and preserve long source notes', async () => {
+  const { normalizeScannedStop, finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { parseStopNoteDetails, structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.js');
+
+  const generic = normalizeScannedStop({ stopNumber: 'T4', accountNumber: '01234', notes: 'Gate 83702' });
+  assert.equal(generic.accountNumber, '01234');
+  assert.equal(generic.productCodes, undefined);
+  const genericParsed = parseStopNoteDetails({ notes: 'Leave at 83702 near gate 44556', accountNumber: '' });
+  assert.equal(genericParsed.productCodes.includes('83702'), false);
+  assert.equal(genericParsed.productCodes.includes('44556'), false);
+
+  const zipNotes = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Deliver to 83702. Products: 01234' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'House 44556. Products: 07890' }
+  ], { clientPreset: 'culligan' })[0];
+  assert.equal(zipNotes.mergedNoteGroups[0].productCodes.includes('01234'), true);
+  assert.equal(zipNotes.mergedNoteGroups[0].productCodes.includes('83702'), false);
+  assert.equal(zipNotes.mergedNoteGroups[1].productCodes.includes('44556'), false);
+
+  const accessTail = 'ACCESSENDWORD';
+  const remainTail = 'REMAINENDWORD';
+  const accessNote = 'Access: Use the side door and ask for the code: desk. ' + 'pad '.repeat(96) + accessTail;
+  const remainNote = 'Ring once. Please keep the account. open after lunch. ' + 'hold '.repeat(80) + remainTail + '. close at 2pm';
+  assert.equal(accessNote.length >= 450 && accessNote.length < 500, true);
+  assert.equal(remainNote.length >= 450 && remainNote.length < 500, true);
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: accessNote },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: remainNote }
+  ], { clientPreset: 'culligan' })[0];
+  const html = structuredStopNotesHtml(merged, { esc: (v) => String(v) });
+  assert.equal(html.includes(accessTail), true);
+  assert.equal(html.includes(remainTail), true);
+  assert.equal(html.includes('close at 2pm'), true);
+  assert.equal(merged.notes.includes(accessTail), true);
+  assert.equal(merged.notes.includes(remainTail), true);
+  const day = { date: '2026-12-30', stops: [merged], phaseTimes: {} };
+  const state = { profile: { clientPreset: 'culligan', useProductSpecifics: false }, settings: { itemTypes: [] } };
+  assert.equal(buildDailyCsv(day, state).includes(accessTail), true);
+  assert.equal(buildDailyCsv(day, state).includes(remainTail), true);
+  const xml = new TextDecoder().decode(buildDailyXlsxBytes(day, state));
+  assert.equal(xml.includes(accessTail), true);
+  assert.equal(xml.includes(remainTail), true);
 });
 
 await check('acceptance M12 keeps three 400-character notes through reload edit history and backup', async () => {
