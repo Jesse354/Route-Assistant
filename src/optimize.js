@@ -1,5 +1,17 @@
-// Route ordering: Real road driving-time optimization (OpenStreetMap Nominatim + OSRM)
-// with instant offline fallback (nearest-neighbor + 2-opt on coordinates, or street clustering).
+// Route ordering: cluster-then-sweep over real road times (Nominatim/Census + OSRM)
+// with an offline fallback (haversine cluster-then-sweep, or street clustering).
+
+import { ROUTE_PARAMS, routeParams } from './routeParams.js';
+import { timeWindowWarningText } from './uiCopy.js';
+import {
+  hasCoords as geoHasCoords,
+  parseAddressParts,
+  streetKey,
+  streetNameOnly,
+  geocodeAddress,
+  rejectStreetOutlier,
+  haversineMeters
+} from './geocode.js';
 
 const SUFFIX = {
   street: 'st', st: 'st', avenue: 'ave', ave: 'ave', av: 'ave', road: 'rd', rd: 'rd', drive: 'dr', dr: 'dr',
@@ -8,61 +20,374 @@ const SUFFIX = {
 };
 const DIRECTIONS = new Set(['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw', 'north', 'south', 'east', 'west']);
 
-const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search';
 const OSRM_TABLE_URL = 'https://router.project-osrm.org/table/v1/driving/';
 
 export function hasCoords(p) {
-  return p && Number.isFinite(p.lat) && Number.isFinite(p.lng);
+  return geoHasCoords(p);
 }
 
-export function distanceKm(a, b) {
-  const R = 6371;
-  const toRad = (d) => (d * Math.PI) / 180;
-  const dLat = toRad(b.lat - a.lat);
-  const dLng = toRad(b.lng - a.lng);
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(h));
-}
-
-/** Split "123 N Oak St Apt 2" into { num, street }. */
+/** Split "123 N Oak St Apt 2" into { num, street }. Units such as D-1 are stripped. */
 export function parseAddress(address) {
-  const raw = String(address || '').split(',')[0].trim().toLowerCase();
-  const m = raw.match(/^(\d+)\s*[a-z]?\s+(.*)$/);
-  const num = m ? parseInt(m[1], 10) : null;
-  let street = (m ? m[2] : raw)
-    .replace(/\b(apt|apartment|suite|ste|unit|#)\b.*$/, '')
-    .replace(/[^a-z0-9 ]/g, ' ')
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((w) => SUFFIX[w] || w);
-  street = street.filter((w, i) => !(i === 0 && DIRECTIONS.has(w)));
-  return { num, street: street.join(' ') };
+  const parsed = parseAddressParts(address);
+  let street = [parsed.direction, parsed.name, parsed.suffix].filter(Boolean).join(' ').toLowerCase();
+  if (!street) {
+    const raw = String(address || '').split(',')[0].trim().toLowerCase();
+    street = raw
+      .replace(/\b(apt|apartment|suite|ste|unit|#)\b.*$/, '')
+      .replace(/[^a-z0-9 ]/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((w) => SUFFIX[w] || w)
+      .filter((w, i) => !(i === 0 && DIRECTIONS.has(w)))
+      .join(' ');
+  }
+  return { num: parsed.num, street };
 }
 
-export function pathLengthKm(points, start, end) {
-  let total = 0;
-  let prev = hasCoords(start) ? start : null;
-  for (const p of points) {
-    if (prev && hasCoords(p)) total += distanceKm(prev, p);
-    if (hasCoords(p)) prev = p;
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const id = setTimeout(resolve, ms);
+    if (signal) {
+      signal.addEventListener('abort', () => { clearTimeout(id); reject(new Error('Aborted')); }, { once: true });
+    }
+  });
+}
+
+function cloneStop(stop) {
+  return stop && typeof stop === 'object' ? { ...stop } : stop;
+}
+
+function isWorkedStatus(status) {
+  return status === 'done' || status === 'attempted';
+}
+
+function stopDedupeKey(stop) {
+  const num = String(stop.stopNumber || stop.code || '').trim().toLowerCase();
+  const addr = String(stop.address || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (num && addr) return 'n:' + num + '|' + addr;
+  if (stop.id) return 'id:' + stop.id;
+  return 'a:' + addr;
+}
+
+export function dedupeStops(stops) {
+  const seen = new Set();
+  const out = [];
+  for (const stop of stops || []) {
+    const key = stopDedupeKey(stop);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(stop);
   }
-  if (prev && hasCoords(end)) total += distanceKm(prev, end);
+  return out;
+}
+
+function nodeKey(node) {
+  if (!node || typeof node !== 'object') return '';
+  return String(node.id || node.siteId || node.clusterId || '');
+}
+
+function metersBetween(a, b, matrix, indexOf, pairDistance) {
+  if (typeof pairDistance === 'function') {
+    const w = pairDistance(a, b);
+    if (Number.isFinite(w)) return w;
+  }
+  if (matrix && indexOf && indexOf.has(a) && indexOf.has(b)) {
+    const i = indexOf.get(a);
+    const j = indexOf.get(b);
+    const w = matrix[i] && matrix[i][j];
+    if (Number.isFinite(w)) return w;
+  }
+  if (a && b && a.members && a.members.length && b.members && b.members.length) {
+    return metersBetween(a.members[0], b.members[0], matrix, indexOf, pairDistance);
+  }
+  if (a && a.centroid && hasCoords(a.centroid) && hasCoords(b)) return haversineMeters(a.centroid, b);
+  if (b && b.centroid && hasCoords(b.centroid) && hasCoords(a)) return haversineMeters(a, b.centroid);
+  if (a && a.centroid && b && b.centroid && hasCoords(a.centroid) && hasCoords(b.centroid)) {
+    return haversineMeters(a.centroid, b.centroid);
+  }
+  if (hasCoords(a) && hasCoords(b)) return haversineMeters(a, b);
+  return Infinity;
+}
+
+function durationBetween(a, b, durationMatrix, distanceMatrix, indexOf, pairDuration, pairDistance) {
+  if (typeof pairDuration === 'function') {
+    const w = pairDuration(a, b);
+    if (Number.isFinite(w)) return w;
+  }
+  if (durationMatrix && indexOf && indexOf.has(a) && indexOf.has(b)) {
+    const w = durationMatrix[indexOf.get(a)][indexOf.get(b)];
+    if (Number.isFinite(w)) return w;
+  }
+  const meters = metersBetween(a, b, distanceMatrix, indexOf, pairDistance);
+  return Number.isFinite(meters) ? meters / 12 : 1e7;
+}
+
+function pairLookupFromMatrix(points, matrix) {
+  const indexOf = new Map();
+  (points || []).forEach((p, i) => {
+    indexOf.set(p, i);
+    if (p && p.id) indexOf.set('id:' + p.id, i);
+  });
+  const idx = (node) => {
+    if (!node) return undefined;
+    if (indexOf.has(node)) return indexOf.get(node);
+    if (node.id && indexOf.has('id:' + node.id)) return indexOf.get('id:' + node.id);
+    return undefined;
+  };
+  return (a, b) => {
+    const left = a && a.members ? a.members[0] : a;
+    const right = b && b.members ? b.members[0] : b;
+    const i = idx(left);
+    const j = idx(right);
+    if (i != null && j != null && matrix && matrix[i]) {
+      const w = matrix[i][j];
+      if (Number.isFinite(w)) return w;
+    }
+    if (hasCoords(left) && hasCoords(right)) return haversineMeters(left, right);
+    if (left && left.centroid && right && right.centroid) return haversineMeters(left.centroid, right.centroid);
+    return Infinity;
+  };
+}
+
+/**
+ * Side-of-road hook. Disabled: current Nominatim/Census/OSRM table data does not
+ * provide a reliable address side plus arrival heading. Kept so a later provider
+ * can turn the default penaltyLeftArrivalM on without changing the pipeline.
+ */
+export function leftArrivalPenaltyMeters(_stop, _arrivalHeadingDeg, _params = ROUTE_PARAMS) {
+  return 0;
+}
+
+/**
+ * Unprotected-left hook. Disabled: the OSRM table does not include turn type or
+ * road class. Default penaltyUnprotectedLeftM is unused until that data exists.
+ */
+export function unprotectedLeftPenaltyMeters(_from, _to, _params = ROUTE_PARAMS) {
+  return 0;
+}
+
+function sameStreet(a, b) {
+  const ka = streetKey(a.address);
+  const kb = streetKey(b.address);
+  if (ka && kb && ka === kb) return true;
+  const na = streetNameOnly(a.address);
+  const nb = streetNameOnly(b.address);
+  return !!(na && nb && na === nb);
+}
+
+function sameHouseAndStreet(a, b) {
+  const pa = parseAddressParts(a.address);
+  const pb = parseAddressParts(b.address);
+  if (pa.num == null || pb.num == null) return false;
+  return pa.num === pb.num && sameStreet(a, b);
+}
+
+function linkedTogether(a, b) {
+  const aLinks = [].concat(a.linkedStopIds || a.linkedIds || []);
+  const bLinks = [].concat(b.linkedStopIds || b.linkedIds || []);
+  return aLinks.includes(b.id) || bLinks.includes(a.id);
+}
+
+export function groupSameSiteStops(stops, {
+  distanceMatrix = null,
+  indexOf = null,
+  pairDistance = null,
+  params = ROUTE_PARAMS
+} = {}) {
+  const list = stops.slice();
+  const parent = list.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  const union = (i, j) => {
+    const a = find(i);
+    const b = find(j);
+    if (a !== b) parent[b] = a;
+  };
+  for (let i = 0; i < list.length; i++) {
+    for (let j = i + 1; j < list.length; j++) {
+      const a = list[i];
+      const b = list[j];
+      if (sameHouseAndStreet(a, b) || linkedTogether(a, b)) {
+        union(i, j);
+        continue;
+      }
+      const road = metersBetween(a, b, distanceMatrix, indexOf, pairDistance);
+      if (Number.isFinite(road) && road <= params.sameSiteRoadM) {
+        union(i, j);
+        continue;
+      }
+      if (hasCoords(a) && hasCoords(b) && sameStreet(a, b) && haversineMeters(a, b) <= params.sameSiteCrowM) {
+        union(i, j);
+      }
+    }
+  }
+  const groups = new Map();
+  list.forEach((stop, i) => {
+    const root = find(i);
+    if (!groups.has(root)) groups.set(root, []);
+    groups.get(root).push(stop);
+  });
+  return Array.from(groups.values()).map((members, idx) => {
+    const withC = members.filter(hasCoords);
+    const centroid = withC.length
+      ? {
+        lat: withC.reduce((s, m) => s + m.lat, 0) / withC.length,
+        lng: withC.reduce((s, m) => s + m.lng, 0) / withC.length
+      }
+      : {};
+    return {
+      id: 'site-' + idx,
+      members,
+      lat: centroid.lat,
+      lng: centroid.lng,
+      address: members[0] && members[0].address,
+      notes: members.map((m) => m.notes).filter(Boolean).join(' | ')
+    };
+  });
+}
+
+function clusterDistance(a, b, distanceMatrix, indexOf, pairDistance) {
+  return metersBetween(a, b, distanceMatrix, indexOf, pairDistance);
+}
+
+function averageLinkage(ca, cb, distanceMatrix, indexOf, pairDistance) {
+  let sum = 0;
+  let n = 0;
+  for (const a of ca.members) {
+    for (const b of cb.members) {
+      const d = clusterDistance(a, b, distanceMatrix, indexOf, pairDistance);
+      if (Number.isFinite(d)) { sum += d; n++; }
+    }
+  }
+  return n ? sum / n : Infinity;
+}
+
+function nearestMembers(ca, cb, distanceMatrix, indexOf, pairDistance) {
+  let best = Infinity;
+  for (const a of ca.members) {
+    for (const b of cb.members) {
+      const d = clusterDistance(a, b, distanceMatrix, indexOf, pairDistance);
+      if (d < best) best = d;
+    }
+  }
+  return best;
+}
+
+function centroidOf(members) {
+  const withC = members.filter(hasCoords);
+  if (!withC.length) return null;
+  return {
+    lat: withC.reduce((s, m) => s + m.lat, 0) / withC.length,
+    lng: withC.reduce((s, m) => s + m.lng, 0) / withC.length
+  };
+}
+
+export function clusterSuperStops(superStops, depot, {
+  distanceMatrix = null,
+  indexOf = null,
+  pairDistance = null,
+  params = ROUTE_PARAMS
+} = {}) {
+  const plant = [];
+  const rest = [];
+  for (const site of superStops) {
+    if (hasCoords(depot) && hasCoords(site) && haversineMeters(depot, site) <= params.plantPocketM) plant.push(site);
+    else rest.push(site);
+  }
+  let clusters = rest.map((site, i) => ({ id: 'c' + i, sites: [site], members: site.members.slice() }));
+  let merged = true;
+  while (merged && clusters.length > 1) {
+    merged = false;
+    let bestI = -1;
+    let bestJ = -1;
+    let bestD = params.clusterRadiusM;
+    for (let i = 0; i < clusters.length; i++) {
+      for (let j = i + 1; j < clusters.length; j++) {
+        // Spec 7.4: merge clusters whose nearest members are within clusterRadiusM.
+        const d = nearestMembers(
+          { members: clusters[i].sites },
+          { members: clusters[j].sites },
+          distanceMatrix,
+          indexOf,
+          pairDistance
+        );
+        if (d <= bestD) { bestD = d; bestI = i; bestJ = j; }
+      }
+    }
+    if (bestI >= 0) {
+      const a = clusters[bestI];
+      const b = clusters[bestJ];
+      a.sites = a.sites.concat(b.sites);
+      a.members = a.members.concat(b.members);
+      clusters.splice(bestJ, 1);
+      merged = true;
+    }
+  }
+
+  const kept = [];
+  const singles = [];
+  for (const cluster of clusters) {
+    if (cluster.sites.length === 1) singles.push(cluster);
+    else kept.push(cluster);
+  }
+  for (const single of singles) {
+    let best = null;
+    let bestD = params.singletonAttachM;
+    for (const cluster of kept) {
+      const d = nearestMembers(
+        { members: single.sites },
+        { members: cluster.sites },
+        distanceMatrix,
+        indexOf,
+        pairDistance
+      );
+      if (d <= bestD) { bestD = d; best = cluster; }
+    }
+    if (best) {
+      best.sites = best.sites.concat(single.sites);
+      best.members = best.members.concat(single.members);
+    } else {
+      kept.push(single);
+    }
+  }
+
+  const out = [];
+  if (plant.length) {
+    out.push({
+      id: 'plant',
+      plant: true,
+      sites: plant,
+      members: plant.flatMap((s) => s.members),
+      centroid: centroidOf(plant)
+    });
+  }
+  kept.forEach((cluster, i) => {
+    out.push({
+      id: cluster.id || ('k' + i),
+      plant: false,
+      sites: cluster.sites,
+      members: cluster.members,
+      centroid: centroidOf(cluster.sites)
+    });
+  });
+  return out;
+}
+
+function pathCost(order, start, end, costFn) {
+  let total = 0;
+  let prev = start;
+  for (const node of order) {
+    if (prev) total += costFn(prev, node);
+    prev = node;
+  }
+  if (prev && end) total += costFn(prev, end);
   return total;
 }
 
-/** Nearest-neighbor tour + 2-opt. Stops without coordinates are street-clustered at the end. */
-export function nearestNeighbor(stops, start, end) {
-  const withC = stops.filter(hasCoords);
-  const without = stops.filter((s) => !hasCoords(s));
-  const remaining = withC.slice();
+function nearestNeighborOrder(nodes, start, costFn) {
+  const remaining = nodes.slice();
   const route = [];
-  let cur = hasCoords(start) ? start : null;
+  let cur = start;
   if (!cur && remaining.length) {
-    const c = {
-      lat: remaining.reduce((a, s) => a + s.lat, 0) / remaining.length,
-      lng: remaining.reduce((a, s) => a + s.lng, 0) / remaining.length
-    };
-    remaining.sort((a, b) => distanceKm(c, b) - distanceKm(c, a));
     route.push(remaining.shift());
     cur = route[0];
   }
@@ -70,27 +395,19 @@ export function nearestNeighbor(stops, start, end) {
     let best = 0;
     let bestD = Infinity;
     for (let i = 0; i < remaining.length; i++) {
-      const d = distanceKm(cur, remaining[i]);
+      const d = cur ? costFn(cur, remaining[i]) : 0;
       if (d < bestD) { bestD = d; best = i; }
     }
-    const next = remaining.splice(best, 1)[0];
-    route.push(next);
-    cur = next;
+    route.push(remaining.splice(best, 1)[0]);
+    cur = route[route.length - 1];
   }
-  let ordered = twoOpt(route, start, end);
-  if (hasCoords(end) && !hasCoords(start)) {
-    const rev = ordered.slice().reverse();
-    if (pathLengthKm(rev, start, end) < pathLengthKm(ordered, start, end)) ordered = rev;
-  }
-  const clusteredWithout = without.length > 1 ? clusterByStreet(without) : without;
-  return ordered.concat(clusteredWithout);
+  return route;
 }
 
-/** 2-opt improvement pass (cheap for daily routes of a few dozen stops). */
-export function twoOpt(route, start, end) {
+function twoOptOrder(route, start, end, costFn) {
   let best = route.slice();
-  if (best.length < 4) return best;
-  let bestLen = pathLengthKm(best, start, end);
+  if (best.length < 3) return best;
+  let bestLen = pathCost(best, start, end, costFn);
   let improved = true;
   let guard = 0;
   while (improved && guard++ < 50) {
@@ -98,7 +415,7 @@ export function twoOpt(route, start, end) {
     for (let i = 0; i < best.length - 1; i++) {
       for (let k = i + 1; k < best.length; k++) {
         const cand = best.slice(0, i).concat(best.slice(i, k + 1).reverse(), best.slice(k + 1));
-        const len = pathLengthKm(cand, start, end);
+        const len = pathCost(cand, start, end, costFn);
         if (len + 1e-9 < bestLen) { best = cand; bestLen = len; improved = true; }
       }
     }
@@ -106,10 +423,627 @@ export function twoOpt(route, start, end) {
   return best;
 }
 
-/**
- * Offline fallback: group stops by street, order streets by first appearance in the
- * current list, and walk each street in house-number order (alternating direction per street).
- */
+function heldKarpOrder(nodes, start, end, costFn) {
+  const n = nodes.length;
+  if (n === 0) return [];
+  if (n === 1) return nodes.slice();
+  const N = 1 << n;
+  const dp = Array.from({ length: N }, () => Array(n).fill(Infinity));
+  const prev = Array.from({ length: N }, () => Array(n).fill(-1));
+  for (let i = 0; i < n; i++) {
+    dp[1 << i][i] = start ? costFn(start, nodes[i]) : 0;
+  }
+  for (let mask = 1; mask < N; mask++) {
+    for (let j = 0; j < n; j++) {
+      if (!(mask & (1 << j))) continue;
+      const prevMask = mask ^ (1 << j);
+      if (!prevMask) continue;
+      for (let i = 0; i < n; i++) {
+        if (!(prevMask & (1 << i))) continue;
+        const cand = dp[prevMask][i] + costFn(nodes[i], nodes[j]);
+        if (cand < dp[mask][j]) {
+          dp[mask][j] = cand;
+          prev[mask][j] = i;
+        }
+      }
+    }
+  }
+  const full = N - 1;
+  let bestJ = 0;
+  let bestCost = Infinity;
+  for (let j = 0; j < n; j++) {
+    const extra = end ? costFn(nodes[j], end) : 0;
+    const c = dp[full][j] + extra;
+    if (c < bestCost) { bestCost = c; bestJ = j; }
+  }
+  const orderIdx = [];
+  let mask = full;
+  let j = bestJ;
+  while (j !== -1 && orderIdx.length < n) {
+    orderIdx.push(j);
+    const i = prev[mask][j];
+    mask ^= 1 << j;
+    j = i;
+  }
+  orderIdx.reverse();
+  return orderIdx.map((i) => nodes[i]);
+}
+
+function lastClusterHeadsHome(order, depot) {
+  if (!order.length || !hasCoords(depot)) return true;
+  const last = order[order.length - 1];
+  const prev = order.length > 1 ? order[order.length - 2] : depot;
+  if (!hasCoords(last.centroid) || !hasCoords(prev && prev.centroid ? prev.centroid : prev)) return true;
+  const from = prev.centroid || prev;
+  const before = haversineMeters(from, depot);
+  const after = haversineMeters(last.centroid, depot);
+  return after <= before + 250;
+}
+
+function corridorFarFirstScore(order, depot) {
+  if (!hasCoords(depot) || order.length < 2) return 0;
+  let score = 0;
+  for (let i = 1; i < order.length; i++) {
+    const prevD = hasCoords(order[i - 1].centroid) ? haversineMeters(order[i - 1].centroid, depot) : 0;
+    const curD = hasCoords(order[i].centroid) ? haversineMeters(order[i].centroid, depot) : 0;
+    if (curD + 50 < prevD) score += 1;
+  }
+  return score;
+}
+
+export function orderClusters(clusters, start, end, costFn, params = ROUTE_PARAMS) {
+  const plant = clusters.filter((c) => c.plant);
+  const rest = clusters.filter((c) => !c.plant);
+  const solve = (nodes, from, to) => {
+    if (nodes.length <= params.clusterTspExactMax) return heldKarpOrder(nodes, from, to, costFn);
+    return twoOptOrder(nearestNeighborOrder(nodes, from, costFn), from, to, costFn);
+  };
+
+  const candidates = [];
+  if (plant.length) {
+    const plantNode = plant[0];
+    const afterPlant = solve(rest, plantNode, end);
+    candidates.push([plantNode].concat(afterPlant));
+    const beforePlant = solve(rest, start, plantNode);
+    candidates.push(beforePlant.concat([plantNode]));
+  } else {
+    candidates.push(solve(rest, start, end));
+  }
+
+  const scored = candidates.map((order) => {
+    const reversed = order.slice().reverse();
+    return [order, reversed];
+  }).flat();
+
+  let best = scored[0] || [];
+  let bestCost = Infinity;
+  for (const order of scored) {
+    if (plant.length) {
+      const idx = order.findIndex((c) => c.plant);
+      if (idx !== 0 && idx !== order.length - 1) continue;
+    }
+    const cost = pathCost(order, start, end, costFn);
+    const home = lastClusterHeadsHome(order, end || start);
+    const far = corridorFarFirstScore(order, start);
+    const rank = cost - (home ? 15 : 0) - far * 2;
+    if (rank < bestCost) { bestCost = rank; best = order; }
+  }
+  return best;
+}
+
+function houseNum(stop) {
+  return parseAddressParts(stop.address).num;
+}
+
+function isCorridor(stops, params) {
+  if (stops.length < 3) return false;
+  const keys = new Map();
+  for (const stop of stops) {
+    const key = streetKey(stop.address) || streetNameOnly(stop.address);
+    if (!key) continue;
+    keys.set(key, (keys.get(key) || 0) + 1);
+  }
+  for (const count of keys.values()) if (count >= 3) return true;
+  if (stops.every(hasCoords)) {
+    const origin = stops[0];
+    const along = stops.filter((s) => haversineMeters(origin, s) <= params.corridorRoadM * 20);
+    return along.length >= 3 && keys.size <= 2;
+  }
+  return false;
+}
+
+function orderCorridor(stops, start, depot) {
+  const sorted = stops.slice().sort((a, b) => {
+    const na = houseNum(a);
+    const nb = houseNum(b);
+    if (na == null && nb == null) return 0;
+    if (na == null) return 1;
+    if (nb == null) return -1;
+    return na - nb;
+  });
+  if (!hasCoords(depot) || !sorted.every(hasCoords)) return sorted;
+  const farFirst = sorted.slice().sort((a, b) => haversineMeters(depot, b) - haversineMeters(depot, a));
+  return farFirst;
+}
+
+function orderSiteMembers(members, start) {
+  return members.slice().sort((a, b) => {
+    const na = houseNum(a);
+    const nb = houseNum(b);
+    if (na != null && nb != null && na !== nb) {
+      if (start && hasCoords(start) && hasCoords(a) && hasCoords(b)) {
+        const aFirst = haversineMeters(start, a) <= haversineMeters(start, b);
+        return aFirst ? -1 : 1;
+      }
+      return na - nb;
+    }
+    return String(a.address || '').localeCompare(String(b.address || ''));
+  });
+}
+
+function orderClusterSites(cluster, start, end, costFn, params) {
+  const sites = cluster.sites.slice();
+  if (isCorridor(cluster.members, params) && cluster.members.length >= 3) {
+    const orderedMembers = orderCorridor(cluster.members, start, end);
+    const seen = new Set();
+    const orderedSites = [];
+    for (const stop of orderedMembers) {
+      const site = sites.find((s) => s.members.includes(stop));
+      if (site && !seen.has(site.id)) {
+        seen.add(site.id);
+        orderedSites.push(site);
+      }
+    }
+    return orderedSites;
+  }
+  if (sites.length <= params.inClusterExactMax) {
+    return heldKarpOrder(sites, start, end, costFn);
+  }
+  return twoOptOrder(nearestNeighborOrder(sites, start, costFn), start, end, costFn);
+}
+
+function flattenClusters(clusterOrder, start, end, costFn, params) {
+  const stops = [];
+  let cursor = start;
+  clusterOrder.forEach((cluster, idx) => {
+    const next = clusterOrder[idx + 1];
+    const exit = next ? next.centroid : end;
+    const sites = orderClusterSites(cluster, cursor, exit, costFn, params);
+    cluster.sites = sites;
+    for (const site of sites) {
+      const members = orderSiteMembers(site.members, cursor);
+      site.members = members;
+      for (const stop of members) {
+        stop.clusterId = cluster.id;
+        stop.siteId = site.id;
+        stops.push(stop);
+        cursor = hasCoords(stop) ? stop : cursor;
+      }
+    }
+  });
+  return stops;
+}
+
+function clusterRuns(stops) {
+  const runs = [];
+  for (const stop of stops) {
+    const id = stop.clusterId || '';
+    if (!runs.length || runs[runs.length - 1] !== id) runs.push(id);
+  }
+  return runs;
+}
+
+function clustersIntact(stops) {
+  const seen = new Set();
+  let prev = null;
+  for (const stop of stops) {
+    const id = stop.clusterId;
+    if (id !== prev) {
+      if (seen.has(id)) return false;
+      seen.add(id);
+      prev = id;
+    }
+  }
+  const siteSeen = new Map();
+  stops.forEach((stop, i) => {
+    if (!stop.siteId) return;
+    if (!siteSeen.has(stop.siteId)) siteSeen.set(stop.siteId, i);
+    else if (i !== siteSeen.get(stop.siteId) + 1 && stops[i - 1].siteId !== stop.siteId) return false;
+    siteSeen.set(stop.siteId, i);
+  });
+  return true;
+}
+
+function constrainedImprove(stops, start, end, costFn) {
+  let best = stops.slice();
+  let bestCost = pathCost(best, start, end, costFn);
+  let improved = true;
+  let guard = 0;
+  while (improved && guard++ < 20 && best.length >= 4) {
+    improved = false;
+    for (let i = 0; i < best.length - 1; i++) {
+      for (let k = i + 1; k < best.length; k++) {
+        const cand = best.slice(0, i).concat(best.slice(i, k + 1).reverse(), best.slice(k + 1));
+        if (!clustersIntact(cand)) continue;
+        const c = pathCost(cand, start, end, costFn);
+        if (c + 1e-6 < bestCost) { best = cand; bestCost = c; improved = true; }
+      }
+    }
+    for (let i = 0; i < best.length; i++) {
+      for (let j = 0; j < best.length; j++) {
+        if (i === j) continue;
+        const cand = best.slice();
+        const [moved] = cand.splice(i, 1);
+        cand.splice(j, 0, moved);
+        if (!clustersIntact(cand)) continue;
+        const c = pathCost(cand, start, end, costFn);
+        if (c + 1e-6 < bestCost) { best = cand; bestCost = c; improved = true; }
+      }
+    }
+  }
+  return best;
+}
+
+const WEEKDAYS = {
+  sun: 0, sunday: 0, mon: 1, monday: 1, tue: 2, tues: 2, tuesday: 2,
+  wed: 3, wednesday: 3, thu: 4, thur: 4, thurs: 4, thursday: 4,
+  fri: 5, friday: 5, sat: 6, saturday: 6
+};
+
+function parseClock(text) {
+  const m = String(text || '').trim().match(/^(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?$/i);
+  if (!m) return null;
+  let h = parseInt(m[1], 10);
+  const min = m[2] ? parseInt(m[2], 10) : 0;
+  const ap = (m[3] || '').toLowerCase();
+  if (ap.startsWith('p') && h < 12) h += 12;
+  if (ap.startsWith('a') && h === 12) h = 0;
+  if (!ap && h <= 7) h += 12;
+  return h * 60 + min;
+}
+
+export function parseTimeWindows(notes, weekday = null) {
+  const text = String(notes || '');
+  const windows = { openMinutes: null, closeMinutes: null, avoid: [], raw: text };
+  if (!text.trim()) return windows;
+
+  const dayHits = [];
+  const dayRe = /\b(sun(?:day)?|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?)\b/gi;
+  let dm;
+  while ((dm = dayRe.exec(text))) {
+    const key = dm[1].toLowerCase();
+    if (WEEKDAYS[key] != null) dayHits.push(WEEKDAYS[key]);
+  }
+  const appliesToday = weekday == null || !dayHits.length || dayHits.includes(weekday);
+
+  const open = text.match(/\bopens?\s+at\s+(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)/i);
+  if (open) windows.openMinutes = parseClock(open[1]);
+
+  const close = text.match(/\bcloses?\s+at\s+(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)(?:\s+on\s+([a-z]+))?/i);
+  if (close) {
+    const dayWord = close[2] ? WEEKDAYS[close[2].toLowerCase()] : null;
+    if (dayWord == null || weekday == null || dayWord === weekday) {
+      if (appliesToday) windows.closeMinutes = parseClock(close[1]);
+    }
+  } else if (appliesToday) {
+    const close2 = text.match(/\bclose\s+at\s+(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)/i);
+    if (close2) windows.closeMinutes = parseClock(close2[1]);
+  }
+
+  const lunch = text.match(/\blunch\s+(\d{1,2})(?::(\d{2}))?\s*[-–]\s*(\d{1,2})(?::(\d{2}))?/i);
+  if (lunch) {
+    let a = parseInt(lunch[1], 10);
+    let b = parseInt(lunch[3], 10);
+    if (a < 8) a += 12;
+    if (b <= 8) b += 12;
+    windows.avoid.push({ start: a * 60 + (lunch[2] ? parseInt(lunch[2], 10) : 0), end: b * 60 + (lunch[4] ? parseInt(lunch[4], 10) : 0) });
+  }
+  return windows;
+}
+
+function weekdayFromDate(value) {
+  if (value == null || value === '') return null;
+  if (typeof value === 'number' && value >= 0 && value <= 6) return value;
+  const key = String(value).toLowerCase();
+  if (WEEKDAYS[key] != null) return WEEKDAYS[key];
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d.getDay();
+}
+
+function minutesNow(opts) {
+  if (Number.isFinite(opts.routeStartMinutes)) return opts.routeStartMinutes;
+  const d = opts.now instanceof Date ? opts.now : new Date();
+  return d.getHours() * 60 + d.getMinutes();
+}
+
+function estimateArrivals(stops, start, durationFn, startMinutes, serviceMinutes) {
+  let t = startMinutes;
+  let prev = start;
+  return stops.map((stop) => {
+    if (prev && hasCoords(prev) && hasCoords(stop)) t += durationFn(prev, stop) / 60;
+    const arrival = t;
+    t += serviceMinutes;
+    prev = hasCoords(stop) ? stop : prev;
+    return arrival;
+  });
+}
+
+function windowViolation(stop, arrival, weekday) {
+  const win = parseTimeWindows(stop.notes, weekday);
+  if (win.openMinutes != null && arrival + 0.5 < win.openMinutes) return { type: 'early', wait: win.openMinutes - arrival, win };
+  if (win.closeMinutes != null && arrival > win.closeMinutes) return { type: 'late', win };
+  for (const block of win.avoid) {
+    if (arrival >= block.start && arrival < block.end) return { type: 'avoid', wait: block.end - arrival, win };
+  }
+  return null;
+}
+
+function repairTimeWindows(stops, start, durationFn, opts, params) {
+  const weekday = weekdayFromDate(opts.weekday != null ? opts.weekday : opts.routeDate);
+  const startMinutes = minutesNow(opts);
+  let order = stops.slice();
+  const warnings = [];
+
+  const arrivalsOf = (list) => estimateArrivals(list, start, durationFn, startMinutes, params.serviceMinutesPerStop);
+
+  const tryReorderWithin = (list, idx) => {
+    const clusterId = list[idx].clusterId;
+    const siteId = list[idx].siteId;
+    const positions = list.map((s, i) => (s.clusterId === clusterId ? i : -1)).filter((i) => i >= 0);
+    if (positions.length < 2) return list;
+    const block = positions.map((i) => list[i]);
+    const siteGroups = [];
+    for (const stop of block) {
+      const last = siteGroups[siteGroups.length - 1];
+      if (last && last[0].siteId === stop.siteId) last.push(stop);
+      else siteGroups.push([stop]);
+    }
+    const target = siteGroups.findIndex((g) => g[0].siteId === siteId);
+    if (target < 0) return list;
+    const moved = siteGroups.splice(target, 1)[0];
+    const violation = windowViolation(list[idx], arrivalsOf(list)[idx], weekday);
+    if (violation && violation.type === 'early') siteGroups.push(moved);
+    else siteGroups.unshift(moved);
+    const rebuilt = siteGroups.flat();
+    const next = list.slice();
+    positions.forEach((pos, i) => { next[pos] = rebuilt[i]; });
+    return next;
+  };
+
+  for (let pass = 0; pass < 3; pass++) {
+    const arrivals = arrivalsOf(order);
+    let changed = false;
+    for (let i = 0; i < order.length; i++) {
+      const v = windowViolation(order[i], arrivals[i], weekday);
+      if (!v) continue;
+      const repaired = tryReorderWithin(order, i);
+      if (repaired !== order && clustersIntact(repaired)) {
+        const nextArr = arrivalsOf(repaired);
+        const nv = windowViolation(repaired.find((s) => s.id === order[i].id) || repaired[i], nextArr[repaired.findIndex((s) => s.id === order[i].id)], weekday);
+        if (!nv || (nv.wait || 0) < (v.wait || 0) || nv.type !== v.type) {
+          order = repaired;
+          changed = true;
+          break;
+        }
+      }
+      if (v.type === 'early' || v.type === 'avoid') {
+        const clusterId = order[i].clusterId;
+        const clusterStops = order.filter((s) => s.clusterId === clusterId);
+        const rest = order.filter((s) => s.clusterId !== clusterId);
+        const moved = rest.concat(clusterStops);
+        if (clustersIntact(moved)) {
+          order = moved;
+          changed = true;
+          break;
+        }
+      } else if (v.type === 'late') {
+        const clusterId = order[i].clusterId;
+        const clusterStops = order.filter((s) => s.clusterId === clusterId);
+        const rest = order.filter((s) => s.clusterId !== clusterId);
+        const moved = clusterStops.concat(rest);
+        if (clustersIntact(moved) && !(clusterStops[0] && clusterStops[0].clusterId === 'plant' && rest.length)) {
+          order = moved;
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
+  const arrivals = arrivalsOf(order);
+  let waitBudget = 0;
+  for (let i = 0; i < order.length; i++) {
+    const v = windowViolation(order[i], arrivals[i] + waitBudget, weekday);
+    if (!v) {
+      order[i].timeWindowWarning = '';
+      order[i].timeWindowKind = '';
+      continue;
+    }
+    if ((v.type === 'early' || v.type === 'avoid') && v.wait <= params.maxWaitMinutes) {
+      waitBudget += v.wait;
+      order[i].timeWindowWarning = '';
+      order[i].timeWindowKind = '';
+      continue;
+    }
+    const label = timeWindowWarningText(v.type);
+    order[i].timeWindowWarning = label;
+    order[i].timeWindowKind = v.type;
+    warnings.push(label);
+  }
+  return { stops: order, warnings, arrivals: arrivalsOf(order) };
+}
+
+function zipOf(address) {
+  return parseAddressParts(address).zip || '';
+}
+
+function placeUnmappedStops(mappedOrdered, unmapped, clusters, originalPending = []) {
+  const placed = mappedOrdered.slice();
+  const flagged = [];
+  for (const stop of unmapped) {
+    stop.needsPin = true;
+    stop.geocodeQuality = stop.geocodeQuality || 'failed';
+    flagged.push(stop);
+    const key = streetKey(stop.address);
+    const name = streetNameOnly(stop.address);
+    const zip = zipOf(stop.address);
+    let insertAt = -1;
+    for (let i = 0; i < placed.length; i++) {
+      if (streetKey(placed[i].address) === key || (name && streetNameOnly(placed[i].address) === name)) {
+        insertAt = i + 1;
+        const num = houseNum(stop);
+        const other = houseNum(placed[i]);
+        if (num != null && other != null && num < other) insertAt = i;
+      }
+    }
+    if (insertAt < 0) {
+      let bestCluster = null;
+      let bestScore = 0;
+      for (const cluster of clusters) {
+        let score = 0;
+        for (const member of cluster.members) {
+          if (streetKey(member.address) === key || (name && streetNameOnly(member.address) === name)) score += 3;
+          else if (name && streetNameOnly(member.address).split(' ')[0] === name.split(' ')[0]) score += 1;
+          else if (zip && zipOf(member.address) === zip) score += 0.25;
+        }
+        if (score > bestScore) { bestScore = score; bestCluster = cluster; }
+      }
+      if (!bestCluster && originalPending.length) {
+        const idx = originalPending.findIndex((s) => s.id === stop.id);
+        const neighbor = [originalPending[idx - 1], originalPending[idx + 1]].find((s) => s && hasCoords(s));
+        if (neighbor) {
+          const placedNeighbor = placed.find((s) => s.id === neighbor.id);
+          if (placedNeighbor) bestCluster = clusters.find((c) => c.id === placedNeighbor.clusterId) || { id: placedNeighbor.clusterId };
+        }
+      }
+      if (bestCluster) {
+        const lastIdx = placed.map((s) => s.clusterId).lastIndexOf(bestCluster.id);
+        insertAt = lastIdx >= 0 ? lastIdx + 1 : placed.length;
+        stop.clusterId = bestCluster.id;
+      }
+    } else {
+      stop.clusterId = placed[Math.max(0, insertAt - 1)] && placed[Math.max(0, insertAt - 1)].clusterId;
+    }
+    if (insertAt < 0 || (insertAt === placed.length && placed.length)) {
+      // Never append after the sweep: park the stop inside the nearest non-plant cluster run.
+      const fallback = clusters.find((c) => !c.plant) || clusters[0];
+      if (fallback) {
+        const lastIdx = placed.map((s) => s.clusterId).lastIndexOf(fallback.id);
+        insertAt = lastIdx >= 0 ? lastIdx + 1 : 0;
+        if (insertAt === placed.length && lastIdx >= 0) insertAt = lastIdx;
+        stop.clusterId = fallback.id;
+      } else {
+        insertAt = 0;
+      }
+    }
+    placed.splice(insertAt, 0, stop);
+  }
+  return { stops: placed, flagged };
+}
+
+function buildIndex(points) {
+  const indexOf = new Map();
+  points.forEach((p, i) => indexOf.set(p, i));
+  return indexOf;
+}
+
+function haversineMatrix(points) {
+  return points.map((a) => points.map((b) => (hasCoords(a) && hasCoords(b) ? haversineMeters(a, b) : 1e9)));
+}
+
+function durationFromDistance(distanceMatrix) {
+  return distanceMatrix.map((row) => row.map((m) => (Number.isFinite(m) ? m / 12 : 1e7)));
+}
+
+export function planPendingRoute(pendingStops, start, end, opts = {}) {
+  const params = routeParams(opts.params);
+  const pending = dedupeStops(pendingStops.map(cloneStop));
+  pending.forEach((s) => {
+    s.needsPin = s.needsPin === true;
+    s.timeWindowWarning = s.timeWindowWarning || '';
+    s.timeWindowKind = s.timeWindowKind || '';
+  });
+
+  const mapped = pending.filter(hasCoords);
+  const unmapped = pending.filter((s) => !hasCoords(s));
+  if (mapped.length < 2) {
+    const ordered = clusterByStreet(pending);
+    ordered.forEach((s) => { if (!hasCoords(s)) s.needsPin = true; });
+    return {
+      stops: ordered,
+      mode: mapped.length ? 'coords' : 'street',
+      warnings: unmapped.length ? ['pin'] : [],
+      clusters: [],
+      distanceMeters: null
+    };
+  }
+
+  const points = [];
+  if (hasCoords(start)) points.push(start);
+  mapped.forEach((s) => points.push(s));
+  if (hasCoords(end) && end !== start) points.push(end);
+  const indexOf = buildIndex(points);
+  const distanceMatrix = opts.distanceMatrix && opts.distanceMatrix.length === points.length
+    ? opts.distanceMatrix
+    : haversineMatrix(points);
+  const durationMatrix = opts.durationMatrix && opts.durationMatrix.length === points.length
+    ? opts.durationMatrix
+    : durationFromDistance(distanceMatrix);
+  const pairDistance = opts.pairDistance || pairLookupFromMatrix(points, distanceMatrix);
+  const pairDuration = opts.pairDuration || ((a, b) => {
+    const meters = pairDistance(a, b);
+    return Number.isFinite(meters) ? meters / 12 : 1e7;
+  });
+
+  const siteCost = (a, b) => clusterDistance(a, b, distanceMatrix, indexOf, pairDistance);
+  const sites = groupSameSiteStops(mapped, { distanceMatrix, indexOf, pairDistance, params });
+  const clusters = clusterSuperStops(sites, start, { distanceMatrix, indexOf, pairDistance, params });
+  const clusterCost = (a, b) => {
+    if (a && b && a.sites && b.sites) {
+      return nearestMembers({ members: a.sites }, { members: b.sites }, distanceMatrix, indexOf, pairDistance);
+    }
+    const ac = a.centroid || a;
+    const bc = b.centroid || b;
+    if (hasCoords(ac) && hasCoords(bc)) return haversineMeters(ac, bc);
+    if (hasCoords(a) && hasCoords(bc)) return haversineMeters(a, bc);
+    if (hasCoords(ac) && hasCoords(b)) return haversineMeters(ac, b);
+    return siteCost(a, b);
+  };
+  const clusterOrder = orderClusters(clusters, start, end, clusterCost, params);
+  let ordered = flattenClusters(clusterOrder, start, end, (a, b) => {
+    const stopA = a.members ? a.members[0] : a;
+    const stopB = b.members ? b.members[0] : b;
+    return durationBetween(stopA, stopB, durationMatrix, distanceMatrix, indexOf, pairDuration, pairDistance)
+      + leftArrivalPenaltyMeters(stopB, null, params)
+      + unprotectedLeftPenaltyMeters(stopA, stopB, params);
+  }, params);
+
+  ordered = constrainedImprove(ordered, start, end, (a, b) => durationBetween(a, b, durationMatrix, distanceMatrix, indexOf, pairDuration, pairDistance));
+
+  const placed = placeUnmappedStops(ordered, unmapped, clusters, pending);
+  const repaired = repairTimeWindows(placed.stops, start, (a, b) => durationBetween(a, b, durationMatrix, distanceMatrix, indexOf, pairDuration, pairDistance), opts, params);
+
+  let distanceMeters = 0;
+  let prev = start;
+  for (const stop of repaired.stops) {
+    if (hasCoords(prev) && hasCoords(stop)) distanceMeters += metersBetween(prev, stop, distanceMatrix, indexOf, pairDistance);
+    if (hasCoords(stop)) prev = stop;
+  }
+  if (hasCoords(prev) && hasCoords(end)) distanceMeters += metersBetween(prev, end, distanceMatrix, indexOf, pairDistance);
+
+  const warnings = repaired.warnings.concat(placed.flagged.length ? ['pin'] : []);
+  return {
+    stops: repaired.stops,
+    mode: (opts.distanceMatrix || opts.pairDistance) ? 'osrm' : 'coords',
+    warnings,
+    clusters: clusterOrder,
+    clusterRuns: clusterRuns(repaired.stops),
+    distanceMeters: Math.round(distanceMeters),
+    arrivals: repaired.arrivals
+  };
+}
+
 export function clusterByStreet(stops) {
   const groups = new Map();
   stops.forEach((s, idx) => {
@@ -136,92 +1070,55 @@ export function clusterByStreet(stops) {
   return out;
 }
 
+function lastWorkedStop(finished) {
+  return [...finished].reverse().find((s) => isWorkedStatus(s.status) && hasCoords(s)) || null;
+}
+
+function resolveStart(finished, start, currentGps) {
+  const lastWorked = lastWorkedStop(finished);
+  if (lastWorked) return lastWorked;
+  if (hasCoords(currentGps)) return currentGps;
+  if (hasCoords(start)) return start;
+  return start || null;
+}
+
 /**
  * Synchronous offline optimizer with pending-only guard:
  * completed / attempted / skipped stops stay fixed at the front in their current order,
- * and only pending stops are reordered (anchored from the last completed stop if mid-route).
+ * and only pending stops are reordered. Skipped stops never become the start anchor.
  */
-export function optimizePendingStops(stops, start = null, end = null) {
+export function optimizePendingStops(stops, start = null, end = null, opts = {}) {
   const finished = stops.filter((s) => s.status !== 'pending');
   const pending = stops.filter((s) => s.status === 'pending');
   if (pending.length <= 1) {
-    return { stops: stops.slice(), mode: 'unchanged', mappedCount: pending.filter(hasCoords).length, unmappedCount: pending.filter((s) => !hasCoords(s)).length };
+    return { stops: stops.slice(), mode: 'unchanged', mappedCount: pending.filter(hasCoords).length, unmappedCount: pending.filter((s) => !hasCoords(s)).length, warnings: [] };
   }
-  const lastWorked = [...finished].reverse().find(hasCoords);
-  const effectiveStart = lastWorked || (hasCoords(start) ? start : null);
-  const effectiveEnd = hasCoords(end) ? end : null;
-
+  const effectiveStart = resolveStart(finished, start, opts.currentGps);
+  const effectiveEnd = hasCoords(end) ? end : (end || start);
   const mappedCount = pending.filter(hasCoords).length;
   const unmappedCount = pending.length - mappedCount;
-  let orderedPending;
-  let mode;
-  if (mappedCount >= 2) {
-    orderedPending = nearestNeighbor(pending, effectiveStart, effectiveEnd);
-    mode = 'coords';
-  } else {
-    orderedPending = clusterByStreet(pending);
-    mode = 'street';
-  }
+  const planned = planPendingRoute(pending, effectiveStart, effectiveEnd, opts);
   return {
-    stops: finished.concat(orderedPending),
-    mode,
+    stops: finished.concat(planned.stops),
+    mode: planned.mode,
     mappedCount,
-    unmappedCount
+    unmappedCount,
+    warnings: planned.warnings,
+    distanceMeters: planned.distanceMeters,
+    clusters: planned.clusters,
+    arrivals: planned.arrivals
   };
 }
 
-// ---------------- Real Road Optimization (Nominatim + OSRM) ----------------
-function normAddrKey(addr) {
-  return String(addr || '').trim().toLowerCase().replace(/\s+/g, ' ');
+export async function geocodeAddressNominatim(address, { geocodeCache = null, signal = null, timeoutMs = 6000, fetchImpl = null, siblingStops = [] } = {}) {
+  const hit = await geocodeAddress(address, { geocodeCache, signal, timeoutMs, fetchImpl, siblingStops });
+  if (!hit || !hasCoords(hit) || hit.rejected) return null;
+  return { lat: hit.lat, lng: hit.lng, fromCache: !!hit.fromCache, quality: hit.quality, needsPin: !!hit.needsPin, side: hit.side || null };
 }
 
-function sleep(ms, signal) {
-  return new Promise((resolve, reject) => {
-    const id = setTimeout(resolve, ms);
-    if (signal) {
-      signal.addEventListener('abort', () => { clearTimeout(id); reject(new Error('Aborted')); }, { once: true });
-    }
-  });
-}
-
-/** Geocode one address via free OpenStreetMap Nominatim (respects cache). */
-export async function geocodeAddressNominatim(address, { geocodeCache = null, signal = null, timeoutMs = 6000 } = {}) {
-  const clean = String(address || '').trim();
-  if (!clean) return null;
-  const key = normAddrKey(clean);
-  if (geocodeCache && geocodeCache[key] && hasCoords(geocodeCache[key])) {
-    return { lat: geocodeCache[key].lat, lng: geocodeCache[key].lng, fromCache: true };
-  }
-  if (typeof fetch !== 'function') return null;
-
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  if (signal) signal.addEventListener('abort', () => ctrl.abort(), { once: true });
-
-  try {
-    const url = `${NOMINATIM_URL}?format=json&limit=1&q=${encodeURIComponent(clean)}`;
-    const res = await fetch(url, {
-      signal: ctrl.signal,
-      headers: { Accept: 'application/json' }
-    });
-    if (!res.ok) return null;
-    const rows = await res.json();
-    if (!Array.isArray(rows) || !rows.length) return null;
-    const lat = Number(rows[0].lat);
-    const lng = Number(rows[0].lon);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-    if (geocodeCache) geocodeCache[key] = { lat, lng, at: Date.now() };
-    return { lat, lng, fromCache: false };
-  } catch (_) {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/** Fetch real road driving duration (seconds) & distance (meters) matrix from public OSRM. */
-export async function fetchOsrmTable(points, { signal = null, timeoutMs = 9000 } = {}) {
-  if (typeof fetch !== 'function' || !Array.isArray(points) || points.length < 2) return null;
+export async function fetchOsrmTable(points, { signal = null, timeoutMs = 9000, fetchImpl = null } = {}) {
+  const fetchFn = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  if (!fetchFn || !Array.isArray(points) || points.length < 2) return null;
   const coordStr = points.map((p) => `${Number(p.lng).toFixed(6)},${Number(p.lat).toFixed(6)}`).join(';');
   const url = `${OSRM_TABLE_URL}${coordStr}?annotations=duration,distance`;
 
@@ -230,7 +1127,7 @@ export async function fetchOsrmTable(points, { signal = null, timeoutMs = 9000 }
   if (signal) signal.addEventListener('abort', () => ctrl.abort(), { once: true });
 
   try {
-    const res = await fetch(url, { signal: ctrl.signal, headers: { Accept: 'application/json' } });
+    const res = await fetchFn(url, { signal: ctrl.signal, headers: { Accept: 'application/json' } });
     if (!res.ok) return null;
     const json = await res.json();
     if (json.code !== 'Ok' || !Array.isArray(json.durations)) return null;
@@ -259,7 +1156,6 @@ function matrixCost(order, durations, startIdx, endIdx) {
   return total;
 }
 
-/** Solve driving-time TSP on an OSRM duration matrix with nearest-neighbor + 2-opt. */
 export function solveDurationMatrix(stopIndices, durations, startIdx = null, endIdx = null) {
   const remaining = stopIndices.slice();
   const route = [];
@@ -280,7 +1176,6 @@ export function solveDurationMatrix(stopIndices, durations, startIdx = null, end
     route.push(next);
     cur = next;
   }
-  // 2-opt pass on driving duration matrix (handles asymmetric one-way roads accurately).
   let best = route.slice();
   let bestCost = matrixCost(best, durations, startIdx, endIdx);
   let improved = true;
@@ -302,57 +1197,99 @@ export function solveDurationMatrix(stopIndices, durations, startIdx = null, end
   return { order: best, durationSec: bestCost };
 }
 
+function applyHitToStop(stop, hit) {
+  if (!hit || !hasCoords(hit) || hit.rejected) {
+    stop.needsPin = true;
+    stop.geocodeQuality = (hit && hit.quality) || 'failed';
+    return false;
+  }
+  stop.lat = hit.lat;
+  stop.lng = hit.lng;
+  stop.geocodeQuality = hit.quality || 'point';
+  stop.needsPin = !!hit.needsPin || hit.quality === 'street' || hit.quality === 'outlier';
+  if (hit.side) stop.addressSide = hit.side;
+  return true;
+}
+
 /**
  * Full async real-road optimizer:
  * 1. Keeps completed/attempted/skipped stops untouched at the front.
- * 2. Geocodes unmapped pending stops + depots via Nominatim (using cache first).
- * 3. Optimizes pending stops by OSRM real driving time (with 2-opt).
- * 4. Automatically falls back to offline coords / street clustering if offline or API fails.
+ * 2. Geocodes unmapped pending stops + depots (pin → cache → Nominatim → Census).
+ * 3. Cluster-then-sweep on the OSRM matrix, with time-window repair.
+ * 4. Falls back to offline coords / street clustering if offline or API fails.
  */
 export async function optimizeRoadRoute(stops, start = null, end = null, {
   geocodeCache = null,
   onProgress = null,
   signal = null,
-  maxNetworkGeocodes = 35
+  maxNetworkGeocodes = ROUTE_PARAMS.maxNetworkGeocodes,
+  fetchImpl = null,
+  distanceMatrix = null,
+  durationMatrix = null,
+  pairDistance = null,
+  pairDuration = null,
+  routeDate = null,
+  routeStartMinutes = null,
+  weekday = null,
+  currentGps = null,
+  rateLimitMs = ROUTE_PARAMS.nominatimMinIntervalMs,
+  params = null
 } = {}) {
   const finished = stops.filter((s) => s.status !== 'pending');
   const pending = stops.filter((s) => s.status === 'pending');
   if (pending.length <= 1) {
-    return { stops: stops.slice(), mode: 'unchanged', durationSec: null, distanceMeters: null, geocodedCount: 0, unmappedCount: 0 };
+    return { stops: stops.slice(), mode: 'unchanged', durationSec: null, distanceMeters: null, geocodedCount: 0, unmappedCount: 0, warnings: [] };
   }
 
   const online = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
-  if (!online) {
-    const fb = optimizePendingStops(stops, start, end);
-    return { ...fb, durationSec: null, distanceMeters: null, geocodedCount: 0 };
+  const planOpts = { routeDate, routeStartMinutes, weekday, currentGps, params };
+  if (!online && !distanceMatrix) {
+    const fb = optimizePendingStops(stops, start, end, planOpts);
+    return { ...fb, durationSec: null, distanceMeters: fb.distanceMeters || null, geocodedCount: 0 };
   }
 
   let geocodedCount = 0;
   let networkCalls = 0;
+  const siblings = pending.concat(start && start.address ? [start] : [], end && end.address ? [end] : []);
 
   async function ensureCoords(obj) {
     if (!obj) return null;
+    if (hasCoords(obj) && (obj.pinSet || obj.hasCustomPin)) return obj;
     if (hasCoords(obj)) return obj;
-    if (!obj.address || networkCalls >= maxNetworkGeocodes) return obj;
-    const hit = await geocodeAddressNominatim(obj.address, { geocodeCache, signal });
-    if (hit) {
-      obj.lat = hit.lat;
-      obj.lng = hit.lng;
-      geocodedCount++;
-      if (!hit.fromCache) {
-        networkCalls++;
-        if (networkCalls < maxNetworkGeocodes) {
-          try { await sleep(1050, signal); } catch (_) { return obj; }
-        }
+    if (!obj.address || networkCalls >= maxNetworkGeocodes) {
+      if (!hasCoords(obj)) obj.needsPin = true;
+      return obj;
+    }
+    const hit = await geocodeAddress(obj, {
+      geocodeCache,
+      siblingStops: siblings,
+      fetchImpl,
+      signal,
+      nominatimMinIntervalMs: rateLimitMs,
+      censusMinIntervalMs: rateLimitMs > 0 ? ROUTE_PARAMS.censusMinIntervalMs : 0,
+      backoffMs: rateLimitMs > 0 ? ROUTE_PARAMS.geocodeBackoffMs : 0
+    });
+    if (hit && hasCoords(hit) && !hit.rejected) {
+      const streetMates = siblings.filter((s) => s !== obj && hasCoords(s) && streetNameOnly(s.address) === streetNameOnly(obj.address));
+      const checked = rejectStreetOutlier(hit, streetMates);
+      if (checked.rejected) {
+        applyHitToStop(obj, checked);
+      } else {
+        applyHitToStop(obj, hit);
+        geocodedCount++;
       }
+      if (!hit.fromCache) networkCalls++;
+    } else {
+      applyHitToStop(obj, hit);
     }
     return obj;
   }
 
-  const lastWorked = [...finished].reverse().find(hasCoords);
-  let effectiveStart = lastWorked || (start && (hasCoords(start) || start.address) ? { ...start } : null);
-  let effectiveEnd = end && (hasCoords(end) || end.address) ? { ...end } : null;
+  let effectiveStart = resolveStart(finished, start && (hasCoords(start) || start.address) ? { ...start } : start, currentGps);
+  let effectiveEnd = end && (hasCoords(end) || end.address) ? { ...end } : (start ? { ...start } : null);
 
+  if (effectiveStart && !effectiveStart.id) effectiveStart.id = 'depot-start';
+  if (effectiveEnd && !effectiveEnd.id) effectiveEnd.id = effectiveEnd === effectiveStart || (start && end && start.address === end.address) ? 'depot-start' : 'depot-end';
   if (effectiveStart && !hasCoords(effectiveStart)) await ensureCoords(effectiveStart);
   if (effectiveEnd && !hasCoords(effectiveEnd)) await ensureCoords(effectiveEnd);
 
@@ -365,44 +1302,86 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
   }
 
   const mapped = pending.filter(hasCoords);
-  const unmapped = pending.filter((s) => !hasCoords(s));
-
   if (mapped.length >= 2 && mapped.length <= 95) {
     if (onProgress) onProgress({ stage: 'routing', current: mapped.length, total: mapped.length });
-    const points = [];
-    let startIdx = null;
-    let endIdx = null;
-    if (hasCoords(effectiveStart)) { startIdx = points.length; points.push(effectiveStart); }
-    const stopIndices = [];
-    for (const s of mapped) { stopIndices.push(points.length); points.push(s); }
-    if (hasCoords(effectiveEnd)) { endIdx = points.length; points.push(effectiveEnd); }
-
-    const table = await fetchOsrmTable(points, { signal });
-    if (table && table.durations) {
-      const { order, durationSec } = solveDurationMatrix(stopIndices, table.durations, startIdx, endIdx);
-      let distanceMeters = null;
-      if (table.distances) {
-        distanceMeters = matrixCost(order, table.distances, startIdx, endIdx);
-      }
-      const orderedMapped = order.map((ptIdx) => points[ptIdx]);
-      const clusteredUnmapped = unmapped.length > 1 ? clusterByStreet(unmapped) : unmapped;
+    let table = null;
+    if (pairDistance) {
+      const planned = planPendingRoute(pending, effectiveStart, effectiveEnd, {
+        ...planOpts,
+        pairDistance,
+        pairDuration
+      });
       return {
-        stops: finished.concat(orderedMapped, clusteredUnmapped),
+        stops: finished.concat(planned.stops),
         mode: 'osrm',
-        durationSec: Number.isFinite(durationSec) && durationSec < 1e6 ? Math.round(durationSec) : null,
-        distanceMeters: Number.isFinite(distanceMeters) && distanceMeters < 1e7 ? Math.round(distanceMeters) : null,
+        durationSec: null,
+        distanceMeters: planned.distanceMeters,
         geocodedCount,
-        unmappedCount: unmapped.length
+        unmappedCount: planned.stops.filter((s) => !hasCoords(s) || s.needsPin).length,
+        warnings: planned.warnings,
+        arrivals: planned.arrivals
+      };
+    }
+    if (distanceMatrix && durationMatrix) {
+      table = { distances: distanceMatrix, durations: durationMatrix };
+    } else {
+      const points = [];
+      if (hasCoords(effectiveStart)) points.push(effectiveStart);
+      mapped.forEach((s) => points.push(s));
+      if (hasCoords(effectiveEnd)) points.push(effectiveEnd);
+      table = await fetchOsrmTable(points, { signal, fetchImpl });
+      if (table) {
+        table._points = points;
+      }
+    }
+
+    if (table && (table.durations || table.distances)) {
+      const points = table._points || (() => {
+        const pts = [];
+        if (hasCoords(effectiveStart)) pts.push(effectiveStart);
+        mapped.forEach((s) => pts.push(s));
+        if (hasCoords(effectiveEnd) && effectiveEnd !== effectiveStart) pts.push(effectiveEnd);
+        return pts;
+      })();
+      const pairDistance = pairLookupFromMatrix(points, table.distances || durationFromDistance(table.durations.map((row) => row.map((s) => s * 12))));
+      const pairDuration = pairLookupFromMatrix(points, table.durations);
+      const planned = planPendingRoute(pending, effectiveStart, effectiveEnd, {
+        ...planOpts,
+        pairDistance,
+        pairDuration
+      });
+      return {
+        stops: finished.concat(planned.stops),
+        mode: 'osrm',
+        durationSec: null,
+        distanceMeters: planned.distanceMeters,
+        geocodedCount,
+        unmappedCount: planned.stops.filter((s) => !hasCoords(s) || s.needsPin).length,
+        warnings: planned.warnings,
+        arrivals: planned.arrivals
       };
     }
   }
 
-  // Fallback to offline Haversine / street clustering if OSRM unavailable or <2 mapped stops
-  const fb = optimizePendingStops(stops, effectiveStart, effectiveEnd);
+  const fb = optimizePendingStops(stops, effectiveStart, effectiveEnd, planOpts);
   return {
     ...fb,
     durationSec: null,
-    distanceMeters: null,
+    distanceMeters: fb.distanceMeters || null,
     geocodedCount
   };
 }
+
+export function orderedRouteDistanceMeters(stops, start = null, end = null, distanceMatrix = null, indexOf = null) {
+  let total = 0;
+  let prev = start;
+  for (const stop of stops || []) {
+    if (prev && hasCoords(prev) && hasCoords(stop)) total += metersBetween(prev, stop, distanceMatrix, indexOf);
+    if (hasCoords(stop)) prev = stop;
+  }
+  if (prev && hasCoords(end)) total += metersBetween(prev, end, distanceMatrix, indexOf);
+  return total;
+}
+
+export { ROUTE_PARAMS, routeParams };
+export { geocodeAddress, normalizeAddressForGeocode, addressOnlyPayload, geocodePointAddressProvider } from './geocode.js';

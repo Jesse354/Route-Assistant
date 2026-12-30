@@ -393,6 +393,8 @@ label { display: block; font-size: 0.82rem; font-weight: 650; margin: 10px 0 4px
 .badge.attempted { background: var(--attempted-soft); color: var(--attempted); border: 1px solid var(--attempted-border); }
 .badge.skipped { background: var(--surface-alt); color: var(--ink-muted); }
 .badge.pin { background: var(--primary-soft); color: var(--primary); }
+.badge.pin-needed { background: var(--warn-soft); color: var(--warn); }
+.warn-text { color: var(--warn); }
 .badge.past-due { background: var(--danger-soft); color: var(--danger); }
 .stop-notes.structured { display: grid; gap: 6px; }
 .stop-note-line { display: grid; gap: 1px; }

@@ -115,7 +115,9 @@ import {
   PHOTO_CHOOSE,
   PHOTO_ACCEPT_HINT,
   searchEmptyText,
-  accountMismatchText
+  accountMismatchText,
+  ROUTE_COPY,
+  optimizeWarningCounts
 } from './uiCopy.js';
 import {
   asAccountNumber,
@@ -839,8 +841,10 @@ function stopCard(s, idx, isNext, total) {
     '<div class="stop-body" data-action="open-stop-detail" data-id="' + s.id + '">' +
       '<div class="stop-name">' + highlightField(formatStopDisplay(s)) +
         (s.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (isNext ? '<span class="badge next">Next</span>' : '') +
-        (hasCustomPin(s) ? '<span class="badge pin">Pin</span>' : '') + pastDueBadgeHtml(s) + statusBadge(s) + '</div>' +
+        (hasCustomPin(s) ? '<span class="badge pin">Pin</span>' : '') + (s.needsPin ? '<span class="badge pin-needed">' + esc(ROUTE_COPY.pinNeededBadge) + '</span>' : '') + pastDueBadgeHtml(s) + statusBadge(s) + '</div>' +
       '<div class="stop-address">' + maps + '</div>' +
+      (s.needsPin ? '<div class="stop-meta warn-text">' + esc(ROUTE_COPY.pinNeededHint) + '</div>' : '') +
+      (s.timeWindowWarning ? '<div class="stop-meta warn-text">' + esc(s.timeWindowWarning) + '</div>' : '') +
       stopNotesHtml(s) +
       (tags ? '<div class="chips">' + tags + '</div>' : '') +
       logged +
@@ -910,8 +914,10 @@ function renderRoute() {
   if (!searching && nextIdx >= 0) {
     const n = stops[nextIdx];
     html += '<div class="card next-card"><div class="muted small">NEXT STOP &middot; #' + (nextIdx + 1) + '</div>' +
-      '<div class="stop-name">' + esc(formatStopDisplay(n)) + (n.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (hasCustomPin(n) ? '<span class="badge pin">Pin</span>' : '') + pastDueBadgeHtml(n) + '</div>' +
+      '<div class="stop-name">' + esc(formatStopDisplay(n)) + (n.willCall ? '<span class="badge willcall">Will Call</span>' : '') + (hasCustomPin(n) ? '<span class="badge pin">Pin</span>' : '') + (n.needsPin ? '<span class="badge pin-needed">' + esc(ROUTE_COPY.pinNeededBadge) + '</span>' : '') + pastDueBadgeHtml(n) + '</div>' +
       '<div class="stop-address">' + esc(n.address) + '</div>' +
+      (n.needsPin ? '<div class="stop-meta warn-text">' + esc(ROUTE_COPY.pinNeededHint) + '</div>' : '') +
+      (n.timeWindowWarning ? '<div class="stop-meta warn-text">' + esc(n.timeWindowWarning) + '</div>' : '') +
       stopNotesHtml(n) +
       '<div class="stop-actions mt-10">' + navigateButtonHtml(n) +
       '<button class="btn success" data-action="complete" data-id="' + n.id + '">Complete</button>' +
@@ -2117,6 +2123,7 @@ async function optimizeRoute() {
     const copies = d.stops.map((s) => applySavedPinToStop({ ...s }, settings.locationPins || {}));
     const result = await optimizeRoadRoute(copies, start, end, {
       geocodeCache: state().geocodeCache,
+      routeDate: selectedDate,
       onProgress: (p) => {
         optimizeStatus = p.stage === 'geocode'
           ? 'Locating stop ' + p.current + ' of ' + p.total + '…'
@@ -2134,12 +2141,14 @@ async function optimizeRoute() {
       const mins = result.durationSec ? Math.round(result.durationSec / 60) : null;
       optimizeStatus = 'Optimized by driving time' + (mins ? ' (about ' + mins + ' min)' : '') + '. Use Undo Optimize to restore the previous order.';
     } else if (result.mode === 'coords') {
-      optimizeStatus = 'Optimized nearest-first on this device. Driving-time lookup was unavailable.';
+      optimizeStatus = ROUTE_COPY.optimizedOnDevice;
     } else if (result.mode === 'street') {
       optimizeStatus = 'Grouped by street and house number. Add addresses or go online for road optimization.';
     } else {
       optimizeStatus = 'Route order is unchanged.';
     }
+    const warnCounts = optimizeWarningCounts(result.stops);
+    if (warnCounts) optimizeStatus += ' ' + warnCounts;
   } catch (_) {
     optimizeStatus = 'Could not optimize right now. The current order was kept.';
   }
