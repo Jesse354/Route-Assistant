@@ -3095,7 +3095,7 @@ await check('zero-piece delivered prompt copy and complete-sheet hooks stay in a
   assert.match(copy, /This stop will be saved as Delivered with 0 pieces/);
   assert.match(copy, /Mark Attempted/);
   assert.match(copy, /Save as Delivered/);
-  assert.match(copy, /Couldn't read this photo/);
+  assert.match(copy, /Couldn\\'t read this photo/);
   assert.match(copy, /JPG, PNG, or WebP/);
   assert.equal(/account number/i.test(copy), false);
   assert.equal(/\bJPEG\b/.test(copy), false);
