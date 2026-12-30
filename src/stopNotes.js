@@ -22,9 +22,8 @@ const PRODUCT_CODE_RE = /\b(?:\d[A-Z0-9]{0,6}-[A-Z0-9]{1,8}|[A-Z]{2,8}-\d{1,4}|\
 
 export function profileUsesPastDueReviewByDefault(profile = {}) {
   if (!profile || typeof profile !== 'object') return false;
-  if (profile.isTestProfile === true) return true;
-  const name = String(profile.clientName || '').toLowerCase();
-  return /\bculligan\b/.test(name) && /\btest\b/.test(name);
+  // Stored test-profile identity only. Never the editable display name.
+  return profile.isTestProfile === true;
 }
 
 export function normalizePastDueThreshold(value, fallback = DEFAULT_PAST_DUE_THRESHOLD) {
@@ -150,7 +149,7 @@ export function parseStopNoteDetails(stop = {}) {
     accessComment: sanitizeText(stop.accessComment || '', 240),
     accountNumber: sanitizeText(stop.accountNumber || stop.account || '', 40),
     phone: sanitizeText(stop.phone || '', 32),
-    period: parsePeriodValue(stop.billingPeriod != null ? stop.billingPeriod : stop.period),
+    period: parsePeriodValue(stop.billingPeriod != null ? stop.billingPeriod : (stop.per != null ? stop.per : stop.period)),
     periodLabel: '',
     balance: stop.balance != null && stop.balance !== '' ? String(stop.balance).trim() : '',
     balanceLabel: '',
@@ -186,9 +185,10 @@ export function parseStopNoteDetails(stop = {}) {
     }
   }
 
+  const storedPeriod = details.period;
   const period = takeMatch(rest, PERIOD_RE);
   if (period.value) {
-    details.period = parsePeriodValue(period.value);
+    if (storedPeriod == null) details.period = parsePeriodValue(period.value);
     rest = period.rest;
   }
 

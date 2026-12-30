@@ -313,8 +313,8 @@ await check('manifest-scan keeps account numbers as text and never uses them as 
       json: async () => ({
         choices: [{ message: { content: JSON.stringify({
           stops: [
-            { stopNumber: 'T14', accountNumber: '00128456', customerName: 'Acme Bottling', address: '123 Sample St', notes: '', products: [] },
-            { stopNumber: '00120002', accountNumber: '', customerName: 'Sample Cafe', address: '9 Sample Ave', notes: '', products: [] },
+            { stopNumber: 'T14', accountNumber: '00128456', customerName: 'Acme Bottling', address: '123 Sample St', notes: '', products: [], per: 2 },
+            { stopNumber: '00120002', accountNumber: '', customerName: 'Sample Cafe', address: '9 Sample Ave', notes: '', products: [], per: 150 },
             { stopNumber: '', accountNumber: 128456, customerName: 'Sample Library', address: '75 Sample St', notes: '', products: [] }
           ]
         }) } }]
@@ -334,10 +334,14 @@ await check('manifest-scan keeps account numbers as text and never uses them as 
     assert.equal(data.stops[1].stopNumber, '');
     assert.equal(typeof data.stops[2].accountNumber, 'string');
     assert.equal(data.stops[2].stopNumber, '');
+    assert.equal(data.stops[0].per, 2);
+    assert.equal(data.stops[1].per, 99);
+    assert.equal(data.stops[2].per, null);
     assert.match(promptText, /accountNumber/);
     assert.match(promptText, /leading zeros/);
     assert.match(promptText, /Re-read/);
     assert.match(promptText, /\\"per\\"/);
+    assert.match(promptText, /integer/);
     const heic = await worker.fetch(req('/api/manifest-scan', {
       method: 'POST',
       body: { imageDataUrl: 'data:image/heic;base64,abc' }

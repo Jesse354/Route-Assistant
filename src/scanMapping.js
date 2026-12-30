@@ -76,30 +76,51 @@ export function normalizeScannedStop(raw = {}) {
   };
 }
 
+function rawManifestText(src = {}, notes = '') {
+  return [
+    notes,
+    src.notes,
+    src.raw,
+    src.rawText,
+    src.rawRow,
+    src.line,
+    src.text,
+    src.rowText
+  ].map((part) => String(part == null ? '' : part)).filter(Boolean).join(' ');
+}
+
 export function parseManifestPeriod(src = {}, notes = '') {
-  const direct = src.billingPeriod != null && src.billingPeriod !== ''
-    ? src.billingPeriod
-    : (src.per != null && src.per !== '' ? src.per : src.period);
+  const direct = src.per != null && src.per !== ''
+    ? src.per
+    : (src.billingPeriod != null && src.billingPeriod !== ''
+      ? src.billingPeriod
+      : src.period);
   const fromField = parsePeriodValue(direct);
   if (fromField != null) return fromField;
+  if (typeof direct === 'number' && Number.isFinite(direct) && Math.floor(direct) === 0) return null;
   if (direct != null && direct !== '' && parsePeriodValue(String(direct)) == null && !/^\s*per\b/i.test(String(direct))) {
     const labeled = parsePeriodValue('Per: ' + String(direct).trim());
     if (labeled != null) return labeled;
   }
   const fromNotes = parseStopNoteDetails({ notes: notes || src.notes || '' }).period;
-  return fromNotes != null ? fromNotes : null;
+  if (fromNotes != null) return fromNotes;
+  const fromRaw = parseStopNoteDetails({ notes: rawManifestText(src, notes) }).period;
+  return fromRaw != null ? fromRaw : null;
 }
 
 export function isCulliganManifestProfile(profile = {}) {
-  const name = String(profile && profile.clientName || '').toLowerCase();
-  return /\bculligan\b/.test(name);
+  if (!profile || typeof profile !== 'object') return false;
+  // Stored identity written when the Culligan / Field Test account was created.
+  // The editable display name is never consulted.
+  if (profile.isTestProfile === true) return true;
+  return false;
 }
 
 export function parseCulliganTStop(value) {
   const raw = String(value == null ? '' : value).trim();
   if (!raw) return { exclude: false, stopNumber: '' };
-  if (/^T$/i.test(raw)) return { exclude: true, stopNumber: '' };
-  const match = raw.match(/^T\s*(\d+)$/i);
+  if (/^T[\s-]*$/i.test(raw)) return { exclude: true, stopNumber: '' };
+  const match = raw.match(/^T[\s-]*(\d+)$/i);
   if (!match) return { exclude: false, stopNumber: raw };
   const digits = match[1];
   if (/^0+$/.test(digits)) return { exclude: true, stopNumber: '' };
@@ -118,10 +139,19 @@ export function applyCulliganStopRules(stops, profile = {}) {
     if (parsed.stopNumber) {
       stop.stopNumber = parsed.stopNumber;
       stop.code = parsed.stopNumber;
+    } else if (stop.stopNumber && looksLikeAccountNumber(stop.stopNumber) && !looksLikeRouteCode(stop.stopNumber)) {
+      if (!stop.accountNumber) stop.accountNumber = asAccountNumber(stop.stopNumber);
+      stop.stopNumber = '';
+      stop.code = '';
     }
     kept.push(stop);
   }
   return kept;
+}
+
+export function finalizeClientManifestStops(stops, profile = {}) {
+  const mapped = (Array.isArray(stops) ? stops : []).map((stop) => normalizeScannedStop(stop));
+  return applyCulliganStopRules(mapped, profile);
 }
 
 function normalizedName(stop) {
@@ -161,6 +191,12 @@ export function dedupeManifestStops(stops) {
     if (!target.address && incoming.address) target.address = incoming.address;
     if (!target.notes && incoming.notes) target.notes = incoming.notes;
     if (incoming.accountConfidence === 'low') target.accountConfidence = 'low';
+    const incomingPeriod = incoming.billingPeriod;
+    const targetPeriod = target.billingPeriod;
+    if (incomingPeriod != null && (targetPeriod == null || incomingPeriod > targetPeriod)) {
+      target.billingPeriod = incomingPeriod;
+      target.period = incomingPeriod;
+    }
   };
 
   for (const raw of list) {

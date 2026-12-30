@@ -1889,6 +1889,56 @@ try {
   );
   await page.click('[data-action="close-sheet"]');
 
+  scanMock.calls = [];
+  scanMock.successes = 0;
+  scanMock.failPages = new Set();
+  scanMock.stopsForSuccess = () => ([
+    { stopNumber: 'T0', accountNumber: '00120010', customerName: 'Skip Stop', address: '1 Sample St', notes: 'Per: 4', products: [] },
+    { stopNumber: 'T', accountNumber: '00120011', customerName: 'Bare Stop', address: '2 Sample St', notes: 'Per: 5', products: [] },
+    { stopNumber: 'T11', accountNumber: '00120012', customerName: 'Acme Bottling', address: '123 Sample St', notes: 'Per: 0', products: [] },
+    { stopNumber: 'T12', accountNumber: '00120013', customerName: 'Sample Cafe', address: '9 Sample Ave', per: 2, products: [] },
+    { stopNumber: 'T13', accountNumber: '00120014', customerName: 'Sample Library', address: '75 Sample St', notes: 'PER:2', products: [] },
+    { stopNumber: 'T14', accountNumber: '00120015', customerName: 'Sample Gym', address: '330 Sample St', notes: 'Per 3', products: [] },
+    { stopNumber: 'T15', accountNumber: '00120016', customerName: 'Sample Depot', address: '1 Sample Rd', notes: 'Side door', products: [] }
+  ]);
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const pastDueChooser = page.waitForEvent('filechooser', { timeout: 8000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await pastDueChooser).setFiles([page1]);
+  await page.click('[data-action="scan-manifest-pages"]');
+  await page.waitForSelector('#scan-review', { timeout: 20000 });
+  const reviewCopy = await page.locator('#scan-review').innerText();
+  record(
+    'Culligan scan review silently drops T0 and bare T rows',
+    !reviewCopy.includes('Skip Stop') && !reviewCopy.includes('Bare Stop') && reviewCopy.includes('Sample Cafe') && !/excluded/i.test(reviewCopy),
+    reviewCopy.slice(0, 240)
+  );
+  await page.click('[data-action="import-scanned-stops"]');
+  await page.waitForSelector('#past-due-review-modal', { timeout: 8000 });
+  const scanPastDue = await page.locator('#past-due-review-modal').innerText();
+  const scanPastDueRows = await page.locator('.past-due-row').count();
+  record(
+    'one scan past-due sheet lists every Per >= 2 stop and drops none',
+    (await page.locator('#past-due-review-modal').count()) === 1 &&
+      scanPastDueRows === 3 &&
+      scanPastDue.includes('00120013') &&
+      scanPastDue.includes('00120014') &&
+      scanPastDue.includes('00120015') &&
+      !scanPastDue.includes('00120012') &&
+      !scanPastDue.includes('00120016') &&
+      !scanPastDue.includes('Skip Stop') &&
+      !scanPastDue.includes('Bare Stop'),
+    scanPastDue.slice(0, 260)
+  );
+  await page.click('[data-action="past-due-done"]');
+  await page.waitForSelector('#past-due-review-modal', { state: 'detached' });
+  const afterScanImport = await page.locator('#app-view').innerText();
+  record(
+    'T0 and bare T scan rows stay off the Today list with no exclusion notice',
+    !afterScanImport.includes('Skip Stop') && !afterScanImport.includes('Bare Stop') && afterScanImport.includes('Sample Cafe') && !/excluded/i.test(afterScanImport)
+  );
+
   await page.unroute('https://route-assistant.curtis-jesse22.workers.dev/**');
 
   await page.click('[data-tab="settings"]');
@@ -1994,9 +2044,12 @@ try {
   }
   await page.click('[data-action="admin-unlock-open"]');
   await page.waitForSelector('#admin-unlock-form');
+  const adminLockCopy = await page.locator('#auth-root').innerText();
+  if (/Try again in \d+s/.test(adminLockCopy)) await page.waitForTimeout(6000);
   await page.fill('#admin-target', 'fedex-driver');
   await page.fill('#admin-username', 'fedexqa');
   await page.fill('#admin-pass', 'fedex-qa-pass');
+  await page.waitForTimeout(200);
   if ((await page.inputValue('#admin-username')) !== 'fedexqa') await page.fill('#admin-username', 'fedexqa');
   await page.click('[data-action="admin-clear-lockout"]');
   try {
@@ -2275,6 +2328,25 @@ try {
         genericNotes.includes('leave at back door') === false,
       genericNotes.slice(0, 220)
     );
+    await p.click('[data-tab="settings"]');
+    await p.fill('#client-name', 'Culligan');
+    await p.click('[data-action="save-profile"]');
+    await p.click('[data-tab="route"]');
+    await importCsv(p, [
+      'Stop,Customer,Address,Notes',
+      'T0,Skip Stop,1 Sample St,"Per: 4"',
+      'T10,Acme Bottling,123 Sample St,"Per: 2"',
+      'T20,Sample Cafe,9 Sample Ave,"Per: 3"'
+    ].join('\n'));
+    await p.waitForSelector('.stop');
+    const renamedToday = await p.locator('#app-view').innerText();
+    record(
+      'generic profile renamed to Culligan does not drop T0 or open past-due review',
+      renamedToday.includes('Skip Stop') &&
+        renamedToday.includes('Acme Bottling') &&
+        (await p.locator('#past-due-review-modal').count()) === 0,
+      renamedToday.slice(0, 220)
+    );
     record('generic past-due QA has zero console errors', errors.length === 0, errors.join(' | '));
     await ctx.close();
   }
@@ -2299,6 +2371,33 @@ try {
       culliganSettings.slice(0, 180)
     );
     await p.click('[data-tab="route"]');
+    await importCsv(p, [
+      'Stop,Customer,Address,Account #,Notes',
+      'T1,Oak St Bakery,120 Oak St,99001001,"Per 1"',
+      'T2,Pine Dental Clinic,410 Pine Ave,99001002,"Per 2"',
+      'T3,Maple Street Library,75 Maple St,99001003,"Per 3"',
+      'T4,Cedar Park Cafe,902 Cedar Rd,99001004,"Per 4"',
+      'T5,Sample Depot,1 Sample Rd,99001005,"Side door"',
+      'T0,Skip Stop,2 Sample St,99001009,"Per 6"',
+      'T,Bare Stop,3 Sample St,99001008,"Per 7"'
+    ].join('\n'));
+    await p.waitForSelector('#past-due-review-modal');
+    const mixedModal = await p.locator('#past-due-review-modal').innerText();
+    record(
+      'one Culligan import past-due sheet lists every Per >= 2 stop and drops none',
+      (await p.locator('#past-due-review-modal').count()) === 1 &&
+        (await p.locator('.past-due-row').count()) === 3 &&
+        mixedModal.includes('99001002') &&
+        mixedModal.includes('99001003') &&
+        mixedModal.includes('99001004') &&
+        !mixedModal.includes('99001001') &&
+        !mixedModal.includes('99001005') &&
+        !mixedModal.includes('Skip Stop') &&
+        !mixedModal.includes('Bare Stop'),
+      mixedModal.slice(0, 260)
+    );
+    await p.click('[data-action="past-due-done"]');
+    await p.waitForSelector('#past-due-review-modal', { state: 'detached' });
     await importCsv(p, PAST_DUE_CSV);
     await p.waitForSelector('#past-due-review-modal');
     const modal = await p.locator('#past-due-review-modal').innerText();

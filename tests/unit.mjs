@@ -2304,7 +2304,7 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.12\.1/);
+  assert.match(sw, /route-assistant-app-v2\.12\.2/);
   assert.match(sw, /src\/locationPin\.js/);
   assert.match(sw, /src\/manifestScan\.js/);
   assert.match(sw, /src\/stopNotes\.js/);
@@ -2945,9 +2945,11 @@ await check('structured stop notes parse in scan order and keep raw text', () =>
     stops: [{ stopNumber: 'T2', customerName: 'Pine Dental Clinic', address: '410 Pine Ave', notes: raw, status: 'pending', counts: {} }],
     phaseTimes: {}
   };
-  const csv = buildDailyCsv(day, { profile: { useProductSpecifics: false, clientName: 'Culligan (Test Profile)' }, settings: { itemTypes: [] } });
+  const csv = buildDailyCsv(day, { profile: { useProductSpecifics: false, clientName: 'Culligan (Test Profile)', isTestProfile: true }, settings: { itemTypes: [] } });
   assert.equal(csv.includes('99001002'), true);
   assert.equal(csv.includes('Per 2'), true);
+  const genericCsv = buildDailyCsv(day, { profile: { useProductSpecifics: false, clientName: 'Culligan', isTestProfile: false }, settings: { itemTypes: [] } });
+  assert.equal(genericCsv.includes('Per 2'), false);
   assert.equal(csv.includes('"Account #"'), true);
   assert.equal(csv.includes(raw.replace(/"/g, '""')) || csv.includes('"99001002"'), true);
 });
@@ -3190,25 +3192,33 @@ await check('Per values flag Culligan past-due review and never flag other profi
 
 await check('Culligan T-number rules drop T0 and bare T and leave other profiles untouched', async () => {
   const { applyCulliganStopRules, parseCulliganTStop } = await import('../src/scanMapping.js');
-  const culligan = { clientName: 'Culligan (Test Profile)' };
-  const generic = { clientName: 'Sample Client' };
-  for (const code of ['T0', 'T00', 't0', 'T 0', 'T', 'T  ']) {
+  const culligan = { clientName: 'North Route', isTestProfile: true, clientId: 'cli_culligan_test' };
+  const generic = { clientName: 'Sample Client', isTestProfile: false };
+  const renamedGeneric = { clientName: 'Culligan', isTestProfile: false, clientId: 'cli_generic' };
+  for (const code of ['T0', 'T00', 't0', 'T 0', 'T', 'T  ', 'T-', 't00']) {
     assert.equal(parseCulliganTStop(code).exclude, true, code);
   }
-  assert.equal(parseCulliganTStop('T10').exclude, false);
+  for (const code of ['T10', 'T20', 'T30', 'T01', 'T1', 'T40']) {
+    assert.equal(parseCulliganTStop(code).exclude, false, code);
+  }
   assert.equal(parseCulliganTStop('T10').stopNumber, 'T10');
   assert.equal(parseCulliganTStop('T20').stopNumber, 'T20');
-  assert.equal(parseCulliganTStop('T01').exclude, false);
+  assert.equal(parseCulliganTStop('T30').stopNumber, 'T30');
   assert.equal(parseCulliganTStop('T01').stopNumber, 'T01');
+  assert.equal(parseCulliganTStop('t 10').stopNumber, 'T10');
   const rows = [
     { stopNumber: 'T0', customerName: 'Skip Stop', address: '1 Sample St' },
-    { stopNumber: 'T', customerName: 'Bare Stop', address: '2 Sample St' },
+    { stopNumber: 'T00', customerName: 'Skip Zero', address: '2 Sample St' },
+    { stopNumber: 'T', customerName: 'Bare Stop', address: '3 Sample St' },
+    { stopNumber: 'T-', customerName: 'Bare Dash', address: '4 Sample St' },
     { stopNumber: 'T10', customerName: 'Acme Bottling', address: '123 Sample St' },
     { stopNumber: 'T20', customerName: 'Sample Cafe', address: '9 Sample Ave' },
+    { stopNumber: 'T30', customerName: 'Sample Gym', address: '330 Sample St' },
     { stopNumber: 'T01', customerName: 'Sample Library', address: '75 Sample St' }
   ];
-  assert.deepEqual(applyCulliganStopRules(rows, culligan).map((s) => s.stopNumber), ['T10', 'T20', 'T01']);
-  assert.deepEqual(applyCulliganStopRules(rows, generic).map((s) => s.stopNumber), ['T0', 'T', 'T10', 'T20', 'T01']);
+  assert.deepEqual(applyCulliganStopRules(rows, culligan).map((s) => s.stopNumber), ['T10', 'T20', 'T30', 'T01']);
+  assert.deepEqual(applyCulliganStopRules(rows, generic).map((s) => s.stopNumber), ['T0', 'T00', 'T', 'T-', 'T10', 'T20', 'T30', 'T01']);
+  assert.deepEqual(applyCulliganStopRules(rows, renamedGeneric).map((s) => s.stopNumber), ['T0', 'T00', 'T', 'T-', 'T10', 'T20', 'T30', 'T01']);
 });
 
 await check('old Worker scan payloads without accountNumber still map accounts and keep stops', async () => {
@@ -3217,16 +3227,79 @@ await check('old Worker scan payloads without accountNumber still map accounts a
     { stopNumber: '00128456', customerName: 'Acme Bottling', address: '123 Sample St', notes: 'Per: 2', products: [] },
     { stopNumber: 'T14', customerName: 'Sample Cafe', address: '9 Sample Ave', notes: '', products: [] }
   ];
-  const mapped = applyCulliganStopRules(oldWorkerStops.map((stop) => normalizeScannedStop(stop)), { clientName: 'Culligan (Test Profile)' });
+  const mapped = applyCulliganStopRules(oldWorkerStops.map((stop) => normalizeScannedStop(stop)), { clientName: 'North Route', isTestProfile: true });
   assert.equal(mapped.length, 2);
   assert.equal(mapped[0].accountNumber, '00128456');
   assert.equal(mapped[0].stopNumber, '');
   assert.equal(mapped[0].billingPeriod, 2);
+  assert.equal(mapped[0].accountConfidence, 'high');
   assert.equal(mapped[1].stopNumber, 'T14');
   assert.equal(/^\d{6,}$/.test(mapped[0].stopNumber), false);
   const imported = parseStopList('Stop Number,Account #,Customer Name,Address,Notes\nT8,00128456,Acme Bottling,123 Sample St,Per: 2');
   assert.equal(imported.stops[0].accountNumber, '00128456');
   assert.equal(imported.stops[0].billingPeriod, 2);
+});
+
+await check('renamed generic profile named Culligan does not get T-number or past-due rules', async () => {
+  const { applyCulliganStopRules, isCulliganManifestProfile, finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { flaggedPastDueStops, defaultPastDueReviewSettings } = await import('../src/stopNotes.js');
+  const renamed = { clientName: 'Culligan', isTestProfile: false, clientId: 'cli_generic_renamed' };
+  assert.equal(isCulliganManifestProfile(renamed), false);
+  assert.equal(isCulliganManifestProfile({ clientName: 'Culligan (Test Profile)', isTestProfile: false }), false);
+  assert.equal(isCulliganManifestProfile({ clientName: 'North Route', isTestProfile: true }), true);
+  assert.deepEqual(defaultPastDueReviewSettings(renamed), { enabled: false, threshold: 2 });
+  const rows = [
+    { stopNumber: 'T0', customerName: 'Skip Stop', address: '1 Sample St', notes: 'Per: 3' },
+    { stopNumber: 'T10', customerName: 'Acme Bottling', address: '123 Sample St', notes: 'Per: 2' }
+  ];
+  assert.deepEqual(applyCulliganStopRules(rows, renamed).map((s) => s.stopNumber), ['T0', 'T10']);
+  const mapped = finalizeClientManifestStops(rows, renamed);
+  assert.equal(flaggedPastDueStops(mapped, defaultPastDueReviewSettings(renamed), renamed).length, 0);
+});
+
+await check('one past-due list keeps every Per >= 2 stop from a mixed batch', async () => {
+  const { finalizeClientManifestStops, parseManifestPeriod } = await import('../src/scanMapping.js');
+  const { flaggedPastDueStops, pastDueReviewRows } = await import('../src/stopNotes.js');
+  assert.equal(parseManifestPeriod({ per: 2 }, ''), 2);
+  assert.equal(parseManifestPeriod({ per: 0 }, ''), null);
+  assert.equal(parseManifestPeriod({ rawText: 'Acme Bottling Per: 3' }, ''), 3);
+  const batch = finalizeClientManifestStops([
+    { stopNumber: 'T1', accountNumber: '00120001', customerName: 'Acme Bottling', address: '123 Sample St', notes: 'Per: 0' },
+    { stopNumber: 'T2', accountNumber: '00120002', customerName: 'Sample Cafe', address: '9 Sample Ave', per: 2 },
+    { stopNumber: 'T3', accountNumber: '00120003', customerName: 'Sample Library', address: '75 Sample St', notes: 'PER:2' },
+    { stopNumber: 'T4', accountNumber: '00120004', customerName: 'Sample Gym', address: '330 Sample St', notes: 'Per 3' },
+    { stopNumber: 'T5', accountNumber: '00120005', customerName: 'Sample Depot', address: '1 Sample Rd', notes: 'Side door' }
+  ], { isTestProfile: true });
+  const culligan = { isTestProfile: true };
+  const flagged = flaggedPastDueStops(batch, { enabled: true, threshold: 2 }, culligan);
+  assert.deepEqual(flagged.map((s) => s.customerName), ['Sample Cafe', 'Sample Library', 'Sample Gym']);
+  const rows = pastDueReviewRows(flagged, { enabled: true, threshold: 2 }, culligan);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.map((r) => r.accountNumber), ['00120002', '00120003', '00120004']);
+  const imported = parseStopList([
+    'Stop Number,Account #,Customer Name,Address,Per,Notes',
+    'T1,00120001,Acme Bottling,123 Sample St,1,Per: 1',
+    'T2,00120002,Sample Cafe,9 Sample Ave,2,',
+    'T0,00120009,Skip Stop,2 Sample St,4,Per: 4',
+    'T3,00120003,Sample Library,75 Sample St,,PER:2',
+    'T,00120008,Bare Stop,3 Sample St,5,Per: 5',
+    'T4,00120004,Sample Gym,330 Sample St,3,Per 3',
+    'T5,00120005,Sample Depot,1 Sample Rd,,Side door'
+  ].join('\n'));
+  const kept = finalizeClientManifestStops(imported.stops, culligan);
+  assert.equal(kept.some((s) => s.customerName === 'Skip Stop' || s.customerName === 'Bare Stop'), false);
+  const importFlagged = flaggedPastDueStops(kept, { enabled: true, threshold: 2 }, culligan);
+  assert.deepEqual(importFlagged.map((s) => s.customerName), ['Sample Cafe', 'Sample Library', 'Sample Gym']);
+});
+
+await check('multi-page dedupe keeps the highest Per for a merged stop', async () => {
+  const { dedupeManifestStops } = await import('../src/scanMapping.js');
+  const merged = dedupeManifestStops([
+    { stopNumber: 'T8', accountNumber: '00128456', customerName: 'Acme Bottling', address: '123 Sample St', per: 1 },
+    { stopNumber: 'T8', accountNumber: '00128456', customerName: 'Acme Bottling', address: '123 Sample St', notes: 'Per: 3' }
+  ]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].billingPeriod, 3);
 });
 
 console.log('\n' + passed + ' unit checks passed');

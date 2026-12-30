@@ -197,6 +197,7 @@ export function createDefaultState(profile = {}) {
     schemaVersion: 3,
     profile: {
       profileId: profile.profileId || '',
+      clientId: sanitizeText(profile.clientId || '', 64),
       clientName: sanitizeText(profile.clientName || 'My Route', 80) || 'My Route',
       useProductSpecifics,
       productDisplayMode: ['names', 'codes', 'both'].includes(profile.productDisplayMode) ? profile.productDisplayMode : 'names',
@@ -336,7 +337,7 @@ function normalizeStop(stop) {
   stop.accountNumber = sanitizeText(stop.accountNumber || stop.account || '', 40);
   stop.phone = sanitizeText(stop.phone || '', 32);
   stop.balance = sanitizeText(stop.balance == null ? '' : String(stop.balance), 24);
-  const periodNum = Number(stop.billingPeriod != null ? stop.billingPeriod : stop.period);
+  const periodNum = Number(stop.billingPeriod != null ? stop.billingPeriod : (stop.per != null ? stop.per : stop.period));
   stop.billingPeriod = Number.isFinite(periodNum) && periodNum > 0 ? Math.floor(periodNum) : null;
   stop.pastDueKept = stop.pastDueKept === true;
   stop.tags = Array.isArray(stop.tags) ? stop.tags.map((x) => sanitizeText(x, 60)).filter(Boolean) : [];
@@ -375,6 +376,7 @@ export function normalizeState(st, profileHint = {}) {
   st.schemaVersion = 3;
   if (!st.profile || typeof st.profile !== 'object') st.profile = def.profile;
   st.profile.profileId = sanitizeText(st.profile.profileId || profileHint.profileId || '', 64);
+  st.profile.clientId = sanitizeText(st.profile.clientId || profileHint.clientId || '', 64);
   st.profile.clientName = sanitizeText(st.profile.clientName || def.profile.clientName, 80) || def.profile.clientName;
   st.profile.useProductSpecifics = st.profile.useProductSpecifics === true;
   st.profile.productDisplayMode = ['names', 'codes', 'both'].includes(st.profile.productDisplayMode)
@@ -1067,9 +1069,9 @@ export const Store = {
     locked = false;
     clearAuthLockout(created.hash);
     const preset = profile || {};
-    state = createDefaultState({ ...preset, profileId: created.profileId });
+    state = createDefaultState({ ...preset, profileId: created.profileId, clientId: created.clientId });
     const prefs = await readDevicePrefsSidecar();
-    if (prefs) state = normalizeState(mergePrefsIntoState(state, prefs), { profileId: created.profileId, ...preset });
+    if (prefs) state = normalizeState(mergePrefsIntoState(state, prefs), { profileId: created.profileId, clientId: created.clientId, ...preset });
     persist();
     await persistQueue;
     notify();
@@ -1154,6 +1156,7 @@ export const Store = {
     migrated.schemaVersion = 3;
     migrated.profile = {
       profileId: created.profileId,
+      clientId: created.clientId,
       clientName: CULLIGAN_TEST_CLIENT_NAME,
       useProductSpecifics: true,
       productDisplayMode: (migrated.profile && migrated.profile.productDisplayMode) || 'names',
@@ -1333,6 +1336,7 @@ export const Store = {
       useProductSpecifics: state.profile && state.profile.useProductSpecifics,
       productDisplayMode: state.profile && state.profile.productDisplayMode,
       isTestProfile: state.profile && state.profile.isTestProfile,
+      clientId: state.profile && state.profile.clientId,
       products: state.settings && state.settings.itemTypes,
       billingPlan: state.settings && state.settings.billingPlan
     };

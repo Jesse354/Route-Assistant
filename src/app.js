@@ -61,7 +61,6 @@ import {
   mergeManifestPageStops,
   scanProgressText,
   failedManifestPages,
-  extractedManifestStopCount,
   resetScanPages,
   MANIFEST_MAX_PAGES
 } from './manifestScan.js';
@@ -120,10 +119,9 @@ import {
 } from './uiCopy.js';
 import {
   asAccountNumber,
-  applyCulliganStopRules,
   collectSavedCustomerStops,
+  finalizeClientManifestStops,
   flagScanReviewRows,
-  normalizeScannedStop,
   parseManifestPeriod
 } from './scanMapping.js';
 import {
@@ -223,6 +221,7 @@ const stopsOf = () => (day() ? day().stops : []);
 const itemTypes = () => state().settings.itemTypes;
 const profile = () => {
   const p = { ...(state().profile || {}) };
+  if (!p.clientId && typeof Store.activeClientId === 'function') p.clientId = Store.activeClientId() || '';
   if (!p.billingPlan && state().settings && state().settings.billingPlan) p.billingPlan = state().settings.billingPlan;
   return p;
 };
@@ -279,7 +278,8 @@ function defaultSetupDraft() {
     useProductSpecifics: null,
     productDisplayMode: 'names',
     products: [],
-    billingPlan: { ...DEFAULT_BILLING_PLAN }
+    billingPlan: { ...DEFAULT_BILLING_PLAN },
+    isTestProfile: false
   };
 }
 
@@ -1816,9 +1816,13 @@ function scanReviewHtml() {
 }
 
 function prepareScanReview() {
-  const stops = applyCulliganStopRules(mergeManifestPageStops(scanState.pages), profile());
+  const stops = finalizeClientManifestStops(mergeManifestPageStops(scanState.pages), profile());
   const saved = collectSavedCustomerStops(state(), { excludeDate: selectedDate });
   scanState.reviewStops = flagScanReviewRows(stops, saved);
+}
+
+function extractedScanStopCount() {
+  return finalizeClientManifestStops(mergeManifestPageStops(scanState.pages), profile()).length;
 }
 
 function scanSheet() {
@@ -1827,7 +1831,7 @@ function scanSheet() {
   const queued = scanState.pages.length;
   const queuedCount = scanState.pages.filter((p) => p.status === 'queued').length;
   const failed = failedManifestPages(scanState.pages);
-  const extracted = extractedManifestStopCount(scanState.pages);
+  const extracted = extractedScanStopCount();
   const canScan = !scanState.busy && queuedCount > 0;
   openSheet('<h2>Scan Manifest</h2>' +
     '<p class="muted small">Take Photo opens the camera. Upload Photo can pick one or more pictures (' + esc(PHOTO_ACCEPT_HINT) + '). Add more pages before or after a scan. Photos are sent only to the scan helper and are not stored.</p>' +
@@ -2400,10 +2404,7 @@ function queueManifestFiles(fileList) {
 function finishImportedScan(stops) {
   const pageCount = scanState.pages.length;
   scanState.imported = true;
-  const mapped = applyCulliganStopRules(
-    (Array.isArray(stops) ? stops : []).map((stop) => normalizeScannedStop(stop)),
-    profile()
-  );
+  const mapped = finalizeClientManifestStops(stops, profile());
   const added = addStops(mapped, false);
   closeSheet();
   render();
@@ -2461,7 +2462,7 @@ async function runManifestScanQueue({ retryFailedOnly = false } = {}) {
         if (generation !== scanGeneration) return;
         const stops = Array.isArray(result.stops) ? result.stops : [];
         if (!stops.length) throw new Error('No stops were found on that photo.');
-        page.stops = applyCulliganStopRules(stops.map((stop) => normalizeScannedStop(stop)), profile());
+        page.stops = finalizeClientManifestStops(stops, profile());
         page.status = 'done';
         scanState.progress = scanProgressText({ page: i + 1, total, phase: 'done', donePage: i + 1 });
         scanSheet();
@@ -2609,6 +2610,7 @@ function applyCulliganPresetToDraft() {
   setupDraft.productDisplayMode = CULLIGAN_PRESET.productDisplayMode;
   setupDraft.products = CULLIGAN_PRESET.products.map((p) => ({ ...p }));
   setupDraft.billingPlan = { ...CULLIGAN_PRESET.billingPlan };
+  setupDraft.isTestProfile = true;
 }
 
 async function handleAuthAction(a, el) {
@@ -2785,7 +2787,7 @@ async function handleAuthAction(a, el) {
           clientName: setupDraft.clientName,
           useProductSpecifics: setupDraft.useProductSpecifics === true,
           productDisplayMode: setupDraft.productDisplayMode,
-          isTestProfile: setupDraft.clientName === CULLIGAN_TEST_CLIENT_NAME,
+          isTestProfile: setupDraft.isTestProfile === true || setupDraft.clientName === CULLIGAN_TEST_CLIENT_NAME,
           products: setupDraft.products,
           billingPlan: normalizeBillingPlan(setupDraft.billingPlan)
         }
@@ -3064,7 +3066,7 @@ document.addEventListener('click', async (e) => {
   if (a === 'do-import') {
     const text = $('#import-text').value;
     const parsed = parseStopList(text);
-    const stops = applyCulliganStopRules(parsed.stops, profile());
+    const stops = finalizeClientManifestStops(parsed.stops, profile());
     const warnings = parsed.warnings;
     if (!stops.length) { const p = $('#import-preview'); p.hidden = false; p.textContent = warnings.join(' ') || 'No stops found.'; return; }
     const added = addStops(stops, $('#import-replace').checked);
@@ -3134,9 +3136,12 @@ document.addEventListener('click', async (e) => {
   }
   if (a === 'import-scanned-stops') {
     readScanReviewEdits();
-    const stops = (scanState.reviewStops && scanState.reviewStops.length)
-      ? scanState.reviewStops
-      : mergeManifestPageStops(scanState.pages);
+    const stops = finalizeClientManifestStops(
+      (scanState.reviewStops && scanState.reviewStops.length)
+        ? scanState.reviewStops
+        : mergeManifestPageStops(scanState.pages),
+      profile()
+    );
     if (stops.length) finishImportedScan(stops);
     else scanSheet();
     return;
