@@ -1806,9 +1806,9 @@ try {
   await page.waitForSelector('#today-search-empty');
   const emptySearch = await page.locator('#today-search-empty').innerText();
   record('unmatched search shows empty state and Clear', emptySearch.includes('No stops today match') && emptySearch.includes('Clear'));
-  await page.click('[data-action="clear-today-search"]');
-  await page.waitForFunction(() => !document.querySelector('#today-search-empty'));
-  record('Clear restores the full Today list', (await page.locator('.stop').count()) > 1);
+  await page.locator('#today-search-empty [data-action="clear-today-search"]').click();
+  await page.waitForSelector('#today-search-empty', { state: 'detached', timeout: 8000 });
+  record('Clear restores the full Today list', (await page.locator('.stop').count()) > 1 && (await page.inputValue('#today-search')) === '');
 
   await page.locator('.next-card [data-action="complete"]').click();
   await page.waitForSelector('[data-action="save-complete"]');

@@ -2004,13 +2004,13 @@ function clearTodaySearch() {
   todaySearchQuery = '';
   todaySearchAutoOpened = '';
   const y = todaySearchScrollY || 0;
-  if (todaySearchHistoryPushed) {
-    todaySearchHistoryPushed = false;
-    try { history.back(); } catch (_) {}
-    return;
-  }
+  const pushed = todaySearchHistoryPushed;
+  todaySearchHistoryPushed = false;
   render();
   try { window.scrollTo(0, y); } catch (_) {}
+  if (pushed) {
+    try { history.back(); } catch (_) {}
+  }
 }
 
 function maybeAutoOpenExactAccount() {
