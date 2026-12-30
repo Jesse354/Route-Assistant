@@ -279,7 +279,8 @@ function defaultSetupDraft() {
     productDisplayMode: 'names',
     products: [],
     billingPlan: { ...DEFAULT_BILLING_PLAN },
-    isTestProfile: false
+    isTestProfile: false,
+    clientPreset: ''
   };
 }
 
@@ -1164,7 +1165,7 @@ function renderSettings() {
 
   const pastDue = pastDueReviewSettings();
   html += '<div class="card" id="past-due-review-settings"><h2>Past-due period review</h2>' +
-    (p.isTestProfile
+    (p.clientPreset === 'culligan'
       ? '<p class="notice">Culligan Test Profile: past-due review is on for field testing. The default threshold is 2 periods.</p>'
       : '<p class="muted small">Off unless this client tracks past-due billing periods. Generic profiles keep this off so billing assumptions stay hidden.</p>') +
     '<label class="check-row"><input type="checkbox" id="past-due-enabled"' + (pastDue.enabled ? ' checked' : '') + ' /> Review stops at or above the period threshold after import</label>' +
@@ -2611,6 +2612,7 @@ function applyCulliganPresetToDraft() {
   setupDraft.products = CULLIGAN_PRESET.products.map((p) => ({ ...p }));
   setupDraft.billingPlan = { ...CULLIGAN_PRESET.billingPlan };
   setupDraft.isTestProfile = true;
+  setupDraft.clientPreset = CULLIGAN_PRESET.clientPreset;
 }
 
 async function handleAuthAction(a, el) {
@@ -2787,7 +2789,8 @@ async function handleAuthAction(a, el) {
           clientName: setupDraft.clientName,
           useProductSpecifics: setupDraft.useProductSpecifics === true,
           productDisplayMode: setupDraft.productDisplayMode,
-          isTestProfile: setupDraft.isTestProfile === true || setupDraft.clientName === CULLIGAN_TEST_CLIENT_NAME,
+          isTestProfile: setupDraft.isTestProfile === true,
+          culliganPreset: setupDraft.clientPreset === 'culligan',
           products: setupDraft.products,
           billingPlan: normalizeBillingPlan(setupDraft.billingPlan)
         }

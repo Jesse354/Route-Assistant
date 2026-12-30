@@ -22,8 +22,8 @@ const PRODUCT_CODE_RE = /\b(?:\d[A-Z0-9]{0,6}-[A-Z0-9]{1,8}|[A-Z]{2,8}-\d{1,4}|\
 
 export function profileUsesPastDueReviewByDefault(profile = {}) {
   if (!profile || typeof profile !== 'object') return false;
-  // Stored test-profile identity only. Never the editable display name.
-  return profile.isTestProfile === true;
+  // Culligan preset only. A generic testing profile does not inherit Per rules.
+  return String(profile.clientPreset || '').trim().toLowerCase() === 'culligan';
 }
 
 export function normalizePastDueThreshold(value, fallback = DEFAULT_PAST_DUE_THRESHOLD) {

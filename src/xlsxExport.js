@@ -5,7 +5,6 @@ import { STOP_STATUS_LABELS, sumDeliveredPieces, toNumOrNull } from './store.js'
 import { productLabel, stopNumberOf, customerNameOf, returnsEnabled } from './profile.js';
 import { computeDayDeliverySummary } from './pay.js';
 import { parseStopNoteDetails } from './stopNotes.js';
-import { isCulliganManifestProfile } from './scanMapping.js';
 
 function xmlEsc(v) {
   return String(v == null ? '' : v)
@@ -290,7 +289,7 @@ function buildLogSheet(day, state) {
     }
     cells.push(cellStr(`${colLetter(clockCol)}${r}`, fmtClock(s.statusAt)));
     cells.push(cellStr(`${colLetter(statusCol)}${r}`, STOP_STATUS_LABELS[s.status] || s.status || 'Pending'));
-    const combinedNote = csvNotesOf(s, state);
+    const combinedNote = [s.logNote, s.notes].filter(Boolean).join(' | ');
     cells.push(cellStr(`${colLetter(notesCol)}${r}`, combinedNote));
     rowsXml.push(`<row r="${r}">${cells.join('')}</row>`);
   });
@@ -446,23 +445,10 @@ function stripParsedAccount(text, account) {
     .trim();
 }
 
-function stripPeriodLabels(text) {
-  return String(text || '')
-    .replace(/\b(?:per(?:iod)?)\s*[:.#]?\s*\d{1,2}\b/ig, ' ')
-    .replace(/\s*\|\s*\|\s*/g, ' | ')
-    .replace(/^\s*[|,;:\-]+\s*|\s*[|,;:\-]+\s*$/g, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
-}
-
-function csvNotesOf(stop, state) {
+function csvNotesOf(stop) {
   const account = accountNumberOf(stop);
-  let logNote = stripParsedAccount(stop && stop.logNote, account);
-  let notes = stripParsedAccount(stop && stop.notes, account);
-  if (!isCulliganManifestProfile(profileOf(state))) {
-    logNote = stripPeriodLabels(logNote);
-    notes = stripPeriodLabels(notes);
-  }
+  const logNote = stripParsedAccount(stop && stop.logNote, account);
+  const notes = stripParsedAccount(stop && stop.notes, account);
   return [logNote, notes].filter(Boolean).join(' | ');
 }
 
@@ -527,7 +513,7 @@ export function buildDailyCsv(day, state) {
       ...(productsOn ? [csvCell(pieces)] : []),
       csvCell(fmtClock(s.statusAt)),
       csvCell(STOP_STATUS_LABELS[s.status] || s.status || 'Pending'),
-      csvCell(csvNotesOf(s, state))
+      csvCell(csvNotesOf(s))
     ];
     rows.push(line.join(','));
   }

@@ -89,19 +89,32 @@ function rawManifestText(src = {}, notes = '') {
   ].map((part) => String(part == null ? '' : part)).filter(Boolean).join(' ');
 }
 
+function usableWorkerPeriod(value) {
+  if (value == null || value === '') return null;
+  let n = null;
+  if (typeof value === 'number') n = value;
+  else {
+    const text = String(value).trim();
+    if (!text || text === '--') return null;
+    if (/^\d{1,2}$/.test(text)) n = Number(text);
+    else return null;
+  }
+  if (!Number.isFinite(n)) return null;
+  const whole = Math.floor(n);
+  // 0, blank, and out-of-range Worker values fall through to notes / raw text.
+  if (whole < 1 || whole > 99) return null;
+  return whole;
+}
+
 export function parseManifestPeriod(src = {}, notes = '') {
   const direct = src.per != null && src.per !== ''
     ? src.per
     : (src.billingPeriod != null && src.billingPeriod !== ''
       ? src.billingPeriod
       : src.period);
-  const fromField = parsePeriodValue(direct);
-  if (fromField != null) return fromField;
-  if (typeof direct === 'number' && Number.isFinite(direct) && Math.floor(direct) === 0) return null;
-  if (direct != null && direct !== '' && parsePeriodValue(String(direct)) == null && !/^\s*per\b/i.test(String(direct))) {
-    const labeled = parsePeriodValue('Per: ' + String(direct).trim());
-    if (labeled != null) return labeled;
-  }
+  const fromField = usableWorkerPeriod(direct);
+  if (fromField != null && fromField >= 2) return fromField;
+  if (fromField === 1) return 1;
   const fromNotes = parseStopNoteDetails({ notes: notes || src.notes || '' }).period;
   if (fromNotes != null) return fromNotes;
   const fromRaw = parseStopNoteDetails({ notes: rawManifestText(src, notes) }).period;
@@ -110,19 +123,18 @@ export function parseManifestPeriod(src = {}, notes = '') {
 
 export function isCulliganManifestProfile(profile = {}) {
   if (!profile || typeof profile !== 'object') return false;
-  // Stored identity written when the Culligan / Field Test account was created.
-  // The editable display name is never consulted.
-  if (profile.isTestProfile === true) return true;
-  return false;
+  // Dedicated stored preset only. isTestProfile is a general testing flag, and
+  // clientName is editable, so neither one gates Culligan T-number or Per rules.
+  return String(profile.clientPreset || '').trim().toLowerCase() === 'culligan';
 }
 
 export function parseCulliganTStop(value) {
   const raw = String(value == null ? '' : value).trim();
   if (!raw) return { exclude: false, stopNumber: '' };
   if (/^T[\s-]*$/i.test(raw)) return { exclude: true, stopNumber: '' };
-  const match = raw.match(/^T[\s-]*(\d+)$/i);
+  const match = raw.match(/^T[\s-]*([0-9O]+)$/i);
   if (!match) return { exclude: false, stopNumber: raw };
-  const digits = match[1];
+  const digits = match[1].replace(/O/gi, '0');
   if (/^0+$/.test(digits)) return { exclude: true, stopNumber: '' };
   return { exclude: false, stopNumber: 'T' + digits };
 }
@@ -245,12 +257,15 @@ export function modalAccountDigitCount(stops) {
 
 export function findSavedAccountForCustomer(stop, savedStops) {
   const name = normalizedName(stop);
-  if (!name) return '';
+  const address = normalizedAddress(stop);
+  if (!name || !address) return '';
   for (const prev of Array.isArray(savedStops) ? savedStops : []) {
     const saved = asAccountNumber(prev && (prev.accountNumber || prev.account));
     if (!saved) continue;
     const prevName = normalizedName(prev);
+    const prevAddress = normalizedAddress(prev);
     if (!prevName || prevName !== name) continue;
+    if (!prevAddress || prevAddress !== address) continue;
     return saved;
   }
   return '';
