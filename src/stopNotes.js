@@ -223,6 +223,9 @@ export function parseStopNoteDetails(stop = {}) {
     details.productCodes = uniqueCodes(details.productCodes.concat(codeHits));
     for (const code of codeHits) rest = rest.replace(code, ' ');
   }
+  if (Array.isArray(stop.productCodes) && stop.productCodes.length) {
+    details.productCodes = uniqueCodes(details.productCodes.concat(stop.productCodes));
+  }
   const noteProductCodes = details.productCodes.slice();
   if (!details.productCodes.length && Array.isArray(stop.tags) && stop.tags.length) {
     details.productCodes = uniqueCodes(stop.tags);

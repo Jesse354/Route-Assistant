@@ -350,6 +350,9 @@ function normalizeStop(stop) {
   else if (stop.accountConfidence) stop.accountConfidence = 'high';
   stop.pastDueKept = stop.pastDueKept === true;
   stop.tags = Array.isArray(stop.tags) ? stop.tags.map((x) => sanitizeText(x, 60)).filter(Boolean) : [];
+  if (Array.isArray(stop.productCodes)) {
+    stop.productCodes = stop.productCodes.map((code) => sanitizeText(String(code), 60)).filter(Boolean);
+  }
   stop.willCall = !!stop.willCall;
   if (!STOP_STATUSES.includes(stop.status)) stop.status = 'pending';
   stop.lat = toNumOrNull(stop.lat);
@@ -1726,7 +1729,8 @@ export const Store = {
       pieces,
       notes: Array.isArray(stop.mergedNoteGroups) && stop.mergedNoteGroups.length > 1
         ? sanitizeText([note, stop.notes].filter(Boolean).join(note && stop.notes ? ' | ' : ''), 8000)
-        : note,
+        : sanitizeText([note, ...(Array.isArray(stop.productCodes) ? stop.productCodes : [])].filter(Boolean).join(note ? ' | ' : ''), 500),
+      productCodes: Array.isArray(stop.productCodes) ? stop.productCodes.slice() : undefined,
       mergedNoteGroups: Array.isArray(stop.mergedNoteGroups) ? stop.mergedNoteGroups : undefined,
       mergedStopNumbers: Array.isArray(stop.mergedStopNumbers) ? stop.mergedStopNumbers : undefined,
       completedAt: ts

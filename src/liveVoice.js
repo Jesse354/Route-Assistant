@@ -4,6 +4,7 @@
 import { sanitizeText } from './crypto.js';
 import { isLiveVoiceTier } from './profile.js';
 import { computeAutoBottleReturns, sumDeliveredPieces } from './store.js';
+import { notesCapForStop } from './accountMerge.js';
 
 export const LIVE_VOICE_TOOL_NAMES = [
   'mark_stop_status',
@@ -193,7 +194,7 @@ function untrustedStopFields(stop) {
     stopNumber: String(stop.stopNumber || stop.code || ''),
     customerName: sanitizeText(stop.customerName || stop.name || '', 160),
     address: sanitizeText(stop.address || '', 240),
-    notes: sanitizeText(stop.notes || '', NOTE_MAX),
+    notes: sanitizeText(stop.notes || '', notesCapForStop(stop)),
     logNote: sanitizeText(stop.logNote || '', NOTE_MAX)
   };
 }
@@ -359,8 +360,8 @@ export function dispatchLiveVoiceTool(name, rawArgs, ctx) {
     ctx.store.update(() => {
       const current = findRouteStop((ctx.store.get().days[ctx.date] || {}).stops, stop.id);
       if (!current) return;
-      if (mode === 'replace' || (mode === 'add' && !current.notes)) current.notes = note;
-      else current.notes = sanitizeText(((current.notes || '') + ' ' + note).trim(), NOTE_MAX);
+      if (mode === 'replace' || (mode === 'add' && !current.notes)) current.notes = sanitizeText(note, notesCapForStop(current));
+      else current.notes = sanitizeText(((current.notes || '') + ' ' + note).trim(), notesCapForStop(current));
     });
     const updated = findRouteStop((ctx.store.get().days[ctx.date] || {}).stops, stop.id);
     return { ok: true, stop: untrustedStopFields(updated), speak: 'Note saved.' };

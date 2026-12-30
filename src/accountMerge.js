@@ -201,6 +201,7 @@ function keepNoteText(text) {
 const NOTE_FIELD_LABELS = [
   { key: 'accessComment', re: /\b(?:access(?:\s+comment)?|access\s+notes?|instructions?)\b\s*[:\-]\s*/gi },
   { key: 'productText', re: /\b(?:products|codes|items)\b\s*[:\-]\s*/gi },
+  { key: 'productText', re: /\bcodes\b\s+(?=\d{5}\b)/gi },
   { key: 'periodText', re: /\b(?:per|period)\b\s*[:.#]?\s*(?=\d)/gi },
   { key: 'history', re: /\b(?:history|last(?:\s+del(?:ivery)?)?)\b\s*[:\-]\s*/gi },
   { key: 'accountNumber', re: /\b(?:acct|account)\b\s*(?:#|no\.?|number)?\s*[:#]?\s*(?=\d)/gi },
@@ -371,7 +372,7 @@ export function partitionSourceNote(notes) {
 
 function codesFromNotes(notes) {
   const text = String(notes || '');
-  const labeled = text.match(PRODUCT_LABEL_RE);
+  const labeled = text.match(PRODUCT_LABEL_RE) || text.match(/\bcodes\b\s+(\d{5}(?:\s*,\s*\d{5})*)/i);
   const fromLabel = labeled ? parseProductList(labeled[1]).codes.map((code) => code.replace(/\s+x\d+$/i, '')) : [];
   const hits = (text.match(PRODUCT_CODE_RE) || []).filter((code) => looksLikeProductCode(code) && !BARE_PHONE_RE.test(text.slice(Math.max(0, text.indexOf(code) - 4), text.indexOf(code) + code.length + 6)));
   return uniqueStrings(fromLabel.concat(hits), 60, MERGED_TAGS_MAX);
@@ -688,12 +689,18 @@ function collapseSameT(stops) {
       out.push(stop);
       continue;
     }
+    if (!acct) {
+      stop.counts = {};
+      stop.pieces = 0;
+      stop.qty = 0;
+      stop.bottleReturns = 0;
+      out.push(stop);
+      continue;
+    }
     const key = t.n + '|' + acct;
-    const blankKey = t.n + '|';
-    const existing = byT.has(key) ? byT.get(key) : (!acct && byT.has(blankKey) ? byT.get(blankKey) : (acct && byT.has(blankKey) ? byT.get(blankKey) : null));
+    const existing = byT.has(key) ? byT.get(key) : null;
     if (existing == null) {
       byT.set(key, out.length);
-      byT.set(blankKey, out.length);
       stop.counts = {};
       stop.pieces = 0;
       stop.qty = 0;
@@ -708,7 +715,6 @@ function collapseSameT(stops) {
     out[existing].bottleReturns = 0;
     const mergedAcct = accountMatchKey(out[existing].accountNumber);
     byT.set(t.n + '|' + mergedAcct, existing);
-    byT.set(blankKey, existing);
   }
   return out;
 }
@@ -864,7 +870,7 @@ export function mergeCulliganSameAccountStops(stops, profile = {}) {
       out.push(members[0]);
       continue;
     }
-    if (!canMergeAccountGroup(members)) {
+    if (!canMergeAccountGroup(members) || members.length > MAX_MERGED_STOPS) {
       out.push(...members);
       continue;
     }

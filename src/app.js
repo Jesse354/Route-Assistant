@@ -3750,6 +3750,23 @@ document.addEventListener('input', (e) => {
     setTodaySearchQuery(e.target.value);
     return;
   }
+  if (e.target && e.target.dataset && e.target.dataset.reviewAccount != null) {
+    readScanReviewEdits();
+    const saved = collectSavedCustomerStops(state(), { excludeDate: selectedDate });
+    scanState.reviewStops = flagScanReviewRows(scanState.reviewStops, saved, profile());
+    const review = $('#scan-review');
+    if (review) {
+      const pos = e.target.selectionStart;
+      const index = e.target.dataset.reviewAccount;
+      review.outerHTML = scanReviewHtml();
+      const again = document.querySelector('[data-review-account="' + index + '"]');
+      if (again) {
+        again.focus();
+        try { again.setSelectionRange(pos, pos); } catch (_) {}
+      }
+    }
+    return;
+  }
   if (e.target.dataset && e.target.dataset.rowQty != null) {
     const idx = Number(e.target.dataset.rowQty);
     const normalized = normalizeQtyInputString(e.target.value);

@@ -4,6 +4,8 @@
 import { normalizeCustomerKey } from './locationPin.js';
 import { parsePeriodValue, parseStopNoteDetails } from './stopNotes.js';
 import {
+  accountMatchKey,
+  canMergeAccountGroup,
   culliganRepeatDedupeStops,
   isCulliganMergeEligible,
   mergeCulliganSameAccountStops
@@ -318,12 +320,14 @@ export function findSavedAccountForCustomer(stop, savedStops) {
 export function flagScanReviewRows(stops, savedStops = [], profile = {}) {
   const rows = dedupeManifestStops(stops, profile);
   const modal = modalAccountDigitCount(rows);
-  const accountCounts = new Map();
+  const accountGroups = new Map();
   for (const stop of rows) {
-    const acct = asAccountNumber(stop.accountNumber);
+    const acct = accountMatchKey(stop.accountNumber);
     if (!acct) continue;
-    accountCounts.set(acct, (accountCounts.get(acct) || 0) + 1);
+    if (!accountGroups.has(acct)) accountGroups.set(acct, []);
+    accountGroups.get(acct).push(stop);
   }
+  const culligan = String(profile && profile.clientPreset || '').trim().toLowerCase() === 'culligan';
   return rows.map((stop, index) => {
     const flags = [];
     const savedAccount = findSavedAccountForCustomer(stop, savedStops);
@@ -331,7 +335,9 @@ export function flagScanReviewRows(stops, savedStops = [], profile = {}) {
     if (savedAccount && scanned && savedAccount !== scanned) {
       flags.push({ type: 'mismatch', savedAccount, scannedAccount: scanned });
     }
-    if (scanned && (accountCounts.get(scanned) || 0) > 1) {
+    const group = accountGroups.get(accountMatchKey(scanned)) || [];
+    const duplicate = group.length > 1 && (!culligan || !canMergeAccountGroup(group));
+    if (scanned && duplicate) {
       flags.push({ type: 'duplicate-account', accountNumber: scanned });
     }
     if (stop.accountConfidence === 'low') flags.push({ type: 'low-confidence' });
