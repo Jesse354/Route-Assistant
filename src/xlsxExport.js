@@ -289,7 +289,8 @@ function buildLogSheet(day, state) {
     }
     cells.push(cellStr(`${colLetter(clockCol)}${r}`, fmtClock(s.statusAt)));
     cells.push(cellStr(`${colLetter(statusCol)}${r}`, STOP_STATUS_LABELS[s.status] || s.status || 'Pending'));
-    const combinedNote = csvNotesOf(s);
+    const culligan = String(profileOf(state).clientPreset || '').trim().toLowerCase() === 'culligan';
+    const combinedNote = culligan ? csvNotesOf(s) : [s.logNote, s.notes].filter(Boolean).join(' | ');
     cells.push(cellStr(`${colLetter(notesCol)}${r}`, combinedNote));
     rowsXml.push(`<row r="${r}">${cells.join('')}</row>`);
   });
@@ -449,9 +450,7 @@ function csvNotesOf(stop) {
   const account = accountNumberOf(stop);
   const logNote = stripParsedAccount(stop && stop.logNote, account);
   const notes = stripParsedAccount(stop && stop.notes, account);
-  const codes = Array.isArray(stop && stop.productCodes) ? stop.productCodes.map((code) => String(code || '').trim()).filter(Boolean) : [];
-  const missing = codes.filter((code) => !notes.includes(code) && !logNote.includes(code));
-  return [logNote, notes, missing.join(', ')].filter(Boolean).join(' | ');
+  return [logNote, notes].filter(Boolean).join(' | ');
 }
 
 function qtyOf(counts, id) {

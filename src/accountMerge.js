@@ -104,6 +104,16 @@ export function mergedStopNumbersOf(stop) {
   return labels;
 }
 
+function stripShownCodes(text, codes) {
+  let next = String(text || '');
+  for (const code of Array.isArray(codes) ? codes : []) {
+    const bare = String(code || '').replace(/\s+x\d+$/i, '').trim();
+    if (!bare) continue;
+    next = next.replace(new RegExp('\\b' + bare.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'g'), ' ');
+  }
+  return cleanFieldValue(next);
+}
+
 function uniqueProductCodes(list) {
   const seen = new Set();
   const out = [];
@@ -401,9 +411,9 @@ export function noteGroupFromStop(stop = {}) {
         .concat(Array.isArray(stop.tags) ? stop.tags : [])
         .concat(codesFromNotes(notes))
     ),
-    accessComment: parts.accessComment,
+    accessComment: stripShownCodes(parts.accessComment, labeledCodes),
     history: parts.history,
-    remainder: parts.remainder,
+    remainder: stripShownCodes(parts.remainder, labeledCodes.concat(Array.isArray(stop.productCodes) ? stop.productCodes : [])),
     freq: sanitizeText(parts.freq || stop.freq || '', 24),
     eta: sanitizeText(parts.eta || stop.eta || '', 24),
     period: periodOf(stop) != null ? periodOf(stop) : parts.period,
@@ -582,7 +592,7 @@ export function normalizeMergedStopFields(stop) {
     const composed = sanitizeText(composeMergedNotes({ ...stop, mergedNoteGroups: groups }), MERGED_NOTES_MAX);
     const incoming = sanitizeText(stop.notes || '', MERGED_NOTES_MAX);
     if (stop.mergedNotesPlain || (incoming && !sameNoteCompare(incoming, composed))) {
-      stop.notes = incoming || composed;
+      stop.notes = stop.mergedNotesPlain ? incoming : (incoming || composed);
       stop.mergedNotesPlain = !sameNoteCompare(stop.notes, composed);
       if (!stop.mergedNotesPlain) delete stop.mergedNotesPlain;
     } else {
@@ -699,8 +709,8 @@ function collapseSameT(stops) {
     }
     const key = t.n + '|' + acct;
     const existing = byT.has(key) ? byT.get(key) : null;
-    if (existing == null) {
-      byT.set(key, out.length);
+    if (existing == null || addressesClearlyDifferent([out[existing], stop])) {
+      if (existing == null) byT.set(key, out.length);
       stop.counts = {};
       stop.pieces = 0;
       stop.qty = 0;

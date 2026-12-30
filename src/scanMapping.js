@@ -51,7 +51,22 @@ export function normalizeScannedStop(raw = {}) {
     .concat(Array.isArray(src.productCodes) ? src.productCodes : [])
     .map((code) => String(code == null ? '' : code).trim())
     .filter(Boolean);
-  if (accountNumber && printedCodes.includes(accountNumber)) accountNumber = '';
+  const keptCodes = [];
+  for (const code of printedCodes) {
+    const bare = String(code).trim().replace(/\s+x\s*\d+$/i, '');
+    const five = /^\d{5}$/.test(bare);
+    if (accountNumber && (code === accountNumber || bare === accountNumber)) {
+      if (five) accountNumber = '';
+      else continue;
+    }
+    if (stopNumber && (code === stopNumber || bare === stopNumber)) {
+      if (five) stopNumber = '';
+      else continue;
+    }
+    keptCodes.push(code);
+  }
+  printedCodes.length = 0;
+  printedCodes.push(...keptCodes);
   if (!accountNumber) {
     const fromNotes = parseStopNoteDetails({ notes, accountNumber: '' }).accountNumber;
     if (fromNotes && !printedCodes.includes(asAccountNumber(fromNotes))) accountNumber = asAccountNumber(fromNotes);
@@ -59,9 +74,6 @@ export function normalizeScannedStop(raw = {}) {
 
   // Old scans (and manifests with no T-code) stuffed the account into Stop Number.
   // Never keep that fallback: move account-like values into Account # and leave Stop Number blank.
-  if (stopNumber && printedCodes.includes(stopNumber)) {
-    stopNumber = '';
-  }
   if (stopNumber && looksLikeAccountNumber(stopNumber) && !looksLikeRouteCode(stopNumber)) {
     if (!accountNumber) accountNumber = stopNumber;
     if (!accountNumber || accountNumber === stopNumber || accountDigits(accountNumber) === accountDigits(stopNumber)) {
@@ -317,17 +329,28 @@ export function findSavedAccountForCustomer(stop, savedStops) {
   return '';
 }
 
-export function flagScanReviewRows(stops, savedStops = [], profile = {}) {
-  const rows = dedupeManifestStops(stops, profile);
+function reviewGroupWillMerge(group, profile) {
+  const culligan = String(profile && profile.clientPreset || '').trim().toLowerCase() === 'culligan';
+  if (!culligan || group.length < 2 || group.length > 16) return false;
+  if (!group.every((stop) => isCulliganMergeEligible(stop))) return false;
+  return canMergeAccountGroup(group);
+}
+
+export function flagScanReviewRows(stops, savedStops = [], profile = {}, { dedupe = true } = {}) {
+  const rows = dedupe ? dedupeManifestStops(stops, profile) : (Array.isArray(stops) ? stops : []);
   const modal = modalAccountDigitCount(rows);
+  const culligan = String(profile && profile.clientPreset || '').trim().toLowerCase() === 'culligan';
   const accountGroups = new Map();
+  const accountCounts = new Map();
   for (const stop of rows) {
-    const acct = accountMatchKey(stop.accountNumber);
+    const scanned = asAccountNumber(stop.accountNumber);
+    if (!scanned) continue;
+    accountCounts.set(scanned, (accountCounts.get(scanned) || 0) + 1);
+    const acct = culligan ? accountMatchKey(scanned) : scanned;
     if (!acct) continue;
     if (!accountGroups.has(acct)) accountGroups.set(acct, []);
     accountGroups.get(acct).push(stop);
   }
-  const culligan = String(profile && profile.clientPreset || '').trim().toLowerCase() === 'culligan';
   return rows.map((stop, index) => {
     const flags = [];
     const savedAccount = findSavedAccountForCustomer(stop, savedStops);
@@ -335,8 +358,11 @@ export function flagScanReviewRows(stops, savedStops = [], profile = {}) {
     if (savedAccount && scanned && savedAccount !== scanned) {
       flags.push({ type: 'mismatch', savedAccount, scannedAccount: scanned });
     }
-    const group = accountGroups.get(accountMatchKey(scanned)) || [];
-    const duplicate = group.length > 1 && (!culligan || !canMergeAccountGroup(group));
+    const groupKey = culligan ? accountMatchKey(scanned) : scanned;
+    const group = accountGroups.get(groupKey) || [];
+    const duplicate = culligan
+      ? group.length > 1 && !reviewGroupWillMerge(group, profile)
+      : !!(scanned && (accountCounts.get(scanned) || 0) > 1);
     if (scanned && duplicate) {
       flags.push({ type: 'duplicate-account', accountNumber: scanned });
     }

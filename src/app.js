@@ -3753,12 +3753,14 @@ document.addEventListener('input', (e) => {
   if (e.target && e.target.dataset && e.target.dataset.reviewAccount != null) {
     readScanReviewEdits();
     const saved = collectSavedCustomerStops(state(), { excludeDate: selectedDate });
-    scanState.reviewStops = flagScanReviewRows(scanState.reviewStops, saved, profile());
+    scanState.reviewStops = flagScanReviewRows(scanState.reviewStops, saved, profile(), { dedupe: false });
     const review = $('#scan-review');
     if (review) {
       const pos = e.target.selectionStart;
       const index = e.target.dataset.reviewAccount;
       review.outerHTML = scanReviewHtml();
+      const importBtn = document.querySelector('[data-action="import-scanned-stops"]');
+      if (importBtn) importBtn.textContent = SCAN_REVIEW_IMPORT + ' (' + extractedScanStopCount() + ')';
       const again = document.querySelector('[data-review-account="' + index + '"]');
       if (again) {
         again.focus();

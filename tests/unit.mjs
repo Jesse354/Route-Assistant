@@ -4137,7 +4137,7 @@ await check('edited merged notes keep line breaks without changing other stop no
   assert.equal(other.includes('merged-plain'), false);
 });
 
-await check('unmerged Culligan product codes show on the card and export and survive reload edit history and later merge', async () => {
+await check('unmerged stops match main and merged stops show each product code once', async () => {
   const { finalizeClientManifestStops, normalizeScannedStop } = await import('../src/scanMapping.js');
   const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
   const { buildDailyCsv, buildDailyXlsxBytes } = await import('../src/xlsxExport.js');
@@ -4145,10 +4145,10 @@ await check('unmerged Culligan product codes show on the card and export and sur
   const stop = finalizeClientManifestStops([
     normalizeScannedStop({ stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk', productCodes: ['01234'] })
   ], Store.get().profile)[0];
-  assert.equal(structuredStopNotesHtml(stop, { esc: (v) => String(v) }).includes('01234'), true);
+  assert.equal(structuredStopNotesHtml(stop, { esc: (v) => String(v) }).includes('01234'), false);
   const day = { date: todayKey(), stops: [stop], phaseTimes: {} };
-  assert.equal(buildDailyCsv(day, { profile: Store.get().profile, settings: { itemTypes: [] } }).includes('01234'), true);
-  assert.equal(new TextDecoder().decode(buildDailyXlsxBytes(day, { profile: Store.get().profile, settings: { itemTypes: [] } })).includes('01234'), true);
+  assert.equal(buildDailyCsv(day, { profile: Store.get().profile, settings: { itemTypes: [] } }).includes('01234'), false);
+  assert.equal(new TextDecoder().decode(buildDailyXlsxBytes(day, { profile: Store.get().profile, settings: { itemTypes: [] } })).includes('01234'), false);
   Store.update((st) => {
     st.days[todayKey()] = { date: todayKey(), stops: [{ id: 'st_code', ...stop, status: 'pending', counts: {}, logNote: '' }], phaseTimes: {} };
   });
@@ -4161,15 +4161,20 @@ await check('unmerged Culligan product codes show on the card and export and sur
   await Store.unlockWithPassphrase('culligan-pass');
   const reloaded = Store.getDay(todayKey()).stops[0];
   assert.deepEqual(reloaded.productCodes, ['01234']);
-  assert.equal(structuredStopNotesHtml(reloaded, { esc: (v) => String(v) }).includes('01234'), true);
+  assert.equal(structuredStopNotesHtml(reloaded, { esc: (v) => String(v) }).includes('01234'), false);
   Store.logStopResult(todayKey(), 'st_code', { status: 'done', counts: {}, logNote: 'left at desk' });
   const hist = Store.get().history.find((h) => h.stopId === 'st_code');
-  assert.equal(hist.notes.includes('01234'), true);
+  assert.equal(hist.notes, 'left at desk');
   const merged = finalizeClientManifestStops([
-    reloaded,
-    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk', productCodes: ['01234'] }
+    { ...reloaded, notes: '01234 left at dock' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234', productCodes: ['01234'] }
   ], Store.get().profile)[0];
-  assert.equal(merged.mergedNoteGroups[0].productCodes.filter((code) => code === '01234').length, 1);
+  const mergedHtml = structuredStopNotesHtml(merged, { esc: (v) => String(v) }).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(merged.mergedNoteGroups[0].productCodes.filter((code) => String(code).startsWith('01234')).length, 1);
+  assert.equal(mergedHtml.split('01234').length - 1, 2);
+  const access = (mergedHtml.match(/stop-note-access[\s\S]*?<\/div>/) || [''])[0];
+  assert.equal(access.includes('01234'), false);
+  assert.equal(access.includes('left at dock'), true);
 });
 
 await check('blank-account T repeats stay separate and oversized account groups stay unmerged', async () => {
@@ -4182,6 +4187,11 @@ await check('blank-account T repeats stay separate and oversized account groups 
   assert.equal(blank.length, 2);
   assert.equal(blank.some((stop) => stop.customerName === 'Acme'), true);
   assert.equal(blank.some((stop) => stop.customerName === 'Other Co'), true);
+  const splitT = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'North', address: '10 North Rd', notes: 'north' },
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'South', address: '90 South Rd', notes: 'south' }
+  ], culligan);
+  assert.equal(splitT.length, 2);
   const big = Array.from({ length: 17 }, (_, i) => ({
     stopNumber: 'T' + (i + 1),
     accountNumber: '00120021',
@@ -4212,6 +4222,50 @@ await check('scan review warns only for account groups that will not merge, incl
     { stopNumber: 'T7', accountNumber: '00999999', customerName: 'Sample Market', address: '10 Sample Rd' }
   ], [], culligan);
   assert.equal(edited.some((row) => row.flags.some((flag) => flag.type === 'duplicate-account')), false);
+  const noT = flagScanReviewRows([
+    { stopNumber: '', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd' }
+  ], [], culligan);
+  assert.equal(noT.every((row) => row.flags.some((flag) => flag.type === 'duplicate-account')), true);
+  const oversized = flagScanReviewRows(Array.from({ length: 17 }, (_, i) => ({
+    stopNumber: 'T' + (i + 1), accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd'
+  })), [], culligan);
+  assert.equal(oversized.length, 17);
+  assert.equal(oversized.every((row) => row.flags.some((flag) => flag.type === 'duplicate-account')), true);
+  const typed = flagScanReviewRows([
+    { stopNumber: 'T3', accountNumber: '0012', customerName: 'Sample Market', address: '10 Sample Rd' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd' }
+  ], [], culligan, { dedupe: false });
+  assert.equal(typed.length, 2);
+  const generic = flagScanReviewRows([
+    { accountNumber: '00128456', customerName: 'North', address: '10 North Rd' },
+    { accountNumber: '128456', customerName: 'South', address: '90 South Rd' }
+  ], [], { clientPreset: '' });
+  assert.equal(generic.some((row) => row.flags.some((flag) => flag.type === 'duplicate-account')), false);
+});
+
+await check('product-code filtering clears only five-digit account matches and keeps printed quantities', async () => {
+  const { normalizeScannedStop } = await import('../src/scanMapping.js');
+  const kept = normalizeScannedStop({ stopNumber: 'T3', accountNumber: '00120021', notes: '', productCodes: ['00120021', '01234 x2'] });
+  assert.equal(kept.accountNumber, '00120021');
+  assert.deepEqual(kept.productCodes, ['01234 x2']);
+  const cleared = normalizeScannedStop({ stopNumber: 'T3', accountNumber: '01234', notes: '', productCodes: ['01234 x2'] });
+  assert.equal(cleared.accountNumber, '');
+  assert.deepEqual(cleared.productCodes, ['01234 x2']);
+});
+
+await check('clearing merged notes sticks across normalize', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { applyMergedNotesEdit, normalizeMergedStopFields } = await import('../src/accountMerge.js');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Side door' }
+  ], { clientPreset: 'culligan' })[0];
+  applyMergedNotesEdit(merged, '');
+  normalizeMergedStopFields(merged);
+  assert.equal(merged.notes, '');
+  assert.equal(merged.mergedNotesPlain, true);
+  assert.deepEqual(merged.mergedStopNumbers, ['T3', 'T7']);
 });
 
 await check('Culligan merge reads Codes lists without a colon and keeps them under Products', async () => {

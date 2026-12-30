@@ -1729,8 +1729,7 @@ export const Store = {
       pieces,
       notes: Array.isArray(stop.mergedNoteGroups) && stop.mergedNoteGroups.length > 1
         ? sanitizeText([note, stop.notes].filter(Boolean).join(note && stop.notes ? ' | ' : ''), 8000)
-        : sanitizeText([note, ...(Array.isArray(stop.productCodes) ? stop.productCodes : [])].filter(Boolean).join(note ? ' | ' : ''), 500),
-      productCodes: Array.isArray(stop.productCodes) ? stop.productCodes.slice() : undefined,
+        : note,
       mergedNoteGroups: Array.isArray(stop.mergedNoteGroups) ? stop.mergedNoteGroups : undefined,
       mergedStopNumbers: Array.isArray(stop.mergedStopNumbers) ? stop.mergedStopNumbers : undefined,
       completedAt: ts

@@ -489,7 +489,7 @@ async function handleManifestScan(request, env) {
                 ? ('Configured products: ' + (itemNames.join(', ') || 'none') + '. products may list visible configured product names or codes.')
                 : 'This client does not track product specifics. products must be an empty array.',
               ...(printedProductCodes
-                ? ['productCodes must list the printed product codes exactly as strings, including leading zeros, for example "01234". Include a printed code even when it is not in the configured list. Never put a five-digit product code in accountNumber, stopNumber, or notes. A five-digit code is not an Account #. productCodes must stay strings, never JSON numbers.']
+                ? ['productCodes must list the printed product codes exactly as strings, including leading zeros, for example "01234". Include a printed code even when it is not in the configured list. A five-digit code is not an Account #. productCodes must stay strings, never JSON numbers.']
                 : [])
             ].join(' ')
           },
@@ -518,11 +518,26 @@ async function handleManifestScan(request, env) {
       const products = Array.isArray(s && (s.products || s.tags))
         ? (s.products || s.tags).map((t) => clip(t, 60)).filter(Boolean).slice(0, 8)
         : [];
-      const productCodes = printedProductCodes && Array.isArray(s && s.productCodes)
+      let productCodes = printedProductCodes && Array.isArray(s && s.productCodes)
         ? s.productCodes.map((t) => clip(t == null ? '' : String(t), MAX_PRINTED_CODE_LEN)).filter(Boolean).slice(0, MAX_PRINTED_CODES)
         : [];
-      if (printedProductCodes && accountNumber && productCodes.includes(accountNumber)) accountNumber = '';
-      if (printedProductCodes && stopNumber && productCodes.includes(stopNumber)) stopNumber = '';
+      if (printedProductCodes) {
+        const keptCodes = [];
+        for (const code of productCodes) {
+          const bare = String(code).trim().replace(/\s+x\s*\d+$/i, '');
+          const five = /^\d{5}$/.test(bare);
+          if (accountNumber && (code === accountNumber || bare === accountNumber)) {
+            if (five) accountNumber = '';
+            else continue;
+          }
+          if (stopNumber && (code === stopNumber || bare === stopNumber)) {
+            if (five) stopNumber = '';
+            else continue;
+          }
+          keptCodes.push(code);
+        }
+        productCodes = keptCodes;
+      }
       const confidence = String(s && (s.accountConfidence || s.confidence) || '').toLowerCase() === 'low' ? 'low' : 'high';
       const per = sanitizeScanPer(s && (s.per != null ? s.per : (s.billingPeriod != null ? s.billingPeriod : s.period)));
       const row = {

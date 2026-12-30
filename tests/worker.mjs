@@ -685,7 +685,8 @@ await check('manifest-scan printedProductCodes returns five-digit codes as text 
           stops: [
             { stopNumber: 'T3', accountNumber: '', customerName: 'Sample Market', address: '10 Sample Rd', notes: '', products: [], productCodes: ['01234', '04567'], per: 1 },
             { stopNumber: 'T7', accountNumber: '01234', customerName: 'Sample Market', address: '10 Sample Rd', notes: '', products: [], productCodes: ['01234'], per: null },
-            { stopNumber: 'T8', accountNumber: '04567', customerName: 'Sample Cafe', address: '9 Sample Ave', notes: '', products: [], productCodes: ['01234'], per: null }
+            { stopNumber: 'T8', accountNumber: '04567', customerName: 'Sample Cafe', address: '9 Sample Ave', notes: '', products: [], productCodes: ['01234'], per: null },
+            { stopNumber: 'T9', accountNumber: '00120021', customerName: 'Sample Depot', address: '1 Sample Rd', notes: '01234', products: [], productCodes: ['00120021', '04567 x2'], per: null }
           ]
         }) } }]
       })
@@ -705,12 +706,16 @@ await check('manifest-scan printedProductCodes returns five-digit codes as text 
     const data = await res.json();
     assert.match(promptText, /productCodes/);
     assert.match(promptText, /01234/);
+    assert.equal(promptText.includes('or notes'), false);
     assert.deepEqual(data.stops[0].productCodes, ['01234', '04567']);
     assert.equal(data.stops[0].accountNumber, '');
     assert.equal(data.stops[0].notes.includes('01234'), false);
     assert.equal(data.stops[1].accountNumber, '');
     assert.equal(data.stops[1].productCodes.includes('01234'), true);
     assert.equal(data.stops[2].accountNumber, '04567');
+    assert.equal(data.stops[3].accountNumber, '00120021');
+    assert.deepEqual(data.stops[3].productCodes, ['04567 x2']);
+    assert.equal(data.stops[3].notes.includes('01234'), true);
     assert.equal(typeof data.stops[0].productCodes[0], 'string');
   } finally {
     globalThis.fetch = original;
