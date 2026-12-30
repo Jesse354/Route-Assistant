@@ -83,7 +83,9 @@ import {
   normalizeProducts,
   asStopNumber,
   CULLIGAN_PRESET,
-  CULLIGAN_TEST_CLIENT_NAME
+  CULLIGAN_TEST_CLIENT_NAME,
+  CULLIGAN_CLIENT_PRESET,
+  normalizeClientPreset
 } from './profile.js';
 import { normalizeNavApp, DEFAULT_NAV_APP } from './navigation.js';
 import {
@@ -197,10 +199,12 @@ export function createDefaultState(profile = {}) {
     schemaVersion: 3,
     profile: {
       profileId: profile.profileId || '',
+      clientId: sanitizeText(profile.clientId || '', 64),
       clientName: sanitizeText(profile.clientName || 'My Route', 80) || 'My Route',
       useProductSpecifics,
       productDisplayMode: ['names', 'codes', 'both'].includes(profile.productDisplayMode) ? profile.productDisplayMode : 'names',
       isTestProfile: profile.isTestProfile === true,
+      clientPreset: normalizeClientPreset(profile.clientPreset),
       quietModeHintSeen: profile.quietModeHintSeen === true
     },
     settings: {
@@ -336,7 +340,7 @@ function normalizeStop(stop) {
   stop.accountNumber = sanitizeText(stop.accountNumber || stop.account || '', 40);
   stop.phone = sanitizeText(stop.phone || '', 32);
   stop.balance = sanitizeText(stop.balance == null ? '' : String(stop.balance), 24);
-  const periodNum = Number(stop.billingPeriod != null ? stop.billingPeriod : stop.period);
+  const periodNum = Number(stop.billingPeriod != null ? stop.billingPeriod : (stop.per != null ? stop.per : stop.period));
   stop.billingPeriod = Number.isFinite(periodNum) && periodNum > 0 ? Math.floor(periodNum) : null;
   stop.pastDueKept = stop.pastDueKept === true;
   stop.tags = Array.isArray(stop.tags) ? stop.tags.map((x) => sanitizeText(x, 60)).filter(Boolean) : [];
@@ -357,6 +361,57 @@ function normalizeStop(stop) {
   return stop;
 }
 
+const CULLIGAN_IDENTITY_KEY = 'ra_culligan_identity_v1';
+
+function readCulliganIdentity() {
+  const raw = readJsonKey(CULLIGAN_IDENTITY_KEY);
+  if (!raw || typeof raw !== 'object') return null;
+  const profileId = sanitizeText(raw.profileId || '', 64);
+  const clientId = sanitizeText(raw.clientId || '', 64);
+  if (!profileId && !clientId) return null;
+  return { profileId, clientId };
+}
+
+function writeCulliganIdentity(profileId, clientId) {
+  const next = {
+    profileId: sanitizeText(profileId || '', 64),
+    clientId: sanitizeText(clientId || '', 64)
+  };
+  if (!next.profileId && !next.clientId) return;
+  writeJsonKey(CULLIGAN_IDENTITY_KEY, next);
+}
+
+function profileMatchesCulliganIdentity(profile = {}) {
+  if (!profile || typeof profile !== 'object') return false;
+  if (profile.profileId && profile.profileId === LOCAL_TEST_PROFILE_ID) return true;
+  const identity = readCulliganIdentity();
+  if (!identity) return false;
+  if (identity.profileId && profile.profileId && identity.profileId === profile.profileId) return true;
+  if (identity.clientId && profile.clientId && identity.clientId === profile.clientId) return true;
+  return false;
+}
+
+function stampTrustedCulliganPreset(st) {
+  if (!st || !st.profile) return st;
+  st.profile.clientPreset = profileMatchesCulliganIdentity(st.profile) ? CULLIGAN_CLIENT_PRESET : '';
+  return st;
+}
+
+function bootstrapExistingCulliganIdentity(st, rawProfile) {
+  if (!st || !st.profile || readCulliganIdentity()) return st;
+  if (st.profile.profileId === LOCAL_TEST_PROFILE_ID) {
+    writeCulliganIdentity(st.profile.profileId, st.profile.clientId || '');
+    return stampTrustedCulliganPreset(st);
+  }
+  const missingPresetField = !rawProfile || !Object.prototype.hasOwnProperty.call(rawProfile, 'clientPreset');
+  // One-time: record the stored IDs of the already-created Culligan test profile.
+  // Never match by clientName, and never tag every profile on the device.
+  if (missingPresetField && rawProfile && rawProfile.isTestProfile === true && st.profile.profileId) {
+    writeCulliganIdentity(st.profile.profileId, st.profile.clientId || rawProfile.clientId || '');
+  }
+  return stampTrustedCulliganPreset(st);
+}
+
 export function normalizeState(st, profileHint = {}) {
   const inferredCulligan = !st || !st.profile || st.schemaVersion == null || st.schemaVersion < 3;
   const defProfile = inferredCulligan
@@ -375,13 +430,18 @@ export function normalizeState(st, profileHint = {}) {
   st.schemaVersion = 3;
   if (!st.profile || typeof st.profile !== 'object') st.profile = def.profile;
   st.profile.profileId = sanitizeText(st.profile.profileId || profileHint.profileId || '', 64);
+  st.profile.clientId = sanitizeText(st.profile.clientId || profileHint.clientId || '', 64);
   st.profile.clientName = sanitizeText(st.profile.clientName || def.profile.clientName, 80) || def.profile.clientName;
   st.profile.useProductSpecifics = st.profile.useProductSpecifics === true;
   st.profile.productDisplayMode = ['names', 'codes', 'both'].includes(st.profile.productDisplayMode)
     ? st.profile.productDisplayMode
     : 'names';
   st.profile.isTestProfile = st.profile.isTestProfile === true;
+  // Imports, backups, and prefs cannot set the Culligan identifier.
+  st.profile.clientPreset = '';
   st.profile.quietModeHintSeen = st.profile.quietModeHintSeen === true;
+
+  stampTrustedCulliganPreset(st);
 
   if (!st.settings || typeof st.settings !== 'object') st.settings = def.settings;
   const s = st.settings;
@@ -625,7 +685,12 @@ async function loadClientPartition(profileId, key) {
   if (!env) env = await readIdbMirror(stateKey);
   let next = createDefaultState({ profileId });
   if (env && env.ct) {
-    next = normalizeState(await decryptJson(env, key), { profileId });
+    const raw = await decryptJson(env, key);
+    const rawProfile = raw && raw.profile && typeof raw.profile === 'object'
+      ? { ...raw.profile }
+      : null;
+    next = normalizeState(raw, { profileId });
+    next = bootstrapExistingCulliganIdentity(next, rawProfile);
   }
   let geoEnv = readJsonKey(geoKey);
   if (!geoEnv) geoEnv = await readIdbMirror(geoKey);
@@ -642,7 +707,7 @@ async function loadClientPartition(profileId, key) {
     next.geocodeCache = {};
   }
   next.profile.profileId = profileId;
-  return next;
+  return stampTrustedCulliganPreset(next);
 }
 
 async function decryptLegacyV1(legacyPin) {
@@ -686,6 +751,7 @@ function localTestProfile(profileId) {
     useProductSpecifics: true,
     productDisplayMode: 'names',
     isTestProfile: true,
+    clientPreset: CULLIGAN_CLIENT_PRESET,
     products: cloneCulliganProducts(),
     billingPlan: defaultBillingPlan()
   };
@@ -793,6 +859,10 @@ async function readDevicePrefsSidecar() {
 
 function mergePrefsIntoState(st, prefs) {
   if (!st || !prefs || typeof prefs !== 'object') return st;
+  if (prefs && typeof prefs === 'object') {
+    delete prefs.clientPreset;
+    if (prefs.profile && typeof prefs.profile === 'object') delete prefs.profile.clientPreset;
+  }
   if (!st.settings) st.settings = {};
   if (!depotHasSavedPlace(st.settings.depotStart) && depotHasSavedPlace(prefs.depotStart)) {
     st.settings.depotStart = normalizeDepot(prefs.depotStart, st.settings.depotStart, false);
@@ -878,7 +948,7 @@ function adoptRecoveredState(current, recovered, profileId) {
     isTestProfile: true,
     clientName: (current && current.profile && current.profile.clientName) || next.profile.clientName || LOCAL_TEST_CLIENT_NAME
   };
-  return next;
+  return stampTrustedCulliganPreset(next);
 }
 
 async function recoverPriorPersistedState(current, profileId, vaultKey) {
@@ -1033,6 +1103,7 @@ export const Store = {
     next.profile.profileId = profileId;
     next.profile.isTestProfile = true;
     if (!next.profile.clientName) next.profile.clientName = LOCAL_TEST_CLIENT_NAME;
+    next = stampTrustedCulliganPreset(next);
 
     activeProfileId = profileId;
     activeUsernameHash = null;
@@ -1066,10 +1137,23 @@ export const Store = {
     signedIn = true;
     locked = false;
     clearAuthLockout(created.hash);
-    const preset = profile || {};
-    state = createDefaultState({ ...preset, profileId: created.profileId });
+    const preset = { ...(profile || {}) };
+    const culliganPreset = preset.culliganPreset === true;
+    delete preset.clientPreset;
+    delete preset.culliganPreset;
+    if (culliganPreset) {
+      preset.isTestProfile = true;
+      writeCulliganIdentity(created.profileId, created.clientId);
+    }
+    state = createDefaultState({
+      ...preset,
+      profileId: created.profileId,
+      clientId: created.clientId,
+      clientPreset: culliganPreset ? CULLIGAN_CLIENT_PRESET : ''
+    });
     const prefs = await readDevicePrefsSidecar();
-    if (prefs) state = normalizeState(mergePrefsIntoState(state, prefs), { profileId: created.profileId, ...preset });
+    if (prefs) state = normalizeState(mergePrefsIntoState(state, prefs), { profileId: created.profileId, clientId: created.clientId, ...preset });
+    state = stampTrustedCulliganPreset(state);
     persist();
     await persistQueue;
     notify();
@@ -1154,11 +1238,13 @@ export const Store = {
     migrated.schemaVersion = 3;
     migrated.profile = {
       profileId: created.profileId,
+      clientId: created.clientId,
       clientName: CULLIGAN_TEST_CLIENT_NAME,
       useProductSpecifics: true,
       productDisplayMode: (migrated.profile && migrated.profile.productDisplayMode) || 'names',
       isTestProfile: true
     };
+    writeCulliganIdentity(created.profileId, created.clientId);
     if (!migrated.settings) migrated.settings = {};
     if (!Array.isArray(migrated.settings.itemTypes) || !migrated.settings.itemTypes.length) {
       migrated.settings.itemTypes = cloneCulliganProducts();
@@ -1168,7 +1254,7 @@ export const Store = {
     );
     delete migrated.settings.pay;
     delete migrated.settings.paySchedule;
-    state = normalizeState(migrated, { profileId: created.profileId, clientName: CULLIGAN_TEST_CLIENT_NAME });
+    state = stampTrustedCulliganPreset(normalizeState(migrated, { profileId: created.profileId, clientId: created.clientId, clientName: CULLIGAN_TEST_CLIENT_NAME }));
     persist();
     await persistQueue;
     clearLegacyV1Keys();
@@ -1333,6 +1419,8 @@ export const Store = {
       useProductSpecifics: state.profile && state.profile.useProductSpecifics,
       productDisplayMode: state.profile && state.profile.productDisplayMode,
       isTestProfile: state.profile && state.profile.isTestProfile,
+      clientPreset: state.profile && state.profile.clientPreset,
+      clientId: state.profile && state.profile.clientId,
       products: state.settings && state.settings.itemTypes,
       billingPlan: state.settings && state.settings.billingPlan
     };
@@ -1497,6 +1585,7 @@ export const Store = {
       profileId,
       isTestProfile: localTestSession ? true : keepProfile.isTestProfile === true
     };
+    state = stampTrustedCulliganPreset(state);
     persist();
     await persistQueue;
     notify();

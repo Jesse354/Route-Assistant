@@ -1,6 +1,24 @@
 // Manifest photo queue, resize/compress, and multi-page merge helpers.
 // Pure functions stay Node-testable; canvas work runs only in the browser.
 
+import { PHOTO_CHOOSE, PHOTO_UNREADABLE } from './uiCopy.js';
+import { dedupeManifestStops, normalizeScannedStop } from './scanMapping.js';
+
+export const MANIFEST_ACCEPT = 'image/jpeg,image/jpg,image/png,image/webp,.jpg,.jpeg,.JPG,.JPEG,.png,.PNG,.webp,.WEBP';
+
+export function isLikelyManifestImage(file) {
+  if (!file) return false;
+  const type = String(file.type || '').toLowerCase();
+  const name = String(file.name || '');
+  if (/\.(heic|heif)$/i.test(name) || /^image\/(heic|heif|heic-sequence|heif-sequence)$/i.test(type)) {
+    return false;
+  }
+  if (type === 'image/jpeg' || type === 'image/jpg' || type === 'image/png' || type === 'image/webp') return true;
+  if (/\.(jpe?g|png|webp)$/i.test(name)) return true;
+  if (!type || type === 'application/octet-stream') return !name;
+  return false;
+}
+
 export const MANIFEST_MAX_SIDE = 2048;
 export const MANIFEST_FALLBACK_MAX_SIDE = 1600;
 export const MANIFEST_JPEG_QUALITY = 0.86;
@@ -67,10 +85,10 @@ export function mergeManifestPageStops(pages) {
     const stops = Array.isArray(page.stops) ? page.stops : [];
     for (const stop of stops) {
       if (!stop || typeof stop !== 'object') continue;
-      merged.push({ ...stop });
+      merged.push(normalizeScannedStop(stop));
     }
   }
-  return merged;
+  return dedupeManifestStops(merged);
 }
 
 export function failedManifestPages(pages) {
@@ -152,7 +170,7 @@ async function decodeManifestBitmap(file) {
       const img = await new Promise((resolve, reject) => {
         const el = new Image();
         el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error('Could not open that photo. Try a JPEG or PNG.'));
+        el.onerror = () => reject(new Error(PHOTO_UNREADABLE));
         el.src = url;
       });
       return img;
@@ -160,7 +178,7 @@ async function decodeManifestBitmap(file) {
       URL.revokeObjectURL(url);
     }
   }
-  throw new Error('Could not open that photo. Try a JPEG or PNG.');
+  throw new Error(PHOTO_UNREADABLE);
 }
 
 function sourceSize(source) {
@@ -189,8 +207,13 @@ export async function compressManifestImage(file, {
   maxSide = MANIFEST_MAX_SIDE,
   maxChars = MANIFEST_MAX_DATA_URL_CHARS
 } = {}) {
-  if (!file) throw new Error('Choose a JPEG, PNG, or WebP photo.');
-  const source = await decodeManifestBitmap(file);
+  if (!file) throw new Error(PHOTO_CHOOSE);
+  let source;
+  try {
+    source = await decodeManifestBitmap(file);
+  } catch (_) {
+    throw new Error(PHOTO_UNREADABLE);
+  }
   try {
     const sides = [maxSide];
     if (maxSide > MANIFEST_FALLBACK_MAX_SIDE) sides.push(MANIFEST_FALLBACK_MAX_SIDE);

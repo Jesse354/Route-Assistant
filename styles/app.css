@@ -653,6 +653,34 @@ a.btn { text-decoration: none; }
 }
 .scan-page-meta span { color: var(--ink-muted); }
 .scan-page .btn { min-height: var(--tap); }
+.today-search {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 0 0 12px;
+}
+.today-search input[type="search"] {
+  flex: 1;
+  width: 100%;
+  min-height: var(--tap);
+  height: var(--tap);
+}
+.today-search .btn { min-height: var(--tap); }
+.scan-review { margin-top: 12px; }
+.scan-review-row {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px;
+  margin: 8px 0;
+  background: var(--surface-alt);
+}
+.scan-review-name { font-weight: 750; }
+mark {
+  background: var(--accent-soft);
+  color: inherit;
+  padding: 0 1px;
+  border-radius: 3px;
+}
 .camera-viewfinder {
   position: relative;
   width: 100%;
