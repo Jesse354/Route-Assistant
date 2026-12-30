@@ -3871,7 +3871,9 @@ await check('merged sample card partitions each source span once and keeps only 
     .trim();
   assert.equal(text, [
     'ACCESS',
-    'Front desk.',
+    'Front desk',
+    'T3: leftover T3 dock. close at 3pm on Monday',
+    'T7: leftover T7 bell. close at 2pm',
     'ACCOUNT',
     'Acct 00120021',
     'BILLING',
@@ -3880,14 +3882,15 @@ await check('merged sample card partitions each source span once and keeps only 
     'T3: 5G-WTR, SALT-50',
     'T7: 5G-WTR',
     'HISTORY',
-    'last 2x water',
-    'T3: leftover T3 dock. close at 3pm on Monday',
-    'T7: leftover T7 bell. close at 2pm'
+    'last 2x water'
   ].join('\n'));
   const once = (hay, needle) => hay.split(needle).length - 1;
-  for (const word of ['Front desk.', '5G-WTR', 'SALT-50', 'last 2x water', 'leftover T3 dock', 'leftover T7 bell', 'close at 2pm']) {
+  for (const word of ['Front desk', '5G-WTR', 'SALT-50', 'last 2x water', 'leftover T3 dock', 'leftover T7 bell', 'close at 2pm']) {
     assert.equal(once(text, word), word === '5G-WTR' ? 2 : 1, word);
   }
+  assert.equal(merged.notes.includes('T3: leftover T3 dock'), true);
+  assert.equal(merged.notes.includes('History: last 2x water'), true);
+  assert.equal(merged.notes.indexOf('leftover T3 dock') < merged.notes.indexOf('History:'), true);
   assert.equal(text.includes('Per: 1'), false);
   assert.equal(text.includes('Access:'), false);
   assert.equal(text.includes('Products:'), false);
@@ -3907,6 +3910,136 @@ await check('merged sample card partitions each source span once and keeps only 
     .replace(/\n+/g, '\n')
     .trim();
   assert.equal(importedText, text);
+});
+
+await check('partition keeps short-field leftovers and every composeImportedNotes value', async () => {
+  const { partitionSourceNote } = await import('../src/accountMerge.js');
+  const { composeImportedNotes } = await import('../src/stopNotes.js');
+  const cases = [
+    'Acct 00120021. Use the back door',
+    'Freq W. Use the back door',
+    'Phone 555-555-0101. Use the back door',
+    'Bal $40.00. Use the back door',
+    'Acct 00120021. Phone 555-555-0101. Per 3. Bal $40.00',
+    'Leave 2 per week',
+    composeImportedNotes('Use the back door', { accountNumber: '00120021', phone: '555-555-0101', billingPeriod: 3, balance: '40.00' }),
+    'Access: Front desk. Products: 5G-WTR. Per: 3. History: last 2x water. leftover dock',
+    'ETA 8:30. Ring twice',
+    'Products: 01234 x2. Leave at dock'
+  ];
+  for (const notes of cases) {
+    const parts = partitionSourceNote(notes);
+    const shown = [
+      parts.accessComment, parts.history, parts.remainder, parts.freq, parts.eta,
+      parts.phone, parts.balance, parts.accountNumber, parts.period, parts.printedQty,
+      ...(parts.productCodes || [])
+    ].join(' ');
+    const words = notes.split(/[^A-Za-z0-9$]+/).filter((word) => word && !/^(access|products|history|acct|account|phone|bal|balance|freq|eta|per|period)$/i.test(word));
+    for (const word of words) {
+      assert.equal(shown.toLowerCase().includes(word.toLowerCase()), true, notes + ' lost ' + word);
+    }
+  }
+  assert.equal(partitionSourceNote('Leave 2 per week').remainder.includes('per'), true);
+  assert.equal(partitionSourceNote('Acct 00120021. Use the back door').remainder, 'Use the back door');
+  assert.equal(partitionSourceNote('Acct 00120021. Phone 555-555-0101. Per 3. Bal $40.00').phone, '555-555-0101');
+  assert.equal(partitionSourceNote('Acct 00120021. Phone 555-555-0101. Per 3. Bal $40.00').remainder.includes('3.'), false);
+});
+
+await check('merged leftovers, phones, balances, and printed qty stay unique and labeled', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const culligan = { clientPreset: 'culligan' };
+  const card = (stop) => structuredStopNotesHtml(stop, { esc: (v) => String(v) });
+  const leftovers = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Ask for Sam. Ring bell' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Ask for Sam. Ring bell' }
+  ], culligan)[0];
+  const leftoverHtml = card(leftovers).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(leftoverHtml.split('Ask for Sam').length - 1, 1);
+  assert.equal(leftoverHtml.split('Ring bell').length - 1, 1);
+  assert.equal(leftoverHtml.includes('T3: Ring bell'), false);
+  assert.equal(leftovers.notes.includes('Ask for Sam. Ring bell'), true);
+  assert.equal(leftovers.notes.includes('T3:'), false);
+
+  const phones = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Phone 555-555-0101. Lunch 12-1' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Phone 555-555-0102. Lunch 12-1' }
+  ], culligan)[0];
+  const phoneHtml = card(phones);
+  assert.equal(phoneHtml.includes('555-555<'), false);
+  assert.equal((phones.productCodes || []).includes('555-555'), false);
+  assert.equal((phones.productCodes || []).includes('12-1'), false);
+  assert.equal(phoneHtml.includes('href="tel:5555550101"'), true);
+  assert.equal(phoneHtml.includes('href="tel:5555550102"'), true);
+  assert.equal(phoneHtml.includes('Lunch 12-1'), true);
+
+  const balances = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Bal 40', balance: '40' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Bal 40', balance: '40' }
+  ], culligan)[0];
+  const balanceHtml = card(balances);
+  assert.equal(balanceHtml.includes('Bal $40.00'), true);
+  assert.equal(balanceHtml.includes('Billing</span><span class="stop-note-value"><br>'), false);
+  assert.equal(balances.notes.includes('Bal $40.00'), true);
+
+  const qty = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234 x2' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 04567 x2' }
+  ], culligan)[0];
+  const qtyHtml = card(qty).replace(/data-raw-notes="[^"]*"/g, '');
+  assert.equal(qtyHtml.split('x2').length - 1, 2);
+  assert.equal(qty.notes.split('x2').length - 1, 2);
+});
+
+await check('editing merged notes keeps T numbers and the larger cap, and plain text survives reload', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const { applyMergedNotesEdit, notesCapForStop } = await import('../src/accountMerge.js');
+  const { stopMatchesQuery } = await import('../src/search.js');
+  const { parseStopTimeWindows } = await import('../src/optimize.js');
+  await signInCulligan('culligan-merge-edit');
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk. Products: 5G-WTR. History: last 2x water. close at 3pm on Monday' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Access: Front desk. Products: SALT-50. History: last 2x water. close at 2pm' }
+  ], Store.get().profile)[0];
+  const unchanged = { ...merged, mergedNoteGroups: merged.mergedNoteGroups.map((g) => ({ ...g })) };
+  applyMergedNotesEdit(unchanged, unchanged.notes);
+  assert.equal(unchanged.mergedNotesPlain, undefined);
+  assert.match(structuredStopNotesHtml(unchanged, { esc: (v) => String(v) }), /T3: 5G-WTR/);
+
+  const editedNotes = merged.notes.replace('close at 2pm', '').trim() + '\nGate code 4455';
+  applyMergedNotesEdit(merged, editedNotes);
+  assert.equal(merged.mergedNotesPlain, true);
+  assert.deepEqual(merged.mergedStopNumbers, ['T3', 'T7']);
+  assert.equal(notesCapForStop(merged) > 500, true);
+  assert.equal(stopMatchesQuery(merged, 'T7'), true);
+  assert.equal(merged.notes.includes('Gate code 4455'), true);
+  assert.equal(merged.notes.includes('close at 2pm'), false);
+  assert.equal(parseStopTimeWindows(merged, 2).closeMinutes, null);
+  const plain = structuredStopNotesHtml(merged, { esc: (v) => String(v) });
+  assert.equal(plain.includes('Gate code 4455'), true);
+  assert.equal(plain.includes('stop-note-label'), false);
+
+  Store.update((st) => {
+    st.days[todayKey()] = {
+      date: todayKey(),
+      stops: [{ id: 'st_merge_edit', ...merged, status: 'pending', counts: {}, logNote: '' }],
+      phaseTimes: {}
+    };
+  });
+  await Store.flush();
+  Store.lockSession();
+  await Store.unlockWithPassphrase('culligan-pass');
+  const saved = Store.getDay(todayKey()).stops[0];
+  assert.equal(saved.notes.includes('Gate code 4455'), true);
+  assert.equal(saved.notes.includes('close at 2pm'), false);
+  assert.deepEqual(saved.mergedStopNumbers, ['T3', 'T7']);
+  assert.equal(saved.mergedNotesPlain, true);
+  assert.equal(stopMatchesQuery(saved, 'T7'), true);
+  Store.logStopResult(todayKey(), 'st_merge_edit', { status: 'done', counts: {}, logNote: 'left at desk' });
+  const hist = Store.get().history.find((h) => h.stopId === 'st_merge_edit');
+  assert.equal(hist.notes.includes('left at desk'), true);
+  assert.equal(hist.notes.includes('Gate code 4455'), true);
 });
 
 console.log('\n' + passed + ' unit checks passed');

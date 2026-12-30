@@ -720,7 +720,7 @@ function mergeParsedWindows(windows) {
 
 export function parseStopTimeWindows(stop, weekday = null) {
   const groups = stop && Array.isArray(stop.mergedNoteGroups) ? stop.mergedNoteGroups : [];
-  if (groups.length > 1) {
+  if (groups.length > 1 && !stop.mergedNotesPlain) {
     return mergeParsedWindows(groups.map((group) => parseTimeWindows(group && group.notes, weekday)));
   }
   return parseTimeWindows(stop && stop.notes, weekday);

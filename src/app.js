@@ -12,7 +12,7 @@ import {
   DEFAULT_AUTO_LOCK_MINUTES
 } from './store.js';
 import { parseStopList } from './importParser.js';
-import { notesCapForStop, normalizeMergedStopFields } from './accountMerge.js';
+import { notesCapForStop, normalizeMergedStopFields, applyMergedNotesEdit } from './accountMerge.js';
 import { optimizeRoadRoute, hasCoords } from './optimize.js';
 import { buildDailyCsv, buildDailyXlsxBlob, csvCell } from './xlsxExport.js';
 import { icon } from './icons.js';
@@ -3052,7 +3052,7 @@ document.addEventListener('click', async (e) => {
         s.customerName = sanitizeText(p.customerName || p.name, 160);
         s.name = s.customerName;
         s.address = sanitizeText(p.address, 240);
-        s.notes = sanitizeText(p.notes, notesCapForStop(s));
+        applyMergedNotesEdit(s, sanitizeText(p.notes, notesCapForStop(s)));
         const parsedNotes = parseStopNoteDetails({ notes: s.notes, tags: p.tags, accountNumber: p.accountNumber });
         s.accountNumber = sanitizeText(asAccountNumber(p.accountNumber || parsedNotes.accountNumber), 40);
         s.phone = parsedNotes.phone;

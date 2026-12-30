@@ -329,39 +329,45 @@ function mergedStopNotesHtml(stop, groups, { escape, pastDueEnabled, threshold }
   }
   const pastDue = pastDueEnabled && period != null && period >= normalizePastDueThreshold(threshold);
   const account = sanitizeText(stop.accountNumber || (sorted.find((g) => g && g.accountNumber) || {}).accountNumber || '', 40);
-  const phones = groupedNoteLines(sorted, (g) => g && g.phone);
-  const phone = phones.length === 1 && !/^T\d+:\s/i.test(phones[0]) ? phones[0] : '';
-  const phoneHref = sanitizePhoneHref(phone);
+  const phoneRows = sorted
+    .map((g) => ({ stopNumber: sanitizeText(g && g.stopNumber || '', 48), phone: sanitizeText(g && g.phone || '', 32) }))
+    .filter((row) => row.phone);
+  const samePhone = phoneRows.length && phoneRows.every((row) => row.phone === phoneRows[0].phone);
+  const phoneLink = (phone) => {
+    const href = sanitizePhoneHref(phone);
+    return href
+      ? '<a class="stop-phone" href="' + escape(href) + '">' + escape(phone) + '</a>'
+      : escape(phone);
+  };
+  const phoneHtml = !phoneRows.length
+    ? ''
+    : (samePhone
+      ? phoneLink(phoneRows[0].phone)
+      : phoneRows.map((row) => escape(row.stopNumber) + ': ' + phoneLink(row.phone)).join('<br>'));
   const accountPhone = [
     account ? ('Acct ' + escape(account)) : '',
-    phone
-      ? (phoneHref
-        ? '<a class="stop-phone" href="' + escape(phoneHref) + '">' + escape(phone) + '</a>'
-        : escape(phone))
-      : (phones.length ? htmlLines(phones, escape) : '')
-  ].filter(Boolean).join(' · ');
-  const balances = groupedNoteLines(sorted, (g) => g && g.balance);
-  const billing = [
-    period ? ('Per ' + period) : '',
-    balances.length === 1 && !/^T\d+:\s/i.test(balances[0]) ? formatBalanceLabel(balances[0]) : ''
-  ].filter(Boolean).map(escape).join(' · ') +
-    (balances.length > 1 || (balances.length === 1 && /^T\d+:\s/i.test(balances[0])) ? ('<br>' + htmlLines(balances, escape)) : '');
+    samePhone || !phoneRows.length ? phoneHtml : ''
+  ].filter(Boolean).join(' · ') + (!samePhone && phoneRows.length ? ((account ? '<br>' : '') + phoneHtml) : '');
+  const balances = groupedNoteLines(sorted, (g) => g && g.balance).map((line) => {
+    const prefixed = line.match(/^(T\d+:\s*)(.*)$/i);
+    return prefixed ? prefixed[1] + formatBalanceLabel(prefixed[2]) : formatBalanceLabel(line);
+  });
+  const billingParts = [];
+  if (period) billingParts.push(escape('Per ' + period));
+  if (balances.length === 1 && !/^T\d+:\s/i.test(balances[0])) billingParts.push(escape(balances[0]));
+  const billing = billingParts.join(' · ') +
+    (balances.length > 1 || (balances.length === 1 && /^T\d+:\s/i.test(balances[0]))
+      ? ((billingParts.length ? '<br>' : '') + htmlLines(balances, escape))
+      : '');
   const productLines = sorted
     .filter((g) => Array.isArray(g && g.productCodes) && g.productCodes.length)
     .map((g) => sanitizeText(g.stopNumber || '', 48) + ': ' + g.productCodes.map((code) => sanitizeText(code, 60)).filter(Boolean).join(', ') + (g.printedQty ? ' ' + sanitizeText(g.printedQty, 80) : ''));
   const freq = groupedNoteLines(sorted, (g) => (g && g.freq ? 'Freq ' + g.freq : ''));
   const eta = groupedNoteLines(sorted, (g) => (g && g.eta ? 'ETA ' + g.eta : ''));
   const products = productLines.concat(freq, eta);
-  const historyLines = groupedNoteLines(sorted, (g) => g && g.history);
-  const leftoverLines = [];
-  for (const group of sorted) {
-    const leftover = sanitizeText(group && group.remainder || '', 500);
-    if (!leftover) continue;
-    if (historyLines.some((line) => sameNoteText(line.replace(/^T\d+:\s*/, ''), leftover))) continue;
-    leftoverLines.push(sanitizeText(group.stopNumber || '', 48) + ': ' + leftover);
-  }
-  const history = historyLines.concat(leftoverLines);
-  const access = groupedNoteLines(sorted, (g) => g && g.accessComment);
+  const history = groupedNoteLines(sorted, (g) => g && g.history);
+  const access = groupedNoteLines(sorted, (g) => g && g.accessComment)
+    .concat(groupedNoteLines(sorted, (g) => g && g.remainder));
 
   let html = '<div class="stop-notes structured" data-raw-notes="' + escape(rawNotes) + '">';
   html += lineHtml('Access', access.length ? htmlLines(access, escape) : '', 'stop-note-access');
@@ -427,6 +433,11 @@ function lineHtml(label, valueHtml, extraClass = '') {
 export function structuredStopNotesHtml(stop, { esc, pastDueEnabled = false, threshold = DEFAULT_PAST_DUE_THRESHOLD } = {}) {
   const escape = typeof esc === 'function' ? esc : (v) => String(v == null ? '' : v);
   const groups = mergedGroupsOf(stop);
+  if (stop && stop.mergedNotesPlain && groups.length) {
+    const rawNotes = sanitizeText(stop.notes || '', 8000);
+    if (!rawNotes) return '';
+    return '<div class="stop-notes" data-raw-notes="' + escape(rawNotes) + '">' + escape(rawNotes) + '</div>';
+  }
   if (groups.length) return mergedStopNotesHtml(stop, groups, { escape, pastDueEnabled, threshold });
   const details = parseStopNoteDetails(stop);
   if (!details.rawNotes && !details.structured) return '';

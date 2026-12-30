@@ -509,7 +509,7 @@ export function normalizeState(st, profileHint = {}) {
         customerName,
         name: customerName,
         address: sanitizeText(h.address || '', 240),
-        notes: sanitizeText(h.notes || '', Array.isArray(h.mergedNoteGroups) && h.mergedNoteGroups.length > 1 ? 8000 : 500),
+        notes: sanitizeText(h.notes || '', Array.isArray(h.mergedNoteGroups) && h.mergedNoteGroups.length > 1 ? 8500 : 500),
         status: STOP_STATUSES.includes(h.status) ? h.status : 'done',
         counts: h.counts && typeof h.counts === 'object' ? h.counts : {},
         bottleReturns: h.bottleReturns !== null && h.bottleReturns !== undefined && h.bottleReturns !== '' && Number.isFinite(Number(h.bottleReturns)) ? Math.trunc(Number(h.bottleReturns)) : 0
@@ -1725,7 +1725,7 @@ export const Store = {
       bottleReturns: returnsVal,
       pieces,
       notes: Array.isArray(stop.mergedNoteGroups) && stop.mergedNoteGroups.length > 1
-        ? sanitizeText(stop.notes || note, 8000)
+        ? sanitizeText([note, stop.notes].filter(Boolean).join(note && stop.notes ? ' | ' : ''), 8000)
         : note,
       mergedNoteGroups: Array.isArray(stop.mergedNoteGroups) ? stop.mergedNoteGroups : undefined,
       mergedStopNumbers: Array.isArray(stop.mergedStopNumbers) ? stop.mergedStopNumbers : undefined,

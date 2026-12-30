@@ -2619,7 +2619,7 @@ try {
       'Culligan import merges same-account T3 and T7 into one rendered card',
       (await cards.count()) === 3 &&
         mergedText.includes('T3') &&
-        mergedText.includes('Front desk.') &&
+        mergedText.includes('Front desk') &&
         mergedText.includes('T3: 5G-WTR, SALT-50') &&
         mergedText.includes('T7: 5G-WTR') &&
         mergedText.includes('Per 3') &&
@@ -2629,7 +2629,8 @@ try {
         mergedText.includes('00120021') &&
         !mergedText.includes('Per: 1') &&
         !mergedText.includes('Access:') &&
-        mergedText.split('Front desk.').length === 2,
+        mergedText.split('Front desk').length === 2 &&
+        mergedText.indexOf('leftover T3 dock') < mergedText.indexOf('HISTORY'),
       mergedText.slice(0, 320)
     );
     const chainText = await p.locator('#app-view').innerText();
@@ -2657,6 +2658,30 @@ try {
       'merged card still shows grouped products after reload',
       afterReload.includes('T3: 5G-WTR, SALT-50') && afterReload.includes('T7: 5G-WTR') && afterReload.includes('Per 3'),
       afterReload.slice(0, 240)
+    );
+    const editCard = p.locator('.stop', { hasText: 'Sample Market' });
+    await editCard.locator('[data-action="edit-stop"]').click();
+    await p.waitForSelector('#f-notes');
+    const currentNotes = await p.locator('#f-notes').inputValue();
+    await p.fill('#f-notes', currentNotes);
+    await p.click('[data-action="save-stop"]');
+    await p.waitForSelector('[data-action="save-stop"]', { state: 'detached' });
+    const unchangedCard = await p.locator('.stop', { hasText: 'Sample Market' }).innerText();
+    record(
+      'saving a merged stop without changing notes keeps the grouped layout',
+      unchangedCard.includes('T3: 5G-WTR, SALT-50') && unchangedCard.includes('HISTORY'),
+      unchangedCard.slice(0, 240)
+    );
+    await p.locator('.stop', { hasText: 'Sample Market' }).locator('[data-action="edit-stop"]').click();
+    await p.waitForSelector('#f-notes');
+    await p.fill('#f-notes', currentNotes + '\nGate code 4455');
+    await p.click('[data-action="save-stop"]');
+    await p.waitForSelector('[data-action="save-stop"]', { state: 'detached' });
+    const editedCard = await p.locator('.stop', { hasText: 'Sample Market' }).innerText();
+    record(
+      'changed merged notes show as plain text and keep the added gate code',
+      editedCard.includes('Gate code 4455') && !editedCard.includes('HISTORY'),
+      editedCard.slice(0, 280)
     );
     record('merge QA has zero console errors', errors.length === 0, errors.join(' | '));
     await ctx.close();
