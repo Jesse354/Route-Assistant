@@ -857,15 +857,18 @@ function repairTimeWindows(stops, start, durationFn, opts, params) {
     const v = windowViolation(order[i], arrivals[i] + waitBudget, weekday);
     if (!v) {
       order[i].timeWindowWarning = '';
+      order[i].timeWindowKind = '';
       continue;
     }
     if ((v.type === 'early' || v.type === 'avoid') && v.wait <= params.maxWaitMinutes) {
       waitBudget += v.wait;
       order[i].timeWindowWarning = '';
+      order[i].timeWindowKind = '';
       continue;
     }
     const label = timeWindowWarningText(v.type);
     order[i].timeWindowWarning = label;
+    order[i].timeWindowKind = v.type;
     warnings.push(label);
   }
   return { stops: order, warnings, arrivals: arrivalsOf(order) };
@@ -959,6 +962,7 @@ export function planPendingRoute(pendingStops, start, end, opts = {}) {
   pending.forEach((s) => {
     s.needsPin = s.needsPin === true;
     s.timeWindowWarning = s.timeWindowWarning || '';
+    s.timeWindowKind = s.timeWindowKind || '';
   });
 
   const mapped = pending.filter(hasCoords);

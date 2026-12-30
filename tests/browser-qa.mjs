@@ -2332,7 +2332,7 @@ try {
     record(
       'optimize status lists warning counts without customer names',
       /1 stop needs a pin/i.test(noticeText) &&
-        /1 may miss its close time/i.test(noticeText) &&
+        /1 may arrive after closing/i.test(noticeText) &&
         !/Stop A|Stop B|Stop C/.test(noticeText) &&
         /Optimized on this device/i.test(noticeText),
       noticeText
@@ -2341,7 +2341,7 @@ try {
     const warnJoined = warnCopy.join(' | ');
     record(
       'optimize shows a time-window warning when a close time cannot be met',
-      /May arrive after this stop closes/i.test(warnJoined),
+      /May arrive after closing/i.test(warnJoined),
       warnJoined.slice(0, 180)
     );
     record('routing flag QA has zero console errors', errors.length === 0, errors.join(' | '));

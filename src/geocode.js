@@ -1,6 +1,6 @@
 // Address-only geocoding: saved pin is handled by the caller, then cache,
-// Nominatim (structured), US Census, then a documented point-address hook.
-// Requests send street / city / state / ZIP only — never names, accounts, phones, or notes.
+// then Nominatim (structured). Census and the point-address hook stay in the
+// code behind disabled flags. Requests send street / city / state / ZIP only.
 
 import { ROUTE_PARAMS } from './routeParams.js';
 
@@ -284,12 +284,14 @@ async function fetchJson(url, { fetchImpl, signal, timeoutMs, headers }) {
   try {
     const res = await fetchFn(url, { signal: ctrl.signal, headers });
     const status = res && Number.isFinite(res.status) ? res.status : (res && res.ok ? 200 : 0);
-    if (!res) return { ok: false, status: 0, json: null, retryable: true };
+    if (!res) return { ok: false, status: 0, json: null, retryable: false };
+    // Retry only a real HTTP 429/5xx. CORS and network failures surface as
+    // TypeError or status 0 and must fail fast to the next step.
     if (status === 429 || status >= 500) return { ok: false, status, json: null, retryable: true };
     if (!res.ok) return { ok: false, status, json: null, retryable: false };
     return { ok: true, status, json: await res.json(), retryable: false };
   } catch (_) {
-    return { ok: false, status: 0, json: null, retryable: true };
+    return { ok: false, status: 0, json: null, retryable: false };
   } finally {
     clearTimeout(timer);
   }
@@ -305,7 +307,8 @@ async function fetchWithBackoff(url, opts, queue, intervalMs) {
     headers: opts.headers
   }));
   let result = await attempt();
-  if (result.retryable) {
+  // One retry after backoff, and only for Nominatim HTTP 429/5xx.
+  if (result.retryable && opts.retryHttp) {
     if (backoffMs > 0) {
       try { await sleep(backoffMs, opts.signal); } catch (_) { return { ok: false, status: result.status, json: null, retryable: true }; }
     }
@@ -326,7 +329,7 @@ export async function geocodeNominatimStructured(payload, opts = {}) {
   if (!payload.street) params.set('q', payload.query);
   const url = `${NOMINATIM_URL}?${params.toString()}`;
   const interval = Number.isFinite(opts.nominatimMinIntervalMs) ? opts.nominatimMinIntervalMs : ROUTE_PARAMS.nominatimMinIntervalMs;
-  const fetched = await fetchWithBackoff(url, { ...opts, headers: nominatimHeaders() }, nominatimQueue, interval);
+  const fetched = await fetchWithBackoff(url, { ...opts, headers: nominatimHeaders(), retryHttp: true }, nominatimQueue, interval);
   if (!fetched.ok) return { hit: null, url, blocked: !!fetched.retryable, status: fetched.status };
   const rows = fetched.json;
   if (!Array.isArray(rows) || !rows.length) return { hit: null, url };
@@ -336,7 +339,17 @@ export async function geocodeNominatimStructured(payload, opts = {}) {
   return { hit: point || street || ranked[0] || null, url, candidates: ranked };
 }
 
+export function censusGeocoderEnabled(opts = {}) {
+  if (typeof opts.enableCensus === 'boolean') return opts.enableCensus;
+  return ROUTE_PARAMS.censusGeocoderEnabled === true;
+}
+
+/**
+ * US Census provider. Disabled at runtime because the public endpoint sends no
+ * Access-Control-Allow-Origin header. Kept so a Worker proxy can re-enable it.
+ */
 export async function geocodeCensusAddress(payload, opts = {}) {
+  if (!censusGeocoderEnabled(opts)) return { hit: null, url: '', disabled: true };
   const params = new URLSearchParams();
   params.set('street', payload.street || payload.query);
   if (payload.city) params.set('city', payload.city);
@@ -346,7 +359,7 @@ export async function geocodeCensusAddress(payload, opts = {}) {
   params.set('format', 'json');
   const url = `${CENSUS_URL}?${params.toString()}`;
   const interval = Number.isFinite(opts.censusMinIntervalMs) ? opts.censusMinIntervalMs : ROUTE_PARAMS.censusMinIntervalMs;
-  const fetched = await fetchWithBackoff(url, { ...opts, headers: { Accept: 'application/json' } }, censusQueue, interval);
+  const fetched = await fetchWithBackoff(url, { ...opts, headers: { Accept: 'application/json' }, retryHttp: false }, censusQueue, interval);
   if (!fetched.ok) return { hit: null, url, blocked: !!fetched.retryable, status: fetched.status };
   const json = fetched.json;
   const matches = json && json.result && Array.isArray(json.result.addressMatches)
@@ -388,7 +401,8 @@ export async function geocodeAddress(stopOrAddress, {
   allowStreetFallback = true,
   nominatimMinIntervalMs = ROUTE_PARAMS.nominatimMinIntervalMs,
   censusMinIntervalMs = ROUTE_PARAMS.censusMinIntervalMs,
-  backoffMs = ROUTE_PARAMS.geocodeBackoffMs
+  backoffMs = ROUTE_PARAMS.geocodeBackoffMs,
+  enableCensus = ROUTE_PARAMS.censusGeocoderEnabled
 } = {}) {
   const payload = addressOnlyPayload(stopOrAddress, siblingStops);
   if (!payload.query && !payload.street) return null;
@@ -405,7 +419,7 @@ export async function geocodeAddress(stopOrAddress, {
     };
   }
 
-  const opts = { fetchImpl, signal, timeoutMs, nominatimMinIntervalMs, censusMinIntervalMs, backoffMs };
+  const opts = { fetchImpl, signal, timeoutMs, nominatimMinIntervalMs, censusMinIntervalMs, backoffMs, enableCensus };
   let streetFallback = null;
 
   const nom = await geocodeNominatimStructured(payload, opts);
@@ -416,8 +430,9 @@ export async function geocodeAddress(stopOrAddress, {
   if (nom.hit && nom.hit.quality === 'street') streetFallback = { ...nom.hit, provider: 'nominatim', requestUrl: nom.url };
   if (nom.hit && nom.hit.quality === 'wrong-city') streetFallback = streetFallback || { ...nom.hit, provider: 'nominatim', requestUrl: nom.url };
 
-  // 429/5xx from Nominatim falls through to Census instead of hanging.
-  const census = await geocodeCensusAddress(payload, opts);
+  // Census stays off in the app runtime (CORS). Nominatim 429/5xx retries once,
+  // then the stop is flagged for a pin instead of calling Census from the phone.
+  const census = censusGeocoderEnabled(opts) ? await geocodeCensusAddress(payload, opts) : { hit: null, url: '', disabled: true };
   if (acceptHit(census.hit)) {
     cacheStore(geocodeCache, payload.cacheKey, census.hit);
     return { ...census.hit, fromCache: false, provider: 'census', needsPin: false, payload, requestUrl: census.url };

@@ -435,21 +435,18 @@ await check('Nominatim throttle queues requests at least 1 second apart by defau
   assert.equal(stamps[1] - stamps[0] >= 40, true);
 });
 
-await check('Nominatim 429 falls through to Census instead of hanging', async () => {
+await check('Nominatim 429 retries once and does not call disabled Census', async () => {
   resetGeocodeThrottles();
   const started = Date.now();
+  let nominatimCalls = 0;
+  let censusCalls = 0;
   const fetchImpl = async (url) => {
-    if (String(url).includes('nominatim')) return { ok: false, status: 429, json: async () => ({}) };
-    return jsonResponse({
-      result: {
-        addressMatches: [{
-          matchedAddress: '100 MAIN ST, SAMPLETOWN, ZZ, 00000',
-          coordinates: { x: CLINIC_COORDS.lng, y: CLINIC_COORDS.lat },
-          addressComponents: { city: 'SAMPLETOWN', zip: '00000' },
-          tigerLine: { side: 'L' }
-        }]
-      }
-    });
+    if (String(url).includes('nominatim')) {
+      nominatimCalls++;
+      return { ok: false, status: 429, json: async () => ({}) };
+    }
+    if (String(url).includes('census') || String(url).includes('geocoding.geo')) censusCalls++;
+    return jsonResponse({ result: { addressMatches: [] } });
   };
   const hit = await geocodeAddress('100 MAIN ST, SAMPLETOWN, ZZ 00000', {
     fetchImpl,
@@ -458,8 +455,47 @@ await check('Nominatim 429 falls through to Census instead of hanging', async ()
     backoffMs: 0
   });
   assert.equal(Date.now() - started < 1500, true);
-  assert.equal(hit.provider, 'census');
-  assert.equal(haversineMeters(hit, CLINIC_COORDS) <= 100, true);
+  assert.equal(nominatimCalls, 2);
+  assert.equal(censusCalls, 0);
+  assert.equal(hit.needsPin, true);
+  assert.equal(hit.quality, 'failed');
+});
+
+await check('CORS or network TypeError is not retried and adds no backoff', async () => {
+  resetGeocodeThrottles();
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls++;
+    throw new TypeError('Failed to fetch');
+  };
+  const started = Date.now();
+  const hit = await geocodeAddress('100 MAIN ST, SAMPLETOWN, ZZ 00000', {
+    fetchImpl,
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 2000
+  });
+  assert.equal(calls, 1);
+  assert.equal(Date.now() - started < 500, true);
+  assert.equal(hit.needsPin, true);
+});
+
+await check('disabled Census is not called at runtime', async () => {
+  resetGeocodeThrottles();
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(String(url));
+    return jsonResponse([]);
+  };
+  await geocodeAddress('100 MAIN ST, SAMPLETOWN, ZZ 00000', {
+    fetchImpl,
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 0
+  });
+  assert.equal(urls.some((url) => /census|geocoding\.geo/i.test(url)), false);
+  const { ROUTE_PARAMS } = await import('../src/routeParams.js');
+  assert.equal(ROUTE_PARAMS.censusGeocoderEnabled, false);
 });
 
 await check('cached addresses are not bulk re-geocoded during optimize', async () => {
@@ -652,18 +688,41 @@ await check('optimize warning counts use singular and plural and omit zero count
       { status: 'pending', needsPin: true },
       { status: 'pending', needsPin: true },
       { status: 'pending', needsPin: true },
-      { status: 'pending', timeWindowWarning: ROUTE_COPY.windowEarly }
+      { status: 'pending', timeWindowKind: 'early', timeWindowWarning: ROUTE_COPY.windowEarly }
     ]),
-    '3 stops need a pin. 1 may miss its open hours.'
+    '3 stops need a pin. 1 may arrive before opening.'
   );
   assert.equal(
     optimizeWarningCounts([
-      { status: 'pending', timeWindowWarning: ROUTE_COPY.windowLate },
-      { status: 'pending', timeWindowWarning: ROUTE_COPY.windowLate }
+      { status: 'pending', timeWindowKind: 'late', timeWindowWarning: ROUTE_COPY.windowLate },
+      { status: 'pending', timeWindowKind: 'late', timeWindowWarning: ROUTE_COPY.windowLate }
     ]),
-    '2 may miss their close times.'
+    '2 may arrive after closing.'
+  );
+  assert.equal(
+    optimizeWarningCounts([
+      { status: 'pending', timeWindowKind: 'avoid', timeWindowWarning: 'totally different lunch copy' }
+    ]),
+    '1 may arrive during lunch.'
   );
   assert.equal(ROUTE_COPY.optimizedOnDevice, 'Optimized on this device.');
+});
+
+await check('warning counts follow stored kind even if display copy changes', async () => {
+  const copy = await import('../src/routeCopy.js');
+  const original = copy.ROUTE_COPY.windowEarly;
+  copy.ROUTE_COPY.windowEarly = 'Changed opening copy';
+  try {
+    assert.equal(
+      copy.optimizeWarningCounts([
+        { status: 'pending', timeWindowKind: 'early', timeWindowWarning: 'Changed opening copy' },
+        { status: 'pending', timeWindowWarning: original }
+      ]),
+      '1 may arrive before opening.'
+    );
+  } finally {
+    copy.ROUTE_COPY.windowEarly = original;
+  }
 });
 
 await check('side-of-road and left-turn hooks stay disabled; point-address provider stays off', async () => {

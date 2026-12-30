@@ -15,6 +15,9 @@ export const ROUTE_PARAMS = {
   maxNetworkGeocodes: 80,
   nominatimMinIntervalMs: 1050,
   censusMinIntervalMs: 250,
+  // Census sends no CORS header, so the PWA and APK cannot call it directly.
+  // Keep the provider code; a future Worker proxy can flip this on.
+  censusGeocoderEnabled: false,
   geocodeBackoffMs: 2000,
   geocodeTimeoutMs: 6000,
   osrmTimeoutMs: 9000,

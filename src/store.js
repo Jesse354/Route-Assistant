@@ -356,6 +356,7 @@ function normalizeStop(stop) {
   if (stop.historyId != null) stop.historyId = sanitizeText(stop.historyId, 64);
   stop.needsPin = stop.needsPin === true;
   stop.timeWindowWarning = sanitizeText(stop.timeWindowWarning || '', 160);
+  stop.timeWindowKind = ['early', 'late', 'avoid'].includes(stop.timeWindowKind) ? stop.timeWindowKind : '';
   stop.geocodeQuality = sanitizeText(stop.geocodeQuality || '', 24);
   return stop;
 }

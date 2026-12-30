@@ -4,18 +4,18 @@
 export const ROUTE_COPY = {
   pinNeededBadge: 'Pin needed',
   pinNeededHint: 'Could not confirm this address. Pin the stop so it stays with nearby deliveries.',
-  windowLate: 'May arrive after this stop closes',
-  windowEarly: 'May arrive before this stop opens',
-  windowLunch: 'May arrive during a closed lunch window',
+  windowLate: 'May arrive after closing.',
+  windowEarly: 'May arrive before opening.',
+  windowLunch: 'May arrive during lunch.',
   optimizedOnDevice: 'Optimized on this device.',
   pinNeededOne: '1 stop needs a pin.',
   pinNeededMany: '{n} stops need a pin.',
-  openHoursOne: '1 may miss its open hours.',
-  openHoursMany: '{n} may miss their open hours.',
-  closeTimeOne: '1 may miss its close time.',
-  closeTimeMany: '{n} may miss their close times.',
-  lunchOne: '1 may miss its lunch window.',
-  lunchMany: '{n} may miss their lunch windows.'
+  openHoursOne: '1 may arrive before opening.',
+  openHoursMany: '{n} may arrive before opening.',
+  closeTimeOne: '1 may arrive after closing.',
+  closeTimeMany: '{n} may arrive after closing.',
+  lunchOne: '1 may arrive during lunch.',
+  lunchMany: '{n} may arrive during lunch.'
 };
 
 function countLine(n, one, many) {
@@ -39,10 +39,10 @@ export function optimizeWarningCounts(stops) {
   let lunch = 0;
   for (const stop of pending) {
     if (stop.needsPin) pin++;
-    const warn = String(stop.timeWindowWarning || '');
-    if (warn === ROUTE_COPY.windowEarly) open++;
-    else if (warn === ROUTE_COPY.windowLate) close++;
-    else if (warn === ROUTE_COPY.windowLunch) lunch++;
+    const kind = String(stop.timeWindowKind || '');
+    if (kind === 'early') open++;
+    else if (kind === 'late') close++;
+    else if (kind === 'avoid') lunch++;
   }
   return [
     countLine(pin, ROUTE_COPY.pinNeededOne, ROUTE_COPY.pinNeededMany),
