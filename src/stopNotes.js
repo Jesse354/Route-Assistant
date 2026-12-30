@@ -18,7 +18,7 @@ const FREQ_RE = /\bfreq(?:uency)?\s*[:.]?\s*([A-Za-z0-9][A-Za-z0-9\/-]{0,16})/i;
 const ETA_RE = /\beta\s*[:.]?\s*(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)/i;
 const HISTORY_RE = /\b(?:history|last(?:\s+del(?:ivery)?)?)\s*[:\-]\s*(.+?)(?=(?:\s+\b(?:acct|account|phone|tel|per(?:iod)?|bal(?:ance)?|freq|eta|access)\b)|$)/i;
 const PRODUCT_LABEL_RE = /\b(?:products?|codes?|items?)\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9 ,+/_-]{0,80})/i;
-const PRODUCT_CODE_RE = /\b(?:\d[A-Z0-9]{0,6}-[A-Z0-9]{1,8}|[A-Z]{2,8}-\d{1,4}|\dG-[A-Z]{2,6})\b/g;
+const PRODUCT_CODE_RE = /\b(?:\d[A-Z0-9]{0,6}-[A-Z0-9]{1,8}|[A-Z]{2,8}-\d{1,4}|\dG-[A-Z]{2,6}|\d{5})\b/g;
 
 export function profileUsesPastDueReviewByDefault(profile = {}) {
   if (!profile || typeof profile !== 'object') return false;
@@ -348,7 +348,7 @@ function mergedStopNotesHtml(stop, groups, { escape, pastDueEnabled, threshold }
     (balances.length > 1 || (balances.length === 1 && /^T\d+:\s/i.test(balances[0])) ? ('<br>' + htmlLines(balances, escape)) : '');
   const productLines = sorted
     .filter((g) => Array.isArray(g && g.productCodes) && g.productCodes.length)
-    .map((g) => sanitizeText(g.stopNumber || '', 48) + ': ' + g.productCodes.map((code) => sanitizeText(code, 60)).filter(Boolean).join(', '));
+    .map((g) => sanitizeText(g.stopNumber || '', 48) + ': ' + g.productCodes.map((code) => sanitizeText(code, 60)).filter(Boolean).join(', ') + (g.printedQty ? ' ' + sanitizeText(g.printedQty, 80) : ''));
   const freq = groupedNoteLines(sorted, (g) => (g && g.freq ? 'Freq ' + g.freq : ''));
   const eta = groupedNoteLines(sorted, (g) => (g && g.eta ? 'ETA ' + g.eta : ''));
   const products = productLines.concat(freq, eta);

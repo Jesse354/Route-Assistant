@@ -125,7 +125,9 @@ import {
   collectSavedCustomerStops,
   finalizeClientManifestStops,
   flagScanReviewRows,
-  parseManifestPeriod
+  isCulliganManifestProfile,
+  parseManifestPeriod,
+  prepareClientManifestStops
 } from './scanMapping.js';
 import {
   exactAccountMatchStops,
@@ -271,8 +273,9 @@ function makeStop(p) {
     locationPin: p.locationPin && typeof p.locationPin === 'object' ? { lat: p.locationPin.lat, lng: p.locationPin.lng } : undefined,
     status: 'pending',
     statusAt: null,
-    counts: p.counts && typeof p.counts === 'object' ? p.counts : {},
-    bottleReturns: Number.isFinite(Number(p.bottleReturns)) ? Math.trunc(Number(p.bottleReturns)) : 0,
+    counts: {},
+    bottleReturns: 0,
+    productCodes: Array.isArray(p.productCodes) ? p.productCodes.map((code) => sanitizeText(String(code), 60)).filter(Boolean) : undefined,
     bottleReturnsManuallyEdited: false,
     logNote: ''
   };
@@ -1831,13 +1834,16 @@ function scanReviewHtml() {
 }
 
 function prepareScanReview() {
-  const stops = finalizeClientManifestStops(mergeManifestPageStops(scanState.pages, profile()), profile());
+  const stops = prepareClientManifestStops(mergeManifestPageStops(scanState.pages, profile()), profile());
   const saved = collectSavedCustomerStops(state(), { excludeDate: selectedDate });
   scanState.reviewStops = flagScanReviewRows(stops, saved, profile());
 }
 
 function extractedScanStopCount() {
-  return finalizeClientManifestStops(mergeManifestPageStops(scanState.pages, profile()), profile()).length;
+  const source = (scanState.reviewStops && scanState.reviewStops.length)
+    ? scanState.reviewStops
+    : mergeManifestPageStops(scanState.pages, profile());
+  return finalizeClientManifestStops(source, profile()).length;
 }
 
 function scanSheet() {
@@ -2475,12 +2481,13 @@ async function runManifestScanQueue({ retryFailedOnly = false } = {}) {
         const result = await scanManifestPhoto(checked.dataUrl, {
           useProductSpecifics: useProducts(),
           productDisplayMode: displayMode(),
-          itemTypes: itemTypes().map((t) => ({ id: t.id, name: t.name, code: t.code || '' }))
+          itemTypes: itemTypes().map((t) => ({ id: t.id, name: t.name, code: t.code || '' })),
+          printedProductCodes: isCulliganManifestProfile(profile())
         });
         if (generation !== scanGeneration) return;
         const stops = Array.isArray(result.stops) ? result.stops : [];
         if (!stops.length) throw new Error('No stops were found on that photo.');
-        page.stops = finalizeClientManifestStops(stops, profile());
+        page.stops = prepareClientManifestStops(stops, profile());
         page.status = 'done';
         scanState.progress = scanProgressText({ page: i + 1, total, phase: 'done', donePage: i + 1 });
         scanSheet();
@@ -3045,12 +3052,7 @@ document.addEventListener('click', async (e) => {
         s.customerName = sanitizeText(p.customerName || p.name, 160);
         s.name = s.customerName;
         s.address = sanitizeText(p.address, 240);
-        const previousNotes = s.notes;
         s.notes = sanitizeText(p.notes, notesCapForStop(s));
-        if (sanitizeText(p.notes, 8000) !== sanitizeText(previousNotes, 8000)) {
-          delete s.mergedNoteGroups;
-          delete s.mergedStopNumbers;
-        }
         const parsedNotes = parseStopNoteDetails({ notes: s.notes, tags: p.tags, accountNumber: p.accountNumber });
         s.accountNumber = sanitizeText(asAccountNumber(p.accountNumber || parsedNotes.accountNumber), 40);
         s.phone = parsedNotes.phone;

@@ -3,7 +3,12 @@
 
 import { normalizeCustomerKey } from './locationPin.js';
 import { parsePeriodValue, parseStopNoteDetails } from './stopNotes.js';
-import { culliganRepeatDedupeStops, mergeCulliganSameAccountStops } from './accountMerge.js';
+import {
+  culliganRepeatDedupeStops,
+  isCulliganMergeEligible,
+  looksLikePrintedProductCode,
+  mergeCulliganSameAccountStops
+} from './accountMerge.js';
 
 export function asAccountNumber(value) {
   if (value == null || value === '') return '';
@@ -41,13 +46,24 @@ export function normalizeScannedStop(raw = {}) {
   let stopNumber = asStopCode(src.stopNumber != null && src.stopNumber !== '' ? src.stopNumber : src.code);
   let accountNumber = asAccountNumber(src.accountNumber || src.account || '');
   const notes = String(src.notes || '');
+  const printedCodes = []
+    .concat(Array.isArray(src.productCodes) ? src.productCodes : [])
+    .map((code) => String(code == null ? '' : code).trim())
+    .filter(Boolean);
+  if (looksLikePrintedProductCode(accountNumber) && (!printedCodes.length || printedCodes.includes(accountNumber))) {
+    if (!printedCodes.includes(accountNumber)) printedCodes.push(accountNumber);
+    accountNumber = '';
+  }
   if (!accountNumber) {
     const fromNotes = parseStopNoteDetails({ notes, accountNumber: '' }).accountNumber;
-    if (fromNotes) accountNumber = asAccountNumber(fromNotes);
+    if (fromNotes && !looksLikePrintedProductCode(fromNotes)) accountNumber = asAccountNumber(fromNotes);
   }
 
   // Old scans (and manifests with no T-code) stuffed the account into Stop Number.
   // Never keep that fallback: move account-like values into Account # and leave Stop Number blank.
+  if (stopNumber && looksLikePrintedProductCode(stopNumber) && printedCodes.includes(stopNumber)) {
+    stopNumber = '';
+  }
   if (stopNumber && looksLikeAccountNumber(stopNumber) && !looksLikeRouteCode(stopNumber)) {
     if (!accountNumber) accountNumber = stopNumber;
     if (!accountNumber || accountNumber === stopNumber || accountDigits(accountNumber) === accountDigits(stopNumber)) {
@@ -73,7 +89,8 @@ export function normalizeScannedStop(raw = {}) {
     notes,
     accountConfidence,
     billingPeriod,
-    period: billingPeriod
+    period: billingPeriod,
+    productCodes: printedCodes
   };
 }
 
@@ -162,10 +179,13 @@ export function applyCulliganStopRules(stops, profile = {}) {
   return kept;
 }
 
-export function finalizeClientManifestStops(stops, profile = {}) {
+export function prepareClientManifestStops(stops, profile = {}) {
   const mapped = (Array.isArray(stops) ? stops : []).map((stop) => normalizeScannedStop(stop));
-  const kept = applyCulliganStopRules(mapped, profile);
-  return mergeCulliganSameAccountStops(kept, profile);
+  return applyCulliganStopRules(mapped, profile);
+}
+
+export function finalizeClientManifestStops(stops, profile = {}) {
+  return mergeCulliganSameAccountStops(prepareClientManifestStops(stops, profile), profile);
 }
 
 function normalizedName(stop) {
@@ -189,9 +209,30 @@ export function sameScanCustomerSite(a, b) {
 export function dedupeManifestStops(stops, profile = {}) {
   const list = Array.isArray(stops) ? stops : [];
   if (isCulliganManifestProfile(profile)) {
-    // Culligan page overlap is a true repeat only when the T number matches.
-    // Distinct T numbers must stay intact for the later same-account merge.
-    return culliganRepeatDedupeStops(list.map((stop) => normalizeScannedStop(stop)));
+    // Eligible rows skip the old same-site collapse. Only a repeated T number
+    // and Account # is treated as the same stop from overlapping photos.
+    const normalized = list.map((stop) => normalizeScannedStop(stop));
+    const eligible = [];
+    const other = [];
+    for (const stop of normalized) {
+      if (isCulliganMergeEligible(stop)) eligible.push(stop);
+      else other.push(stop);
+    }
+    const keptEligible = culliganRepeatDedupeStops(eligible);
+    const keptOther = dedupeManifestStops(other);
+    const out = [];
+    const eligibleLeft = keptEligible.slice();
+    const otherLeft = keptOther.slice();
+    for (const stop of normalized) {
+      if (isCulliganMergeEligible(stop)) {
+        const next = eligibleLeft.shift();
+        if (next) out.push(next);
+      } else {
+        const next = otherLeft.shift();
+        if (next) out.push(next);
+      }
+    }
+    return out;
   }
   const out = [];
   const byAccount = new Map();

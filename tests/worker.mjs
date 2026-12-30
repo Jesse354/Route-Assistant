@@ -635,4 +635,84 @@ await check('voice session mint failure returns 502 upstreamStatus and trims the
   }
 });
 
+await check('manifest-scan without printedProductCodes keeps the v2.12.3 prompt and response', async () => {
+  const original = globalThis.fetch;
+  let promptText = '';
+  globalThis.fetch = async (_url, opts) => {
+    promptText = JSON.stringify(JSON.parse(opts.body).messages);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({
+          stops: [{ stopNumber: 'T14', accountNumber: '00128456', customerName: 'Acme Bottling', address: '123 Sample St', notes: '01234', products: ['5G-WTR'], productCodes: ['01234'], per: 2 }]
+        }) } }]
+      })
+    };
+  };
+  try {
+    const res = await worker.fetch(req('/api/manifest-scan', {
+      method: 'POST',
+      body: {
+        imageDataUrl: 'data:image/jpeg;base64,abc',
+        useProductSpecifics: true,
+        itemTypes: [{ name: '5-Gallon Purified Water', code: '5G-WTR' }]
+      }
+    }), { XAI_API_KEY: 'test-key-not-real' });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(promptText.includes('productCodes'), false);
+    assert.equal(promptText.includes('01234'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(data.stops[0], 'productCodes'), false);
+    assert.deepEqual(data.stops[0].products, ['5G-WTR']);
+    assert.equal(data.stops[0].accountNumber, '00128456');
+    assert.equal(data.stops[0].notes, '01234');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('manifest-scan printedProductCodes returns five-digit codes as text and never as Account #', async () => {
+  const original = globalThis.fetch;
+  let promptText = '';
+  globalThis.fetch = async (_url, opts) => {
+    promptText = JSON.stringify(JSON.parse(opts.body).messages);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({
+          stops: [
+            { stopNumber: 'T3', accountNumber: '', customerName: 'Sample Market', address: '10 Sample Rd', notes: '', products: [], productCodes: ['01234', '04567'], per: 1 },
+            { stopNumber: 'T7', accountNumber: '01234', customerName: 'Sample Market', address: '10 Sample Rd', notes: '', products: [], productCodes: ['01234'], per: null }
+          ]
+        }) } }]
+      })
+    };
+  };
+  try {
+    const res = await worker.fetch(req('/api/manifest-scan', {
+      method: 'POST',
+      body: {
+        imageDataUrl: 'data:image/jpeg;base64,abc',
+        useProductSpecifics: true,
+        printedProductCodes: true,
+        itemTypes: [{ name: '5-Gallon Purified Water', code: '5G-WTR' }]
+      }
+    }), { XAI_API_KEY: 'test-key-not-real' });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.match(promptText, /productCodes/);
+    assert.match(promptText, /01234/);
+    assert.deepEqual(data.stops[0].productCodes, ['01234', '04567']);
+    assert.equal(data.stops[0].accountNumber, '');
+    assert.equal(data.stops[0].notes.includes('01234'), false);
+    assert.equal(data.stops[1].accountNumber, '');
+    assert.equal(data.stops[1].productCodes.includes('01234'), true);
+    assert.equal(typeof data.stops[0].productCodes[0], 'string');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 console.log('\n' + passed + ' worker checks passed');

@@ -3502,10 +3502,7 @@ await check('Culligan same-account merge keeps lowest T, sums totals, and is gat
   assert.equal(merged.length, 1);
   assert.equal(merged[0].stopNumber, 'T9');
   assert.deepEqual(merged[0].mergedStopNumbers, ['T9', 'T10']);
-  assert.equal(merged[0].counts.water, 2);
-  assert.equal(merged[0].counts.salt, 1);
-  assert.equal(merged[0].pieces, 3);
-  assert.equal(merged[0].qty, 3);
+  assert.deepEqual(merged[0].counts, {});
   assert.equal(merged[0].per, 3);
   assert.equal(merged[0].billingPeriod, 3);
   assert.equal(merged[0].accountConfidence, 'low');
@@ -3515,9 +3512,7 @@ await check('Culligan same-account merge keeps lowest T, sums totals, and is gat
 
   const again = finalizeClientManifestStops(merged, culligan);
   assert.equal(again.length, 1);
-  assert.equal(again[0].counts.water, 2);
-  assert.equal(again[0].counts.salt, 1);
-  assert.equal(again[0].pieces, 3);
+  assert.deepEqual(again[0].counts, {});
   assert.equal(again[0].notes, merged[0].notes);
   assert.equal(again[0].notes.split('T9: SALT-50').length, 2);
 
@@ -3526,8 +3521,7 @@ await check('Culligan same-account merge keeps lowest T, sums totals, and is gat
     { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 5G-WTR', counts: { water: 2 }, pieces: 2 }
   ], culligan);
   assert.equal(repeats.length, 1);
-  assert.equal(repeats[0].counts.water, 2);
-  assert.equal(repeats[0].pieces, 2);
+  assert.deepEqual(repeats[0].counts || {}, {});
 
   const blank = finalizeClientManifestStops([
     { stopNumber: 'T3', accountNumber: '', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 5G-WTR' },
@@ -3677,6 +3671,140 @@ await check('merged stop fields survive makeStop-style save and encrypted reload
   assert.equal(saved.per, 3);
   assert.equal(saved.notes.includes('T7: SALT-50'), true);
   assert.equal(saved.mergedNoteGroups[1].notes.includes('close at 2pm'), true);
+});
+
+await check('acceptance M5 M6 M15 M16 M17 and printed five-digit codes', async () => {
+  const {
+    finalizeClientManifestStops,
+    prepareClientManifestStops,
+    flagScanReviewRows,
+    normalizeScannedStop,
+    dedupeManifestStops
+  } = await import('../src/scanMapping.js');
+  const { parseStopNoteDetails } = await import('../src/stopNotes.js');
+  const { canMergeAccountGroup, accountMatchKey } = await import('../src/accountMerge.js');
+  const culligan = { clientPreset: 'culligan' };
+
+  assert.equal(accountMatchKey('00120021'), accountMatchKey('120021'));
+  const leading = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234' },
+    { stopNumber: 'T7', accountNumber: '120021', customerName: 'Sample Market', address: '10 Sample Road', notes: 'Products: 04567' }
+  ], culligan);
+  assert.equal(leading.length, 1);
+  assert.equal(leading[0].accountNumber, '00120021');
+  assert.equal(leading[0].notes.includes('01234'), true);
+  assert.equal(leading[0].notes.includes('04567'), true);
+
+  const tPad = dedupeManifestStops([
+    { stopNumber: 'T01', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234', productCodes: ['01234'] },
+    { stopNumber: 'T1', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234', productCodes: ['01234'] }
+  ], culligan);
+  assert.equal(tPad.length, 1);
+
+  const unitDiff = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample St Apt 1', notes: 'Products: 01234' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample St Apt 2', notes: 'Products: 04567' }
+  ], culligan);
+  assert.equal(unitDiff.length, 2);
+  assert.equal(flagScanReviewRows(unitDiff, [], culligan).every((row) => row.flags.some((f) => f.type === 'duplicate-account')), true);
+
+  const blankNamesDiffer = finalizeClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'North Desk', address: '', notes: 'Products: 01234' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'South Desk', address: '', notes: 'Products: 04567' }
+  ], culligan);
+  assert.equal(blankNamesDiffer.length, 2);
+  assert.equal(canMergeAccountGroup(blankNamesDiffer), false);
+
+  const reviewRows = prepareClientManifestStops([
+    { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234' },
+    { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 04567' }
+  ], culligan);
+  assert.equal(reviewRows.length, 2);
+  reviewRows[1].accountNumber = '00120999';
+  const split = finalizeClientManifestStops(reviewRows, culligan);
+  assert.equal(split.length, 2);
+
+  const parsed = parseStopNoteDetails({ notes: '01234', accountNumber: '' });
+  assert.equal(parsed.accountNumber, '');
+  assert.equal(parsed.period, null);
+  assert.equal(parsed.productCodes.includes('01234'), true);
+  const mapped = normalizeScannedStop({ stopNumber: 'T4', accountNumber: '01234', notes: '', productCodes: ['01234'] });
+  assert.equal(mapped.accountNumber, '');
+  assert.equal(mapped.productCodes.includes('01234'), true);
+  const blankAcct = normalizeScannedStop({ stopNumber: 'T4', accountNumber: '', notes: '01234', productCodes: ['01234'] });
+  assert.equal(blankAcct.accountNumber, '');
+  const flagged = flagScanReviewRows([blankAcct], [], culligan);
+  assert.equal(flagged[0].flags.some((f) => f.type === 'digit-count' || f.type === 'mismatch' || f.type === 'duplicate-account'), false);
+});
+
+await check('acceptance M12 keeps three 400-character notes through reload edit history and backup', async () => {
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  await signInCulligan('culligan-merge-m12');
+  const notes = (label) => ('Access: ' + label + '. Products: 01234. ' + label.repeat(400)).slice(0, 400);
+  const merged = finalizeClientManifestStops([
+    { stopNumber: 'T2', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: notes('A') },
+    { stopNumber: 'T5', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: notes('B') },
+    { stopNumber: 'T8', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: notes('C') }
+  ], Store.get().profile)[0];
+  assert.equal(merged.mergedNoteGroups.length, 3);
+  assert.equal(merged.mergedNoteGroups.every((g) => g.notes.length === 400), true);
+  Store.update((st) => {
+    st.days[todayKey()] = {
+      date: todayKey(),
+      stops: [{ id: 'st_m12', ...merged, status: 'pending', counts: {}, logNote: '' }],
+      phaseTimes: {}
+    };
+  });
+  Store.update((st) => {
+    const stop = st.days[todayKey()].stops[0];
+    stop.customerName = 'Sample Market Desk';
+    stop.name = stop.customerName;
+  });
+  Store.logStopResult(todayKey(), 'st_m12', { status: 'done', counts: {}, logNote: 'left at desk' });
+  const backup = await Store.exportEncryptedBackup('culligan-pass');
+  await Store.flush();
+  Store.lockSession();
+  await Store.unlockWithPassphrase('culligan-pass');
+  const saved = Store.getDay(todayKey()).stops[0];
+  assert.equal(saved.mergedNoteGroups.length, 3);
+  assert.equal(saved.mergedNoteGroups[2].notes.includes('C'), true);
+  assert.equal(saved.notes.length > 500, true);
+  const hist = Store.get().history.find((h) => h.stopId === 'st_m12');
+  assert.equal(Array.isArray(hist.mergedStopNumbers) && hist.mergedStopNumbers.includes('T8'), true);
+  await Store.importEncryptedBackup(backup, 'culligan-pass');
+  const restored = Store.getDay(todayKey()).stops[0];
+  assert.equal(restored.mergedNoteGroups.length, 3);
+  assert.equal(restored.mergedNoteGroups[0].notes.length, 400);
+});
+
+await check('acceptance M14 M24 three stops different pages T0 and import count', async () => {
+  const { finalizeClientManifestStops, prepareClientManifestStops } = await import('../src/scanMapping.js');
+  const { mergeManifestPageStops } = await import('../src/manifestScan.js');
+  const culligan = { clientPreset: 'culligan' };
+  const pages = mergeManifestPageStops([
+    { status: 'done', stops: [
+      { stopNumber: 'T0', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 00000' },
+      { stopNumber: 'T3', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 01234 x2', productCodes: ['01234'], phone: '555-0100', balance: '12.00', lat: 1.1, lng: 2.2 }
+    ] },
+    { status: 'done', stops: [
+      { stopNumber: 'T7', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 04567', productCodes: ['04567'], willCall: true },
+      { stopNumber: 'T11', accountNumber: '00120021', customerName: 'Sample Market', address: '10 Sample Rd', notes: 'Products: 07890', productCodes: ['07890'] }
+    ] }
+  ], culligan);
+  const prepared = prepareClientManifestStops(pages, culligan);
+  assert.equal(prepared.some((s) => s.stopNumber === 'T0'), false);
+  assert.equal(prepared.length, 3);
+  const merged = finalizeClientManifestStops(prepared, culligan);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].stopNumber, 'T3');
+  assert.deepEqual(merged[0].mergedStopNumbers, ['T3', 'T7', 'T11']);
+  assert.equal(merged[0].phone, '555-0100');
+  assert.equal(merged[0].balance, '12.00');
+  assert.equal(merged[0].willCall, true);
+  assert.deepEqual(merged[0].counts, {});
+  assert.equal(merged[0].notes.includes('01234'), true);
+  const generic = finalizeClientManifestStops(prepared, { clientName: 'Sample Client' });
+  assert.equal(generic.length, 3);
 });
 
 console.log('\n' + passed + ' unit checks passed');

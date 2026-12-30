@@ -23,6 +23,32 @@ function asAccount(value) {
   return String(value).trim();
 }
 
+export function accountMatchKey(value) {
+  const trimmed = asAccount(value);
+  if (!trimmed) return '';
+  if (/^\d+$/.test(trimmed)) return trimmed.replace(/^0+/, '') || '0';
+  return trimmed;
+}
+
+const ADDRESS_SUFFIX = {
+  st: 'street', street: 'street', ave: 'avenue', avenue: 'avenue', av: 'avenue',
+  rd: 'road', road: 'road', dr: 'drive', drive: 'drive', ln: 'lane', lane: 'lane',
+  blvd: 'boulevard', boulevard: 'boulevard', ct: 'court', court: 'court',
+  pl: 'place', place: 'place', cir: 'circle', circle: 'circle', hwy: 'highway',
+  highway: 'highway', pkwy: 'parkway', parkway: 'parkway', ter: 'terrace', terrace: 'terrace',
+  way: 'way'
+};
+
+export function normalizeMergeAddress(value) {
+  const key = normalizeCustomerKey(value);
+  if (!key) return '';
+  return key.split(' ').map((part) => ADDRESS_SUFFIX[part] || part).join(' ');
+}
+
+export function looksLikePrintedProductCode(value) {
+  return /^\d{5}$/.test(String(value == null ? '' : value).trim());
+}
+
 function parseTStop(value) {
   const raw = String(value == null ? '' : value).trim();
   if (!raw) return { exclude: false, stopNumber: '' };
@@ -127,7 +153,8 @@ function productCodesOf(stop) {
     []
       .concat(details.productCodes || [])
       .concat(Array.isArray(stop && stop.tags) ? stop.tags : [])
-      .concat(Array.isArray(stop && stop.products) ? stop.products : []),
+      .concat(Array.isArray(stop && stop.products) ? stop.products : [])
+      .concat(Array.isArray(stop && stop.productCodes) ? stop.productCodes : []),
     60,
     MERGED_TAGS_MAX
   );
@@ -144,7 +171,7 @@ function periodOf(stop) {
   return fromField;
 }
 
-const PRODUCT_CODE_RE = /\b(?:\d[A-Z0-9]{0,6}-[A-Z0-9]{1,8}|[A-Z]{2,8}-\d{1,4}|\dG-[A-Z]{2,6})\b/g;
+const PRODUCT_CODE_RE = /\b(?:\d[A-Z0-9]{0,6}-[A-Z0-9]{1,8}|[A-Z]{2,8}-\d{1,4}|\dG-[A-Z]{2,6}|\d{5})\b/g;
 const PRODUCT_LABEL_RE = /\b(?:products?|codes?|items?)\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9 ,+/_-]{0,80})/i;
 const WINDOW_SNIPPET_RE = /\b(?:opens?\s+at\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|closes?\s+at\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?(?:\s+on\s+[a-z]+)?|close\s+at\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|lunch\s+\d{1,2}(?::\d{2})?\s*[-–]\s*\d{1,2}(?::\d{2})?)/ig;
 
@@ -165,6 +192,28 @@ function codesFromNotes(notes) {
 
 function windowSnippets(notes) {
   return uniqueStrings((String(notes || '').match(WINDOW_SNIPPET_RE) || []).map((item) => item.replace(/[.,;:]+$/g, '')), 80, 8);
+}
+
+function leftoverTail(notes, details) {
+  let rest = String(notes || '');
+  const drop = [
+    details && details.accessComment,
+    details && details.history,
+    details && details.freq,
+    details && details.eta,
+    details && details.phone,
+    details && details.balance,
+    details && details.accountNumber
+  ].concat(details && details.productCodes || []);
+  for (const bit of drop) {
+    if (!bit) continue;
+    rest = rest.replace(String(bit), ' ');
+  }
+  rest = rest
+    .replace(/\b(?:access|products?|codes?|items?|history|acct|account|per(?:iod)?|freq|eta|bal(?:ance)?)\b\s*[:.#\-]?/ig, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return sanitizeText(rest, SOURCE_NOTES_MAX);
 }
 
 function leftoverOf(details, notes) {
@@ -217,7 +266,7 @@ export function noteGroupFromStop(stop = {}) {
     productCodes: uniqueStrings(productCodesOf(stop).concat(codesFromNotes(notes)), 60, MERGED_TAGS_MAX),
     accessComment: sanitizeText(cleaned.accessComment || '', 240),
     history: sanitizeText(cleaned.history || '', 240),
-    remainder: leftoverOf({ ...cleaned, history: historyHead }, notes),
+    remainder: leftoverOf({ ...cleaned, history: historyHead }, notes) || leftoverTail(notes, cleaned),
     freq: sanitizeText(details.freq || '', 24),
     eta: sanitizeText(details.eta || '', 24),
     period: periodOf(stop),
@@ -226,11 +275,13 @@ export function noteGroupFromStop(stop = {}) {
     accountNumber: sanitizeText(asAccount(stop.accountNumber || details.accountNumber || ''), 40),
     address: sanitizeText(stop.address || '', 240),
     customerName: sanitizeText(stop.customerName || stop.name || '', 160),
-    tags: uniqueStrings([].concat(stop.tags || [], stop.products || []), 60, MERGED_TAGS_MAX),
-    counts: numericMap(stop.counts),
-    pieces: Number.isFinite(Number(stop.pieces)) ? Math.trunc(Number(stop.pieces)) : 0,
-    qty: Number.isFinite(Number(stop.qty != null ? stop.qty : stop.quantity)) ? Math.trunc(Number(stop.qty != null ? stop.qty : stop.quantity)) : 0,
-    bottleReturns: Number.isFinite(Number(stop.bottleReturns)) ? Math.trunc(Number(stop.bottleReturns)) : 0,
+    tags: uniqueStrings([].concat(stop.tags || [], stop.products || [], stop.productCodes || []), 60, MERGED_TAGS_MAX),
+    printedQty: sanitizeText(stop.printedQty || '', 80),
+    lat: stop.lat,
+    lng: stop.lng,
+    pinSet: stop.pinSet === true || stop.hasCustomPin === true,
+    hasCustomPin: stop.hasCustomPin === true || stop.pinSet === true,
+    locationPin: stop.locationPin && typeof stop.locationPin === 'object' ? stop.locationPin : undefined,
     accountConfidence: stop.accountConfidence === 'low' ? 'low' : 'high',
     willCall: stop.willCall === true
   };
@@ -257,10 +308,12 @@ export function normalizeMergedNoteGroup(raw) {
     address: sanitizeText(raw.address || '', 240),
     customerName: sanitizeText(raw.customerName || '', 160),
     tags: uniqueStrings(raw.tags, 60, MERGED_TAGS_MAX),
-    counts: numericMap(raw.counts),
-    pieces: Number.isFinite(Number(raw.pieces)) ? Math.trunc(Number(raw.pieces)) : 0,
-    qty: Number.isFinite(Number(raw.qty)) ? Math.trunc(Number(raw.qty)) : 0,
-    bottleReturns: Number.isFinite(Number(raw.bottleReturns)) ? Math.trunc(Number(raw.bottleReturns)) : 0,
+    printedQty: sanitizeText(raw.printedQty || '', 80),
+    lat: raw.lat,
+    lng: raw.lng,
+    pinSet: raw.pinSet === true || raw.hasCustomPin === true,
+    hasCustomPin: raw.hasCustomPin === true || raw.pinSet === true,
+    locationPin: raw.locationPin && typeof raw.locationPin === 'object' ? raw.locationPin : undefined,
     accountConfidence: raw.accountConfidence === 'low' ? 'low' : 'high',
     willCall: raw.willCall === true
   };
@@ -326,7 +379,7 @@ export function composeMergedNotes(stop = {}) {
 
   const productLines = groups
     .filter((g) => g.productCodes.length)
-    .map((g) => g.stopNumber + ': ' + g.productCodes.join(', '));
+    .map((g) => g.stopNumber + ': ' + g.productCodes.join(', ') + (g.printedQty ? ' ' + g.printedQty : ''));
   if (productLines.length) lines.push('Products:\n' + productLines.join('\n'));
 
   const freq = groupedLines(groups, (g) => (g.freq ? 'Freq ' + g.freq : ''));
@@ -403,10 +456,13 @@ function expandStopSources(stop) {
         notes: group.notes,
         tags: group.tags && group.tags.length ? group.tags : group.productCodes,
         products: group.productCodes,
-        counts: group.counts,
-        pieces: group.pieces,
-        qty: group.qty,
-        bottleReturns: group.bottleReturns,
+        productCodes: group.productCodes,
+        printedQty: group.printedQty,
+        lat: group.lat,
+        lng: group.lng,
+        pinSet: group.pinSet,
+        hasCustomPin: group.hasCustomPin,
+        locationPin: group.locationPin,
         billingPeriod: group.period,
         per: group.period,
         period: group.period,
@@ -435,15 +491,18 @@ function mergeRepeatInto(target, incoming) {
   if (!target.address && incoming.address) target.address = incoming.address;
   if (!target.notes && incoming.notes) target.notes = incoming.notes;
   else if (incoming.notes && String(incoming.notes).length > String(target.notes || '').length) target.notes = incoming.notes;
-  target.tags = uniqueStrings([].concat(target.tags || [], incoming.tags || [], target.products || [], incoming.products || []), 60, MERGED_TAGS_MAX);
+  target.tags = uniqueStrings([].concat(target.tags || [], incoming.tags || [], target.products || [], incoming.products || [], target.productCodes || [], incoming.productCodes || []), 60, MERGED_TAGS_MAX);
   target.products = target.tags.slice();
-  target.counts = maxMaps(target.counts, incoming.counts);
-  target.pieces = Math.max(Number(target.pieces) || 0, Number(incoming.pieces) || 0);
-  target.qty = Math.max(
-    Number(target.qty != null ? target.qty : target.quantity) || 0,
-    Number(incoming.qty != null ? incoming.qty : incoming.quantity) || 0
-  );
-  target.bottleReturns = Math.max(Number(target.bottleReturns) || 0, Number(incoming.bottleReturns) || 0);
+  target.productCodes = uniqueStrings([].concat(target.productCodes || [], incoming.productCodes || []), 60, MERGED_TAGS_MAX);
+  if (!target.phone && incoming.phone) target.phone = incoming.phone;
+  if (!target.balance && incoming.balance) target.balance = incoming.balance;
+  if (target.lat == null && incoming.lat != null) target.lat = incoming.lat;
+  if (target.lng == null && incoming.lng != null) target.lng = incoming.lng;
+  if (!target.pinSet && (incoming.pinSet || incoming.hasCustomPin)) {
+    target.pinSet = incoming.pinSet;
+    target.hasCustomPin = incoming.hasCustomPin;
+    target.locationPin = incoming.locationPin;
+  }
   if (incoming.accountConfidence === 'low' || target.accountConfidence === 'low') target.accountConfidence = 'low';
   const incomingPeriod = periodOf(incoming);
   const targetPeriod = periodOf(target);
@@ -463,16 +522,36 @@ function collapseSameT(stops) {
     const stop = raw && typeof raw === 'object' ? { ...raw } : raw;
     if (!stop || typeof stop !== 'object') continue;
     const t = culliganPositiveT(stop.stopNumber || stop.code);
+    const acct = accountMatchKey(stop.accountNumber);
     if (!t) {
+      stop.counts = {};
+      stop.pieces = 0;
+      stop.qty = 0;
+      stop.bottleReturns = 0;
       out.push(stop);
       continue;
     }
-    if (!byT.has(t.n)) {
-      byT.set(t.n, out.length);
+    const key = t.n + '|' + acct;
+    const blankKey = t.n + '|';
+    const existing = byT.has(key) ? byT.get(key) : (!acct && byT.has(blankKey) ? byT.get(blankKey) : (acct && byT.has(blankKey) ? byT.get(blankKey) : null));
+    if (existing == null) {
+      byT.set(key, out.length);
+      byT.set(blankKey, out.length);
+      stop.counts = {};
+      stop.pieces = 0;
+      stop.qty = 0;
+      stop.bottleReturns = 0;
       out.push(stop);
       continue;
     }
-    mergeRepeatInto(out[byT.get(t.n)], stop);
+    mergeRepeatInto(out[existing], stop);
+    out[existing].counts = {};
+    out[existing].pieces = 0;
+    out[existing].qty = 0;
+    out[existing].bottleReturns = 0;
+    const mergedAcct = accountMatchKey(out[existing].accountNumber);
+    byT.set(t.n + '|' + mergedAcct, existing);
+    byT.set(blankKey, existing);
   }
   return out;
 }
@@ -481,11 +560,40 @@ export function addressesClearlyDifferent(stops) {
   const keys = [];
   for (const stop of Array.isArray(stops) ? stops : []) {
     for (const source of expandStopSources(stop)) {
-      const key = normalizeCustomerKey(source && source.address);
+      const key = normalizeMergeAddress(source && source.address);
       if (key && !keys.includes(key)) keys.push(key);
     }
   }
   return keys.length > 1;
+}
+
+function namesCompatible(stops) {
+  const names = [];
+  for (const stop of stops) {
+    const name = normalizeCustomerKey(stop && (stop.customerName || stop.name));
+    if (name && !names.includes(name)) names.push(name);
+  }
+  return names.length <= 1;
+}
+
+function groupHasBlankAddress(stops) {
+  return (Array.isArray(stops) ? stops : []).some((stop) => !normalizeMergeAddress(stop && stop.address));
+}
+
+export function canMergeAccountGroup(stops) {
+  const members = Array.isArray(stops) ? stops : [];
+  if (members.length < 2) return false;
+  if (addressesClearlyDifferent(members)) return false;
+  if (groupHasBlankAddress(members) && !namesCompatible(members)) return false;
+  return true;
+}
+
+function firstPresent(stops, pick) {
+  for (const stop of stops) {
+    const value = pick(stop);
+    if (value != null && value !== '') return value;
+  }
+  return '';
 }
 
 function pickDisplayAddress(stops) {
@@ -514,36 +622,37 @@ function buildMergedStop(stops) {
   const groups = collapsed.map(noteGroupFromStop).slice(0, MAX_MERGED_STOPS);
   const display = collapsed[0] || stops[0];
   const displayT = culliganPositiveT(display.stopNumber || display.code);
-  let counts = {};
-  let pieces = 0;
-  let qty = 0;
-  let bottleReturns = 0;
   let tags = [];
   let low = false;
   let willCall = false;
   for (const stop of collapsed) {
-    counts = addMaps(counts, stop.counts);
-    pieces += Number(stop.pieces) || 0;
-    qty += Number(stop.qty != null ? stop.qty : stop.quantity) || 0;
-    bottleReturns += Number(stop.bottleReturns) || 0;
-    tags = uniqueStrings(tags.concat(stop.tags || [], stop.products || [], productCodesOf(stop)), 60, MERGED_TAGS_MAX);
+    tags = uniqueStrings(tags.concat(stop.tags || [], stop.products || [], stop.productCodes || [], productCodesOf(stop)), 60, MERGED_TAGS_MAX);
     if (stop.accountConfidence === 'low') low = true;
     if (stop.willCall) willCall = true;
   }
+  const pinSource = collapsed.find((stop) => stop.pinSet || stop.hasCustomPin || stop.locationPin) || display;
   const merged = {
     ...display,
     stopNumber: displayT ? displayT.label : display.stopNumber,
     code: displayT ? displayT.label : display.code,
-    customerName: pickDisplayName(collapsed),
-    name: pickDisplayName(collapsed),
-    address: pickDisplayAddress(collapsed),
+    customerName: sanitizeText(display.customerName || display.name || '', 160) || pickDisplayName(collapsed),
+    name: sanitizeText(display.customerName || display.name || '', 160) || pickDisplayName(collapsed),
+    address: sanitizeText(display.address || '', 240) || pickDisplayAddress(collapsed),
     accountNumber: asAccount(display.accountNumber || (collapsed.find((s) => s.accountNumber) || {}).accountNumber || ''),
+    phone: firstPresent(collapsed, (stop) => stop.phone) || display.phone || '',
+    balance: firstPresent(collapsed, (stop) => stop.balance) || display.balance || '',
+    lat: firstPresent(collapsed, (stop) => (stop.lat != null && stop.lat !== '' ? stop.lat : '')) || display.lat,
+    lng: firstPresent(collapsed, (stop) => (stop.lng != null && stop.lng !== '' ? stop.lng : '')) || display.lng,
+    pinSet: pinSource.pinSet === true || pinSource.hasCustomPin === true,
+    hasCustomPin: pinSource.hasCustomPin === true || pinSource.pinSet === true,
+    locationPin: pinSource.locationPin,
     tags,
     products: tags.slice(),
-    counts,
-    pieces,
-    qty,
-    bottleReturns,
+    productCodes: tags.slice(),
+    counts: {},
+    pieces: 0,
+    qty: 0,
+    bottleReturns: 0,
     willCall,
     accountConfidence: low ? 'low' : 'high',
     mergedNoteGroups: groups,
@@ -574,7 +683,7 @@ export function mergeCulliganSameAccountStops(stops, profile = {}) {
   const slots = [];
   for (const stop of collapsed) {
     const t = culliganPositiveT(stop.stopNumber || stop.code);
-    const acct = asAccount(stop.accountNumber);
+    const acct = accountMatchKey(stop.accountNumber);
     if (!t || !acct) {
       slots.push({ type: 'one', stop });
       continue;
@@ -598,7 +707,7 @@ export function mergeCulliganSameAccountStops(stops, profile = {}) {
       out.push(members[0]);
       continue;
     }
-    if (addressesClearlyDifferent(members)) {
+    if (!canMergeAccountGroup(members)) {
       out.push(...members);
       continue;
     }
@@ -609,4 +718,8 @@ export function mergeCulliganSameAccountStops(stops, profile = {}) {
 
 export function culliganRepeatDedupeStops(stops) {
   return collapseSameT(Array.isArray(stops) ? stops : []);
+}
+
+export function isCulliganMergeEligible(stop) {
+  return !!(culliganPositiveT(stop && (stop.stopNumber || stop.code)) && accountMatchKey(stop && stop.accountNumber));
 }

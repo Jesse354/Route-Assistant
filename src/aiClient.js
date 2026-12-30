@@ -168,6 +168,7 @@ export async function scanManifestPhoto(imageDataUrl, opts = {}) {
     itemTypes,
     useProductSpecifics,
     productDisplayMode,
+    printedProductCodes,
     retries = MANIFEST_SCAN_RETRIES,
     retryDelayMs = 800,
     sleepImpl,
@@ -181,7 +182,13 @@ export async function scanManifestPhoto(imageDataUrl, opts = {}) {
     try {
       return await requestJson('/api/manifest-scan', {
         method: 'POST',
-        body: { imageDataUrl, itemTypes, useProductSpecifics, productDisplayMode },
+        body: {
+          imageDataUrl,
+          itemTypes,
+          useProductSpecifics,
+          productDisplayMode,
+          ...(printedProductCodes === true ? { printedProductCodes: true } : {})
+        },
         timeoutMs,
         serviceLabel,
         ...rest

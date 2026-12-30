@@ -130,6 +130,7 @@ export function historyEntryMatchesQuery(entry, query) {
     accountNumber: entry && (entry.accountNumber || entry.account),
     stopNumber: entry && (entry.stopNumber || entry.code),
     code: entry && (entry.code || entry.stopNumber),
+    mergedStopNumbers: entry && entry.mergedStopNumbers,
     address: entry && entry.address,
     notes: entry && entry.notes,
     logNote: entry && entry.logNote,
