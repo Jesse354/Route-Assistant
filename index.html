@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https://route-assistant.curtis-jesse22.workers.dev https://nominatim.openstreetmap.org https://router.project-osrm.org wss://api.x.ai; media-src 'self' blob: mediastream:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https://route-assistant.curtis-jesse22.workers.dev https://nominatim.openstreetmap.org https://router.project-osrm.org wss://api.x.ai; media-src 'self' blob: mediastream:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'" />
   <meta name="theme-color" content="#1F4E79" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
@@ -43,8 +43,8 @@
   <button type="button" id="voice-fab" class="voice-fab" data-action="voice-memo" aria-label="Voice memo"></button>
   <div id="voice-status-bar" class="voice-status-bar" hidden role="status"></div>
 
-  <input id="manifest-camera-fallback" type="file" accept="image/jpeg,image/jpg,image/png,image/webp,image/heic,image/heif,.jpg,.jpeg,.JPG,.JPEG,.png,.PNG,.webp,.WEBP,.heic,.heif,.HEIC,.HEIF,image/*" capture="environment" hidden />
-  <input id="manifest-upload-input" type="file" accept="image/jpeg,image/jpg,image/png,image/webp,image/heic,image/heif,.jpg,.jpeg,.JPG,.JPEG,.png,.PNG,.webp,.WEBP,.heic,.heif,.HEIC,.HEIF,image/*" multiple hidden />
+  <input id="manifest-camera-fallback" type="file" accept="image/jpeg,image/jpg,image/png,image/webp,.jpg,.jpeg,.JPG,.JPEG,.png,.PNG,.webp,.WEBP,image/*" capture="environment" hidden />
+  <input id="manifest-upload-input" type="file" accept="image/jpeg,image/jpg,image/png,image/webp,.jpg,.jpeg,.JPG,.JPEG,.png,.PNG,.webp,.WEBP,image/*" multiple hidden />
 
   <div id="sheet-root"></div>
   <div id="lock-root"></div>

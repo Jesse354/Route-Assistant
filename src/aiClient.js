@@ -196,7 +196,7 @@ export async function scanManifestPhoto(imageDataUrl, opts = {}) {
 export function validateImageDataUrl(value) {
   const dataUrl = String(value || '');
   if (!/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(dataUrl)) {
-    return { ok: false, error: 'Choose a JPEG, PNG, or WebP photo.' };
+    return { ok: false, error: 'Choose a JPG, PNG, or WebP photo.' };
   }
   if (dataUrl.length > 2_400_000) {
     return { ok: false, error: 'That photo is too large. Try a closer picture.' };

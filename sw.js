@@ -31,11 +31,7 @@ const APP_SHELL = [
   './src/stopNotes.js',
   './src/uiCopy.js',
   './src/scanMapping.js',
-  './src/search.js',
-  './src/heicDecode.js',
-  './src/vendor/heifer-js/index.js',
-  './src/vendor/heifer-js/pkg/heifer_npm.js',
-  './src/vendor/heifer-js/pkg/wasm.js'
+  './src/search.js'
 ];
 
 self.addEventListener('install', (event) => {

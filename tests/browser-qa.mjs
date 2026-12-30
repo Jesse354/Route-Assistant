@@ -1396,8 +1396,8 @@ try {
     takePhoto.includes('Take Photo') && uploadPhoto.includes('Upload Photo') && uploadCapture == null && fallbackCapture === 'environment' && /image\/\*/.test(fallbackAccept || '')
   );
   record(
-    'manifest picker accepts JPG, JPEG, PNG, WebP, and HEIC/HEIF',
-    /jpe?g/i.test(uploadAccept || '') && /heic/i.test(uploadAccept || '') && /heif/i.test(uploadAccept || '') && /png/i.test(uploadAccept || '') && /webp/i.test(uploadAccept || ''),
+    'manifest picker accepts JPG, PNG, and WebP',
+    /jpe?g/i.test(uploadAccept || '') && /png/i.test(uploadAccept || '') && /webp/i.test(uploadAccept || '') && !/heic|heif/i.test(uploadAccept || ''),
     uploadAccept
   );
 
@@ -1805,8 +1805,8 @@ try {
   await page.fill('#today-search', 'zzzz-no-match');
   await page.waitForSelector('#today-search-empty');
   const emptySearch = await page.locator('#today-search-empty').innerText();
-  record('unmatched search shows empty state and Clear', emptySearch.includes('No stops today match') && emptySearch.includes('Clear'));
-  await page.locator('#today-search-empty [data-action="clear-today-search"]').click();
+  record('unmatched search shows empty state without an in-card Clear button', emptySearch.includes('No stops today match') && (await page.locator('#today-search-empty [data-action="clear-today-search"]').count()) === 0);
+  await page.locator('.today-search [data-action="clear-today-search"]').click();
   await page.waitForSelector('#today-search-empty', { state: 'detached', timeout: 8000 });
   record('Clear restores the full Today list', (await page.locator('.stop').count()) > 1 && (await page.inputValue('#today-search')) === '');
 
@@ -1815,9 +1815,13 @@ try {
   await page.click('[data-action="save-complete"]');
   await page.waitForSelector('#zero-piece-prompt');
   const zeroCopy = await page.locator('#zero-piece-prompt').innerText();
+  const attemptedClass = await page.locator('[data-action="zero-piece-attempted"]').getAttribute('class');
+  const deliveredClass = await page.locator('[data-action="zero-piece-delivered"]').getAttribute('class');
+  const cancelClass = await page.locator('[data-action="zero-piece-cancel"]').getAttribute('class');
   record(
     'Complete with 0 pieces opens the in-app No pieces entered sheet',
-    zeroCopy.includes('No pieces entered') && zeroCopy.includes('Mark Attempted') && zeroCopy.includes('Save as Delivered')
+    zeroCopy.includes('No pieces entered') && zeroCopy.includes('Mark Attempted') && zeroCopy.includes('Save as Delivered') &&
+      /\battempted\b/.test(attemptedClass || '') && /\boutline\b/.test(deliveredClass || '') && /\bghost\b/.test(cancelClass || '')
   );
   await page.click('[data-action="zero-piece-cancel"]');
   await page.waitForSelector('[data-action="save-complete"]');
@@ -1830,38 +1834,78 @@ try {
   await page.waitForSelector('.badge.attempted');
   record('Mark Attempted from the zero-piece prompt saves Attempted', (await page.locator('.badge.attempted').count()) > 0);
 
-  const heicBytes = fs.readFileSync(path.join(root, 'tests/fixtures/tiny-manifest.heic'));
-  const heicFile = { name: 'page.HEIC', mimeType: '', buffer: heicBytes };
+  async function pngFile(name, width, height, label) {
+    const dataUrl = await page.evaluate(async ({ width, height, label }) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+      ctx.fillStyle = '#111111';
+      ctx.font = '28px sans-serif';
+      ctx.fillText(label, 20, 40);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      return await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(blob);
+      });
+    }, { width, height, label });
+    return {
+      name,
+      mimeType: 'image/png',
+      buffer: Buffer.from(dataUrl.split(',')[1], 'base64')
+    };
+  }
+
+  const pngPage = await pngFile('manifest-page-2.png', 800, 600, 'PAGE PNG');
   scanMock.calls = [];
   scanMock.successes = 0;
+  scanMock.failPages = new Set();
   scanMock.stopsForSuccess = (n) => (n === 1
     ? [{ stopNumber: 'T3', accountNumber: '00120003', customerName: 'Sample Library', address: '75 Sample St', notes: '', products: [] }]
     : [{ stopNumber: 'T4', accountNumber: '00120004', customerName: 'Sample Gym', address: '330 Sample St', notes: '', products: [] }]);
   await page.click('[data-action="scan-manifest"]');
   await page.waitForSelector('[data-action="upload-manifest-photo"]');
-  const mixedChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  const mixedChooser = page.waitForEvent('filechooser', { timeout: 8000 });
   await page.click('[data-action="upload-manifest-photo"]');
-  await (await mixedChooser).setFiles([page1, heicFile]);
+  await (await mixedChooser).setFiles([page1, pngPage]);
   await page.waitForFunction(() => document.querySelectorAll('.scan-page').length === 2);
-  record('mixed JPG and HEIC pages can be queued together', (await page.locator('.scan-page').count()) === 2);
+  record('mixed JPG and PNG pages can be queued together', (await page.locator('.scan-page').count()) === 2);
   await page.click('[data-action="scan-manifest-pages"]');
   await page.waitForSelector('#scan-review', { timeout: 25000 });
-  const heicPosted = scanMock.calls.every((call) => String(call.imageDataUrl || '').startsWith('data:image/jpeg'));
-  record('HEIC and JPG pages are both transcoded to JPEG before upload', scanMock.calls.length === 2 && heicPosted, JSON.stringify(scanMock.calls.map((c) => String(c.imageDataUrl || '').slice(0, 23))));
+  const mixedPosted = scanMock.calls.every((call) => String(call.imageDataUrl || '').startsWith('data:image/jpeg'));
+  record('JPG and PNG pages are both transcoded to JPEG before upload', scanMock.calls.length === 2 && mixedPosted, JSON.stringify(scanMock.calls.map((c) => String(c.imageDataUrl || '').slice(0, 23))));
   await page.click('[data-action="close-sheet"]');
 
-  const badHeic = { name: 'broken.heic', mimeType: 'image/heic', buffer: Buffer.from('not-a-heic-file') };
+  const badHeic = { name: 'page.HEIC', mimeType: '', buffer: Buffer.from('not-a-supported-photo') };
   await page.click('[data-action="scan-manifest"]');
   await page.waitForSelector('[data-action="upload-manifest-photo"]');
-  const badChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  const heicChooser = page.waitForEvent('filechooser', { timeout: 8000 });
   await page.click('[data-action="upload-manifest-photo"]');
-  await (await badChooser).setFiles([page1, badHeic]);
+  await (await heicChooser).setFiles([badHeic]);
+  await page.waitForSelector('.sheet [role="alert"]');
+  const heicCopy = await page.locator('.sheet').innerText();
+  record(
+    'picking a HEIC file fails fast with the JPG/PNG/WebP choose message',
+    heicCopy.includes('Choose a JPG, PNG, or WebP photo.') && (await page.locator('.scan-page').count()) === 0,
+    heicCopy.slice(0, 240)
+  );
+  await page.click('[data-action="close-sheet"]');
+
+  const badJpg = { name: 'broken.jpg', mimeType: 'image/jpeg', buffer: Buffer.from('not-a-jpeg-file') };
+  await page.click('[data-action="scan-manifest"]');
+  await page.waitForSelector('[data-action="upload-manifest-photo"]');
+  const badChooser = page.waitForEvent('filechooser', { timeout: 8000 });
+  await page.click('[data-action="upload-manifest-photo"]');
+  await (await badChooser).setFiles([page1, badJpg]);
   await page.click('[data-action="scan-manifest-pages"]');
   await page.waitForSelector('[data-action="retry-scan"]', { timeout: 20000 });
   const badCopy = await page.locator('.sheet').innerText();
   record(
-    'a corrupt HEIC fails with a plain error and does not block the other page',
-    /can't be read|could not|failed/i.test(badCopy) && /Sample|Scanned|Page 1/i.test(badCopy),
+    'an unreadable photo fails with a plain error and does not block the other page',
+    badCopy.includes('Couldn\'t read this photo. Try retaking it, or upload a JPG or PNG.') && /Scanned|Page 1/i.test(badCopy),
     badCopy.slice(0, 240)
   );
   await page.click('[data-action="close-sheet"]');

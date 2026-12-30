@@ -1,9 +1,23 @@
 // Manifest photo queue, resize/compress, and multi-page merge helpers.
 // Pure functions stay Node-testable; canvas work runs only in the browser.
 
-import { decodeHeicFile, isHeicFile } from './heicDecode.js';
-import { HEIC_UNREADABLE } from './uiCopy.js';
+import { PHOTO_CHOOSE, PHOTO_UNREADABLE } from './uiCopy.js';
 import { dedupeManifestStops, normalizeScannedStop } from './scanMapping.js';
+
+export const MANIFEST_ACCEPT = 'image/jpeg,image/jpg,image/png,image/webp,.jpg,.jpeg,.JPG,.JPEG,.png,.PNG,.webp,.WEBP,image/*';
+
+export function isLikelyManifestImage(file) {
+  if (!file) return false;
+  const type = String(file.type || '').toLowerCase();
+  const name = String(file.name || '');
+  if (/\.(heic|heif)$/i.test(name) || /^image\/(heic|heif|heic-sequence|heif-sequence)$/i.test(type)) {
+    return false;
+  }
+  if (type === 'image/jpeg' || type === 'image/jpg' || type === 'image/png' || type === 'image/webp') return true;
+  if (/\.(jpe?g|png|webp)$/i.test(name)) return true;
+  if (!type || type === 'application/octet-stream') return !name;
+  return false;
+}
 
 export const MANIFEST_MAX_SIDE = 2048;
 export const MANIFEST_FALLBACK_MAX_SIDE = 1600;
@@ -143,13 +157,6 @@ function makeCanvas(width, height) {
 }
 
 async function decodeManifestBitmap(file) {
-  if (await isHeicFile(file)) {
-    try {
-      return await decodeHeicFile(file);
-    } catch (err) {
-      throw new Error((err && err.message) || HEIC_UNREADABLE);
-    }
-  }
   if (typeof createImageBitmap === 'function') {
     try {
       return await createImageBitmap(file, { imageOrientation: 'from-image' });
@@ -163,7 +170,7 @@ async function decodeManifestBitmap(file) {
       const img = await new Promise((resolve, reject) => {
         const el = new Image();
         el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error('Could not open that photo. Try a JPEG or PNG.'));
+        el.onerror = () => reject(new Error(PHOTO_UNREADABLE));
         el.src = url;
       });
       return img;
@@ -171,7 +178,7 @@ async function decodeManifestBitmap(file) {
       URL.revokeObjectURL(url);
     }
   }
-  throw new Error('Could not open that photo. Try a JPEG or PNG.');
+  throw new Error(PHOTO_UNREADABLE);
 }
 
 function sourceSize(source) {
@@ -200,8 +207,13 @@ export async function compressManifestImage(file, {
   maxSide = MANIFEST_MAX_SIDE,
   maxChars = MANIFEST_MAX_DATA_URL_CHARS
 } = {}) {
-  if (!file) throw new Error('Choose a JPEG, PNG, WebP, or HEIC photo.');
-  const source = await decodeManifestBitmap(file);
+  if (!file) throw new Error(PHOTO_CHOOSE);
+  let source;
+  try {
+    source = await decodeManifestBitmap(file);
+  } catch (_) {
+    throw new Error(PHOTO_UNREADABLE);
+  }
   try {
     const sides = [maxSide];
     if (maxSide > MANIFEST_FALLBACK_MAX_SIDE) sides.push(MANIFEST_FALLBACK_MAX_SIDE);

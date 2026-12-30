@@ -3029,27 +3029,34 @@ await check('scanned account numbers stay in Account # and never fall back into 
   assert.equal(accountNumberOf({ accountNumber: '00128456' }), '00128456');
 });
 
-await check('HEIC and JPG files are detected from MIME, extension, and magic bytes', async () => {
-  const { isHeicMimeOrName, hasHeifMagic, isLikelyManifestImage, withTimeout, MANIFEST_ACCEPT } = await import('../src/heicDecode.js');
+await check('JPG PNG and WebP files are detected from MIME or extension and HEIC is rejected', async () => {
+  const { isLikelyManifestImage, MANIFEST_ACCEPT } = await import('../src/manifestScan.js');
+  const { PHOTO_CHOOSE, PHOTO_UNREADABLE, PHOTO_ACCEPT_HINT } = await import('../src/uiCopy.js');
   const fs = await import('node:fs');
-  assert.equal(isHeicMimeOrName({ name: 'page.HEIC', type: '' }), true);
-  assert.equal(isHeicMimeOrName({ name: 'page.heif', type: 'application/octet-stream' }), true);
-  assert.equal(isHeicMimeOrName({ name: 'page.jpg', type: 'image/jpeg' }), false);
   assert.equal(isLikelyManifestImage({ name: 'photo.JPG', type: '' }), true);
   assert.equal(isLikelyManifestImage({ name: 'photo.jpeg', type: 'image/jpeg' }), true);
-  assert.equal(MANIFEST_ACCEPT.includes('.heic'), true);
-  assert.equal(MANIFEST_ACCEPT.includes('image/jpeg'), true);
-  const bytes = fs.readFileSync(new URL('./fixtures/tiny-manifest.heic', import.meta.url));
-  assert.equal(hasHeifMagic(bytes), true);
-  const started = Date.now();
-  await assert.rejects(() => withTimeout(new Promise(() => {}), 40, 'This photo type can\'t be read. Try a JPG or a screenshot.'));
-  assert.equal(Date.now() - started < 1000, true);
+  assert.equal(isLikelyManifestImage({ name: 'photo.PNG', type: 'application/octet-stream' }), true);
+  assert.equal(isLikelyManifestImage({ name: 'photo.webp', type: 'image/webp' }), true);
+  assert.equal(isLikelyManifestImage({ name: 'page.HEIC', type: '' }), false);
+  assert.equal(isLikelyManifestImage({ name: 'page.heif', type: 'image/heif' }), false);
+  assert.equal(MANIFEST_ACCEPT.includes('.jpg'), true);
+  assert.equal(MANIFEST_ACCEPT.includes('.png'), true);
+  assert.equal(MANIFEST_ACCEPT.includes('.webp'), true);
+  assert.equal(/heic|heif/i.test(MANIFEST_ACCEPT), false);
+  assert.equal(PHOTO_CHOOSE, 'Choose a JPG, PNG, or WebP photo.');
+  assert.equal(PHOTO_UNREADABLE, 'Couldn\'t read this photo. Try retaking it, or upload a JPG or PNG.');
+  assert.equal(PHOTO_ACCEPT_HINT, 'JPG, PNG, or WebP');
   const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
-  assert.match(html, /accept="[^"]*heic/);
-  assert.match(html, /wasm-unsafe-eval/);
+  assert.equal(/heic|heif/i.test(html), false);
+  assert.equal(html.includes('wasm-unsafe-eval'), false);
+  const sw = fs.readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+  assert.equal(/heic|heifer/i.test(sw), false);
   const worker = fs.readFileSync(new URL('../workers/ai-proxy/src/index.js', import.meta.url), 'utf8');
   assert.match(worker, /data:image\\\/\(jpeg\|jpg\|png\|webp\)/);
   assert.equal(worker.includes('image/heic'), false);
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.equal(app.includes('Choose a JPEG, PNG, WebP, or HEIC photo.'), false);
+  assert.match(app, /PHOTO_CHOOSE/);
 });
 
 await check('universal search matches name, account, address, stop number, and notes', async () => {
@@ -3088,6 +3095,10 @@ await check('zero-piece delivered prompt copy and complete-sheet hooks stay in a
   assert.match(copy, /This stop will be saved as Delivered with 0 pieces/);
   assert.match(copy, /Mark Attempted/);
   assert.match(copy, /Save as Delivered/);
+  assert.match(copy, /Couldn't read this photo/);
+  assert.match(copy, /JPG, PNG, or WebP/);
+  assert.equal(/account number/i.test(copy), false);
+  assert.equal(/\bJPEG\b/.test(copy), false);
   assert.match(app, /needsZeroPiecePrompt/);
   assert.match(app, /zero-piece-attempted/);
   assert.match(app, /zero-piece-delivered/);

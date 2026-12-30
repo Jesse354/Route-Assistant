@@ -117,6 +117,8 @@ import {
   ZERO_PIECE_ATTEMPTED,
   ZERO_PIECE_DELIVERED,
   ZERO_PIECE_CANCEL,
+  PHOTO_CHOOSE,
+  PHOTO_ACCEPT_HINT,
   searchEmptyText,
   accountMismatchText
 } from './uiCopy.js';
@@ -132,7 +134,7 @@ import {
   highlightEscaped,
   historyEntryMatchesQuery
 } from './search.js';
-import { isLikelyManifestImage, MANIFEST_ACCEPT } from './heicDecode.js';
+import { isLikelyManifestImage, MANIFEST_ACCEPT } from './manifestScan.js';
 
 const TABS = ['route', 'history', 'reminders', 'settings'];
 let currentTab = 'route';
@@ -931,8 +933,7 @@ function renderRoute() {
     (!searching && handled ? '<button class="btn ghost sm" data-action="toggle-done">' + (showDone ? 'Hide finished' : 'Show finished (' + handled + ')') + '</button>' : '') + '</div>';
   html += '<div id="stop-list">';
   if (searching && !visibleStops.length) {
-    html += '<div class="card empty" id="today-search-empty"><p>' + esc(searchEmptyText(todaySearchQuery)) + '</p>' +
-      '<button type="button" class="btn" data-action="clear-today-search">' + esc(SEARCH_CLEAR) + '</button></div>';
+    html += '<div class="card empty" id="today-search-empty"><p>' + esc(searchEmptyText(todaySearchQuery)) + '</p></div>';
   } else {
     stops.forEach((s, i) => {
       if (searching) {
@@ -1672,7 +1673,7 @@ function zeroPieceSheet(stop) {
     '<p>' + esc(ZERO_PIECE_BODY) + '</p>' +
     '<div class="sheet-actions stack">' +
       '<button class="btn attempted" data-action="zero-piece-attempted" data-id="' + stop.id + '">' + esc(ZERO_PIECE_ATTEMPTED) + '</button>' +
-      '<button class="btn success" data-action="zero-piece-delivered" data-id="' + stop.id + '">' + esc(ZERO_PIECE_DELIVERED) + '</button>' +
+      '<button class="btn outline" data-action="zero-piece-delivered" data-id="' + stop.id + '">' + esc(ZERO_PIECE_DELIVERED) + '</button>' +
       '<button class="btn ghost" data-action="zero-piece-cancel" data-id="' + stop.id + '">' + esc(ZERO_PIECE_CANCEL) + '</button>' +
     '</div></div>');
 }
@@ -1832,7 +1833,7 @@ function scanReviewHtml() {
       '<input id="scan-acct-' + index + '" data-review-account="' + index + '" inputmode="numeric" autocomplete="off" value="' + esc(row.accountNumber || '') + '" />';
     for (const flag of row.flags || []) {
       if (flag.type === 'mismatch') {
-        html += '<div class="notice warn" role="status">' + esc(accountMismatchText(flag.savedAccount, flag.scannedAccount)) + '</div>' +
+        html += '<div class="notice warn" role="status">' + esc(accountMismatchText(flag.savedAccount)) + '</div>' +
           '<div class="grid-2 mt-8">' +
             '<button type="button" class="btn ghost sm" data-action="scan-use-saved-account" data-index="' + index + '">' + esc(SCAN_USE_SAVED_ACCOUNT) + '</button>' +
             '<button type="button" class="btn ghost sm" data-action="scan-use-scanned-account" data-index="' + index + '">' + esc(SCAN_USE_SCANNED_ACCOUNT) + '</button>' +
@@ -1864,7 +1865,7 @@ function scanSheet() {
   const extracted = extractedManifestStopCount(scanState.pages);
   const canScan = !scanState.busy && queuedCount > 0;
   openSheet('<h2>Scan Manifest</h2>' +
-    '<p class="muted small">Take Photo opens the camera. Upload Photo can pick one or more pictures. Add more pages before or after a scan. Photos are sent only to the scan helper and are not stored.</p>' +
+    '<p class="muted small">Take Photo opens the camera. Upload Photo can pick one or more pictures (' + esc(PHOTO_ACCEPT_HINT) + '). Add more pages before or after a scan. Photos are sent only to the scan helper and are not stored.</p>' +
     scanPageListHtml() +
     (scanState.preview && !queued ? '<img class="scan-preview" alt="Manifest preview" src="' + scanState.preview + '" />' : '') +
     (scanState.busy && scanState.progress ? '<div class="notice" role="status">' + esc(scanState.progress) + '</div>' : '') +
@@ -2411,9 +2412,11 @@ function isLikelyImageFile(file) {
 }
 
 function queueManifestFiles(fileList) {
-  const incoming = Array.from(fileList || []).filter(isLikelyImageFile);
+  const all = Array.from(fileList || []);
+  const incoming = all.filter(isLikelyImageFile);
+  const rejected = all.length - incoming.length;
   if (!incoming.length) {
-    scanState.error = 'Choose a JPEG, PNG, WebP, or HEIC photo.';
+    scanState.error = PHOTO_CHOOSE;
     scanSheet();
     return;
   }
@@ -2436,9 +2439,13 @@ function queueManifestFiles(fileList) {
     });
   }
   lastManifestFile = accepted[accepted.length - 1];
-  scanState.error = incoming.length > accepted.length
-    ? 'Added ' + accepted.length + ' page' + (accepted.length === 1 ? '' : 's') + '. Extra photos over the ' + MANIFEST_MAX_PAGES + '-page limit were skipped.'
-    : '';
+  if (incoming.length > accepted.length) {
+    scanState.error = 'Added ' + accepted.length + ' page' + (accepted.length === 1 ? '' : 's') + '. Extra photos over the ' + MANIFEST_MAX_PAGES + '-page limit were skipped.';
+  } else if (rejected) {
+    scanState.error = PHOTO_CHOOSE;
+  } else {
+    scanState.error = '';
+  }
   scanState.progress = '';
   scanSheet();
 }
