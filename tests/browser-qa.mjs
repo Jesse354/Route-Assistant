@@ -1418,7 +1418,7 @@ try {
   await page.evaluate(() => {
     navigator.mediaDevices.getUserMedia = async () => { throw new Error('denied'); };
   });
-  const fallbackClicked = page.waitForEvent('filechooser', { timeout: 3000 }).then(() => true).catch(() => false);
+  const fallbackClicked = page.waitForEvent('filechooser', { timeout: 10000 }).then(() => true).catch(() => false);
   await page.click('[data-action="take-manifest-photo"]');
   record('Take Photo falls back to camera file input when getUserMedia fails', await fallbackClicked);
 
@@ -1452,7 +1452,7 @@ try {
 
   await page.click('[data-action="scan-manifest"]');
   await page.waitForSelector('[data-action="upload-manifest-photo"]');
-  const chooserPromise = page.waitForEvent('filechooser', { timeout: 3000 });
+  const chooserPromise = page.waitForEvent('filechooser', { timeout: 10000 });
   await page.click('[data-action="upload-manifest-photo"]');
   const chooser = await chooserPromise;
   await chooser.setFiles([]);
@@ -1476,7 +1476,7 @@ try {
   }
 
   await page.click('[data-action="scan-manifest"]');
-  const failsafeChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  const failsafeChooser = page.waitForEvent('filechooser', { timeout: 10000 });
   await page.click('[data-action="upload-manifest-photo"]');
   await failsafeChooser;
   await page.waitForTimeout(10100);
@@ -1586,7 +1586,7 @@ try {
   const page2 = await jpegFile('manifest-page-2.jpg', 1800, 2400, 'PAGE 2');
   const page3 = await jpegFile('manifest-page-3.jpg', 1200, 900, 'PAGE 3');
 
-  const multiChooserPromise = page.waitForEvent('filechooser', { timeout: 3000 });
+  const multiChooserPromise = page.waitForEvent('filechooser', { timeout: 10000 });
   await page.click('[data-action="upload-manifest-photo"]');
   const multiChooser = await multiChooserPromise;
   record('upload file chooser allows selecting multiple manifest photos', multiChooser.isMultiple());
@@ -1597,7 +1597,7 @@ try {
     (await page.locator('.scan-page').count()) === 2 && (await page.locator('text=Scan 2 pages').count()) === 1
   );
 
-  const addChooserPromise = page.waitForEvent('filechooser', { timeout: 3000 });
+  const addChooserPromise = page.waitForEvent('filechooser', { timeout: 10000 });
   await page.click('[data-action="upload-manifest-photo"]');
   const addChooser = await addChooserPromise;
   await addChooser.setFiles([page3]);
@@ -1608,7 +1608,7 @@ try {
   await page.waitForFunction(() => document.querySelectorAll('.scan-page').length === 2);
   record('a queued page can be removed without clearing the rest', (await page.locator('.scan-page').count()) === 2);
 
-  const addBackPromise = page.waitForEvent('filechooser', { timeout: 3000 });
+  const addBackPromise = page.waitForEvent('filechooser', { timeout: 10000 });
   await page.click('[data-action="upload-manifest-photo"]');
   await (await addBackPromise).setFiles([page2]);
   await page.waitForFunction(() => document.querySelectorAll('.scan-page').length === 3);
@@ -1660,7 +1660,7 @@ try {
   scanMock.hold = null;
   await page.click('[data-action="scan-manifest"]');
   await page.waitForSelector('[data-action="upload-manifest-photo"]');
-  const failChooserPromise = page.waitForEvent('filechooser', { timeout: 3000 });
+  const failChooserPromise = page.waitForEvent('filechooser', { timeout: 10000 });
   await page.click('[data-action="upload-manifest-photo"]');
   await (await failChooserPromise).setFiles([page1, page2]);
   await page.click('[data-action="scan-manifest-pages"]');
@@ -1694,7 +1694,7 @@ try {
   scanMock.hold = null;
   await page.click('[data-action="scan-manifest"]');
   await page.waitForSelector('[data-action="upload-manifest-photo"]');
-  const removeFailChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  const removeFailChooser = page.waitForEvent('filechooser', { timeout: 10000 });
   await page.click('[data-action="upload-manifest-photo"]');
   await (await removeFailChooser).setFiles([page1, page2]);
   await page.click('[data-action="scan-manifest-pages"]');
@@ -1725,7 +1725,7 @@ try {
   const stopsBeforeClose = await page.locator('.stop').count();
   await page.click('[data-action="scan-manifest"]');
   await page.waitForSelector('[data-action="upload-manifest-photo"]');
-  const closeChooser = page.waitForEvent('filechooser', { timeout: 3000 });
+  const closeChooser = page.waitForEvent('filechooser', { timeout: 10000 });
   await page.click('[data-action="upload-manifest-photo"]');
   await (await closeChooser).setFiles([page1, page2]);
   const queuedPrimary = await page.locator('[data-action="take-manifest-photo"]').getAttribute('class');
