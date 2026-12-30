@@ -1,0 +1,484 @@
+import assert from 'node:assert/strict';
+import {
+  AREAS,
+  CLINIC_COORDS,
+  DEPOT,
+  OUTLIER_SOUTH,
+  PRECOMPUTED,
+  areaOf,
+  backtrackingOrder,
+  corridorStops,
+  drivenStops,
+  goodSweepOrder,
+  pairDistance,
+  pairDuration,
+  routeLengthMeters,
+  skippedStops
+} from './fixtures/syntheticRoute.mjs';
+import {
+  geocodeAddress,
+  normalizeAddressForGeocode,
+  addressOnlyPayload,
+  geocodeRequestContainsPrivateFields,
+  resetGeocodeThrottles,
+  geocodeThrottleStamps
+} from '../src/geocode.js';
+import { ROUTE_PARAMS } from '../src/routeParams.js';
+import {
+  groupSameSiteStops,
+  optimizePendingStops,
+  optimizeRoadRoute,
+  parseTimeWindows,
+  planPendingRoute
+} from '../src/optimize.js';
+import { haversineMeters } from '../src/geocode.js';
+
+let passed = 0;
+function check(name, fn) {
+  return Promise.resolve()
+    .then(fn)
+    .then(() => {
+      passed++;
+      console.log('ok  ' + name);
+    })
+    .catch((err) => {
+      console.error('FAIL  ' + name);
+      throw err;
+    });
+}
+
+function pendingDriven(overrides = {}) {
+  return drivenStops().map((s) => ({ ...s, ...(overrides[s.id] || {}) }));
+}
+
+function plan(stops, extra = {}) {
+  return optimizePendingStops(stops, DEPOT, DEPOT, {
+    pairDistance,
+    pairDuration,
+    routeStartMinutes: 9 * 60 + 30,
+    weekday: 2,
+    routeDate: '2026-12-29',
+    ...extra
+  });
+}
+
+function ids(stops) {
+  return stops.filter((s) => s.status === 'pending' || !s.status).map((s) => s.id);
+}
+
+function pendingIds(result) {
+  return result.stops.filter((s) => s.status === 'pending').map((s) => s.id);
+}
+
+function adjacent(order, a, b) {
+  const i = order.indexOf(a);
+  const j = order.indexOf(b);
+  return i >= 0 && j >= 0 && Math.abs(i - j) === 1;
+}
+
+function contiguous(order, group) {
+  const idx = group.map((id) => order.indexOf(id)).filter((i) => i >= 0).sort((a, b) => a - b);
+  if (idx.length !== group.length) return false;
+  return idx[idx.length - 1] - idx[0] === idx.length - 1;
+}
+
+function areaRuns(orderStops) {
+  const runs = [];
+  for (const stop of orderStops) {
+    const area = areaOf(stop);
+    if (!runs.length || runs[runs.length - 1] !== area) runs.push(area);
+  }
+  return runs;
+}
+
+function jsonResponse(body) {
+  return {
+    ok: true,
+    json: async () => body
+  };
+}
+
+await check('1 same strip mall groups 101 MAIN ST with 100 MAIN D-1', () => {
+  const stops = pendingDriven();
+  const sites = groupSameSiteStops(stops.filter((s) => s.id === 'clinic' || s.id === 't3'));
+  assert.equal(sites.length, 1);
+  const order = pendingIds(plan(stops));
+  assert.equal(adjacent(order, 'clinic', 't3'), true);
+});
+
+await check('2 same address with unit keeps 500 OAK RD and APT 9 adjacent', () => {
+  const order = pendingIds(plan(pendingDriven()));
+  assert.equal(adjacent(order, 't31', 't30'), true);
+});
+
+await check('3 missing suffix geocode lands next to 101 MAIN ST, not 2.4 km south', async () => {
+  const clinic = CLINIC_COORDS;
+  const outlier = OUTLIER_SOUTH;
+  const fetchImpl = async (url) => {
+    const text = decodeURIComponent(String(url).replace(/\+/g, ' '));
+    if (text.includes('nominatim')) {
+      if (/MAIN ST/i.test(text)) {
+        return jsonResponse([{
+          lat: String(clinic.lat),
+          lon: String(clinic.lng),
+          class: 'place',
+          type: 'house',
+          address: { house_number: '100', city: 'Sampletown', postcode: '00000' }
+        }]);
+      }
+      return jsonResponse([{
+        lat: String(outlier.lat),
+        lon: String(outlier.lng),
+        class: 'highway',
+        type: 'residential',
+        address: { city: 'Sampletown', postcode: '00000' }
+      }]);
+    }
+    return jsonResponse({ result: { addressMatches: [] } });
+  };
+  const hit = await geocodeAddress('100 MAIN D-1, SAMPLETOWN, ZZ 00000', {
+    fetchImpl,
+    siblingStops: pendingDriven(),
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 0
+  });
+  assert.equal(Number.isFinite(hit.lat), true);
+  assert.equal(haversineMeters(hit, clinic) <= 100, true);
+  assert.equal(haversineMeters(hit, outlier) > 2000, true);
+  const normalized = normalizeAddressForGeocode('100 MAIN D-1, SAMPLETOWN, ZZ 00000');
+  assert.match(normalized.street, /MAIN ST/);
+});
+
+await check('3b 2.4 km street outlier is rejected or flagged when a same-street mate exists', async () => {
+  const clinicStop = pendingDriven().find((s) => s.id === 'clinic');
+  const fetchImpl = async (url) => {
+    if (String(url).includes('nominatim')) {
+      return jsonResponse([{
+        lat: String(OUTLIER_SOUTH.lat),
+        lon: String(OUTLIER_SOUTH.lng),
+        class: 'place',
+        type: 'house',
+        address: { house_number: '100', city: 'Sampletown', postcode: '00000' }
+      }]);
+    }
+    return jsonResponse({ result: { addressMatches: [] } });
+  };
+  const stops = pendingDriven({ t3: { lat: undefined, lng: undefined } }).map((s) => {
+    if (s.id === 't3') {
+      const next = { ...s };
+      delete next.lat;
+      delete next.lng;
+      return next;
+    }
+    return s;
+  });
+  const result = await optimizeRoadRoute(stops, DEPOT, DEPOT, {
+    fetchImpl,
+    pairDistance,
+    pairDuration,
+    rateLimitMs: 0,
+    routeStartMinutes: 9 * 60 + 30,
+    weekday: 2
+  });
+  const t3 = result.stops.find((s) => s.id === 't3');
+  const far = t3 && Number.isFinite(t3.lat) ? haversineMeters(t3, clinicStop) > 2000 : true;
+  assert.equal(t3.needsPin === true || far === false, true);
+  if (Number.isFinite(t3.lat) && haversineMeters(t3, clinicStop) > 2000) {
+    assert.equal(t3.needsPin, true);
+  }
+});
+
+await check('4 geocode failure places T14 and T16 inside Cluster M and flags them', () => {
+  const stops = pendingDriven().map((s) => {
+    if (s.id === 't14' || s.id === 't16') {
+      const next = { ...s };
+      delete next.lat;
+      delete next.lng;
+      return next;
+    }
+    return s;
+  });
+  const result = plan(stops);
+  const order = pendingIds(result);
+  assert.equal(contiguous(order, AREAS.clusterM.filter((id) => order.includes(id))), true);
+  const t14 = result.stops.find((s) => s.id === 't14');
+  const t16 = result.stops.find((s) => s.id === 't16');
+  assert.equal(t14.needsPin, true);
+  assert.equal(t16.needsPin, true);
+  assert.notEqual(order[order.length - 1], 't14');
+  assert.notEqual(order[order.length - 1], 't16');
+  const mIdx = AREAS.clusterM.map((id) => order.indexOf(id)).filter((i) => i >= 0);
+  const t14i = order.indexOf('t14');
+  const t16i = order.indexOf('t16');
+  assert.equal(t14i >= Math.min(...mIdx) && t14i <= Math.max(...mIdx), true);
+  assert.equal(t16i >= Math.min(...mIdx) && t16i <= Math.max(...mIdx), true);
+});
+
+await check('5 Cluster M stops stay in one contiguous run', () => {
+  const order = pendingIds(plan(pendingDriven()));
+  assert.equal(contiguous(order, AREAS.clusterM), true);
+});
+
+await check('6 Cluster S stops stay contiguous', () => {
+  const order = pendingIds(plan(pendingDriven()));
+  assert.equal(contiguous(order, AREAS.clusterS), true);
+});
+
+await check('7 each neighborhood cluster appears once', () => {
+  const result = plan(pendingDriven());
+  const pending = result.stops.filter((s) => s.status === 'pending');
+  const runs = areaRuns(pending);
+  const unique = new Set(runs);
+  assert.equal(runs.length, unique.size);
+  for (const area of Object.keys(AREAS)) {
+    assert.equal(runs.filter((r) => r === area).length, 1);
+  }
+});
+
+await check('8 plant pocket is not split between start and end', () => {
+  const order = pendingIds(plan(pendingDriven()));
+  const plantIdx = AREAS.plant.map((id) => order.indexOf(id)).sort((a, b) => a - b);
+  const span = plantIdx[plantIdx.length - 1] - plantIdx[0];
+  assert.equal(span, plantIdx.length - 1);
+  const atStart = plantIdx[0] === 0;
+  const atEnd = plantIdx[plantIdx.length - 1] === order.length - 1;
+  assert.equal(atStart || atEnd, true);
+});
+
+await check('9 duplicate T11 is kept once', () => {
+  const stops = pendingDriven();
+  const t11 = stops.find((s) => s.id === 't11');
+  stops.push({ ...t11, id: 't11-dup' });
+  const order = pendingIds(plan(stops));
+  assert.equal(order.filter((id) => id === 't11' || id === 't11-dup').length, 1);
+});
+
+await check('10 skipped stop does not become the start anchor', () => {
+  const skipped = skippedStops().find((s) => s.id === 't27');
+  const stops = [skipped].concat(pendingDriven());
+  const result = plan(stops);
+  assert.equal(result.stops[0].id, 't27');
+  const firstPending = result.stops.find((s) => s.status === 'pending');
+  const fromSkip = haversineMeters(skipped, firstPending);
+  const fromDepot = haversineMeters(DEPOT, firstPending);
+  assert.equal(fromDepot < fromSkip, true);
+  assert.equal(AREAS.plant.includes(firstPending.id) || fromDepot < 800, true);
+});
+
+await check('11 Opens at 10am is met or warned when the route starts at 9:30', () => {
+  const result = plan(pendingDriven());
+  const pending = result.stops.filter((s) => s.status === 'pending');
+  const idx = pending.findIndex((s) => s.id === 't33');
+  const arrival = result.arrivals[idx];
+  const warned = !!(pending[idx].timeWindowWarning || (result.warnings || []).some((w) => /opens|before/i.test(w)));
+  assert.equal(arrival >= 10 * 60 || warned, true);
+});
+
+await check('12 Tuesday close-at-3pm window is met for Stop Clinic', () => {
+  const result = plan(pendingDriven(), { weekday: 2, routeStartMinutes: 9 * 60 + 30 });
+  const pending = result.stops.filter((s) => s.status === 'pending');
+  const idx = pending.findIndex((s) => s.id === 'clinic');
+  assert.equal(result.arrivals[idx] < 15 * 60, true);
+  const parsed = parseTimeWindows('Tue, Thur, close at 3 pm', 2);
+  assert.equal(parsed.closeMinutes, 15 * 60);
+  const friday = parseTimeWindows('CLOSE AT 2:00 ON FRIDAYS', 5);
+  assert.equal(friday.closeMinutes, 14 * 60);
+  const lunch = parseTimeWindows('LUNCH 12-1', 2);
+  assert.equal(lunch.avoid[0].start, 12 * 60);
+  assert.equal(lunch.avoid[0].end, 13 * 60);
+});
+
+await check('13 synthetic distance regression vs backtracking and good sweep', () => {
+  const result = plan(pendingDriven());
+  const pending = result.stops.filter((s) => s.status === 'pending');
+  const optimized = routeLengthMeters(pending);
+  const backtrack = routeLengthMeters(backtrackingOrder());
+  const good = routeLengthMeters(goodSweepOrder());
+  assert.equal(optimized < backtrack, true);
+  assert.equal(optimized <= good * 1.1, true);
+  const runs = areaRuns(pending);
+  assert.equal(runs.length, new Set(runs).size);
+  console.log('    synthetic optimized km', (optimized / 1000).toFixed(2));
+  console.log('    synthetic good-sweep km', (good / 1000).toFixed(2));
+  console.log('    synthetic backtracking km', (backtrack / 1000).toFixed(2));
+});
+
+await check('14 last stop heads back toward the depot', () => {
+  const pending = plan(pendingDriven()).stops.filter((s) => s.status === 'pending');
+  const last = pending[pending.length - 1];
+  const prev = pending[pending.length - 2];
+  assert.equal(haversineMeters(last, DEPOT) <= 2500, true);
+  assert.equal(haversineMeters(last, DEPOT) <= haversineMeters(prev, DEPOT) + 250, true);
+});
+
+await check('15 outbound highway corridor serves furthest first', () => {
+  const result = plan(corridorStops());
+  const order = pendingIds(result);
+  assert.deepEqual(order, ['hwy-1100', 'hwy-900', 'hwy-700']);
+});
+
+await check('geocoder requests send only address fields', async () => {
+  const stop = {
+    id: 'priv-1',
+    name: 'Acme Dental',
+    customerName: 'Acme Dental',
+    accountNumber: 'ACC-99881',
+    phone: '555-0142',
+    notes: 'Opens at 10am gate code 4455',
+    address: '100 MAIN ST, SAMPLETOWN, ZZ 00000'
+  };
+  const captured = [];
+  const fetchImpl = async (url, opts = {}) => {
+    captured.push({ url: String(url), body: opts.body || '', headers: JSON.stringify(opts.headers || {}) });
+    return jsonResponse([]);
+  };
+  await geocodeAddress(stop, {
+    fetchImpl,
+    siblingStops: [stop],
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 0
+  });
+  assert.equal(captured.length >= 1, true);
+  for (const req of captured) {
+    const blob = req.url + ' ' + req.body + ' ' + req.headers;
+    assert.equal(geocodeRequestContainsPrivateFields(blob, stop), false);
+    assert.equal(/Acme Dental|ACC-99881|555-0142|gate code 4455|Opens at 10am/i.test(blob), false);
+    assert.equal(/MAIN/i.test(blob), true);
+  }
+  const payload = addressOnlyPayload(stop);
+  assert.equal(payload.street.includes('MAIN'), true);
+  assert.equal(JSON.stringify(payload).includes('Acme'), false);
+});
+
+await check('offline optimizer still works with no network and keeps finished stops first', () => {
+  const stops = [
+    { id: 'done-1', status: 'done', address: '10 OAK ST', lat: 20.01, lng: -20.01 },
+    { id: 'skip-1', status: 'skipped', address: '90 OAK ST', lat: 20.2, lng: -20.2 },
+    { id: 'p1', status: 'pending', address: '30 OAK ST', lat: 20.03, lng: -20.00 },
+    { id: 'p2', status: 'pending', address: '20 OAK ST', lat: 20.02, lng: -20.00 }
+  ];
+  const result = optimizePendingStops(stops, DEPOT, DEPOT);
+  assert.equal(result.stops[0].id, 'done-1');
+  assert.equal(result.stops[1].id, 'skip-1');
+  assert.equal(result.stops.length, 4);
+});
+
+await check('saved pin coordinates win over geocoding', async () => {
+  let called = 0;
+  const stops = pendingDriven().map((s) => ({ ...s, pinSet: true, hasCustomPin: true }));
+  const result = await optimizeRoadRoute(stops, { ...DEPOT, pinSet: true }, DEPOT, {
+    fetchImpl: async (url) => {
+      if (/nominatim|census|geocoding/i.test(String(url))) called++;
+      return jsonResponse([]);
+    },
+    pairDistance,
+    pairDuration,
+    rateLimitMs: 0
+  });
+  assert.equal(called, 0);
+  assert.equal(result.stops.filter((s) => s.status === 'pending').length, 30);
+});
+
+await check('precomputed synthetic matrices stay aligned with the fixture', () => {
+  assert.equal(PRECOMPUTED.points.length, PRECOMPUTED.distances.length);
+  assert.equal(PRECOMPUTED.distances[0][0], 0);
+});
+
+await check('geocode cache hit skips the network', async () => {
+  resetGeocodeThrottles();
+  let calls = 0;
+  const cache = {
+    '100 main st sampletown zz 00000': { lat: CLINIC_COORDS.lat, lng: CLINIC_COORDS.lng, quality: 'point', at: Date.now() }
+  };
+  const hit = await geocodeAddress('100 MAIN ST, SAMPLETOWN, ZZ 00000', {
+    geocodeCache: cache,
+    fetchImpl: async () => { calls++; return jsonResponse([]); },
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 0
+  });
+  assert.equal(calls, 0);
+  assert.equal(hit.fromCache, true);
+  assert.equal(hit.lat, CLINIC_COORDS.lat);
+});
+
+await check('Nominatim throttle queues requests at least 1 second apart by default', async () => {
+  assert.equal(ROUTE_PARAMS.nominatimMinIntervalMs >= 1000, true);
+  resetGeocodeThrottles();
+  const fetchImpl = async (url) => {
+    if (String(url).includes('nominatim')) {
+      return jsonResponse([{
+        lat: String(CLINIC_COORDS.lat),
+        lon: String(CLINIC_COORDS.lng),
+        class: 'place',
+        type: 'house',
+        address: { house_number: '100', city: 'Sampletown', postcode: '00000' }
+      }]);
+    }
+    return jsonResponse({ result: { addressMatches: [] } });
+  };
+  await geocodeAddress('100 MAIN ST, SAMPLETOWN, ZZ 00000', {
+    fetchImpl, nominatimMinIntervalMs: 40, censusMinIntervalMs: 0, backoffMs: 0
+  });
+  await geocodeAddress('101 MAIN ST, SAMPLETOWN, ZZ 00000', {
+    fetchImpl, nominatimMinIntervalMs: 40, censusMinIntervalMs: 0, backoffMs: 0
+  });
+  const stamps = geocodeThrottleStamps().nominatim;
+  assert.equal(stamps.length >= 2, true);
+  assert.equal(stamps[1] - stamps[0] >= 40, true);
+});
+
+await check('Nominatim 429 falls through to Census instead of hanging', async () => {
+  resetGeocodeThrottles();
+  const started = Date.now();
+  const fetchImpl = async (url) => {
+    if (String(url).includes('nominatim')) return { ok: false, status: 429, json: async () => ({}) };
+    return jsonResponse({
+      result: {
+        addressMatches: [{
+          matchedAddress: '100 MAIN ST, SAMPLETOWN, ZZ, 00000',
+          coordinates: { x: CLINIC_COORDS.lng, y: CLINIC_COORDS.lat },
+          addressComponents: { city: 'SAMPLETOWN', zip: '00000' },
+          tigerLine: { side: 'L' }
+        }]
+      }
+    });
+  };
+  const hit = await geocodeAddress('100 MAIN ST, SAMPLETOWN, ZZ 00000', {
+    fetchImpl,
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 0
+  });
+  assert.equal(Date.now() - started < 1500, true);
+  assert.equal(hit.provider, 'census');
+  assert.equal(haversineMeters(hit, CLINIC_COORDS) <= 100, true);
+});
+
+await check('cached addresses are not bulk re-geocoded during optimize', async () => {
+  resetGeocodeThrottles();
+  let calls = 0;
+  const cache = {};
+  for (const stop of pendingDriven()) {
+    const key = normalizeAddressForGeocode(stop.address).cacheKey;
+    cache[key] = { lat: stop.lat, lng: stop.lng, quality: 'point', at: Date.now() };
+  }
+  const stops = pendingDriven().map((s) => {
+    const next = { ...s };
+    delete next.lat;
+    delete next.lng;
+    return next;
+  });
+  await optimizeRoadRoute(stops, DEPOT, DEPOT, {
+    geocodeCache: cache,
+    fetchImpl: async () => { calls++; return jsonResponse([]); },
+    pairDistance,
+    pairDuration,
+    rateLimitMs: 0
+  });
+  assert.equal(calls, 0);
+});
+
+console.log('\n' + passed + ' routing checks passed');
