@@ -169,12 +169,31 @@ function validateCensusBody(body) {
   return { ok: true, street, city, state, zip };
 }
 
-const CENSUS_SUFFIXES = new Set([
-  'ST', 'STREET', 'AVE', 'AVENUE', 'AV', 'RD', 'ROAD', 'DR', 'DRIVE', 'LN', 'LANE',
-  'BLVD', 'BOULEVARD', 'CT', 'COURT', 'WAY', 'PL', 'PLACE', 'CIR', 'CIRCLE',
-  'HWY', 'HIGHWAY', 'PKWY', 'PARKWAY', 'TER', 'TERRACE'
-]);
-const CENSUS_DIRECTIONS = new Set(['N', 'S', 'E', 'W', 'NE', 'NW', 'SE', 'SW', 'NORTH', 'SOUTH', 'EAST', 'WEST']);
+const CENSUS_SUFFIX_MAP = {
+  ST: 'ST', STREET: 'ST',
+  AVE: 'AVE', AVENUE: 'AVE', AV: 'AVE',
+  RD: 'RD', ROAD: 'RD',
+  DR: 'DR', DRIVE: 'DR',
+  LN: 'LN', LANE: 'LN',
+  CT: 'CT', COURT: 'CT',
+  BLVD: 'BLVD', BOULEVARD: 'BLVD',
+  PL: 'PL', PLACE: 'PL',
+  CIR: 'CIR', CIRCLE: 'CIR',
+  HWY: 'HWY', HIGHWAY: 'HWY',
+  PKWY: 'PKWY', PARKWAY: 'PKWY',
+  TER: 'TER', TERRACE: 'TER',
+  WAY: 'WAY'
+};
+const CENSUS_DIRECTION_MAP = {
+  N: 'N', NORTH: 'N',
+  S: 'S', SOUTH: 'S',
+  E: 'E', EAST: 'E',
+  W: 'W', WEST: 'W',
+  NE: 'NE', NORTHEAST: 'NE',
+  NW: 'NW', NORTHWEST: 'NW',
+  SE: 'SE', SOUTHEAST: 'SE',
+  SW: 'SW', SOUTHWEST: 'SW'
+};
 const CENSUS_UNIT_WORDS = /\b(?:APT|APARTMENT|STE|SUITE|UNIT|BLDG|BUILDING|FL|FLOOR|#)\b[\s.#-]*[A-Z0-9-]*\b/gi;
 
 function censusCollapse(text) {
@@ -186,7 +205,16 @@ function censusLeadingHouse(text) {
   return match ? match[1] : '';
 }
 
-function censusStreetNameFromRequest(street) {
+function censusNormalizeDirection(value) {
+  return CENSUS_DIRECTION_MAP[censusCollapse(value)] || '';
+}
+
+function censusNormalizeSuffix(value) {
+  const token = censusCollapse(value);
+  return CENSUS_SUFFIX_MAP[token] || '';
+}
+
+function censusParseRequestStreet(street) {
   let tokens = censusCollapse(street)
     .replace(CENSUS_UNIT_WORDS, ' ')
     .replace(/\s+#\s*[A-Z0-9-]+/g, ' ')
@@ -194,23 +222,58 @@ function censusStreetNameFromRequest(street) {
     .trim()
     .split(' ')
     .filter(Boolean);
-  if (tokens.length && /^\d+[A-Z]?$/.test(tokens[0])) tokens = tokens.slice(1);
-  if (tokens.length && CENSUS_DIRECTIONS.has(tokens[0])) tokens = tokens.slice(1);
-  if (tokens.length > 1 && CENSUS_DIRECTIONS.has(tokens[tokens.length - 1])) tokens = tokens.slice(0, -1);
-  if (tokens.length && CENSUS_SUFFIXES.has(tokens[tokens.length - 1])) tokens = tokens.slice(0, -1);
-  return tokens.join(' ');
+  let house = '';
+  if (tokens.length && /^\d+[A-Z]?$/.test(tokens[0])) {
+    house = tokens[0].match(/^\d+/)[0];
+    tokens = tokens.slice(1);
+  }
+  let direction = '';
+  if (tokens.length && censusNormalizeDirection(tokens[0])) {
+    direction = censusNormalizeDirection(tokens[0]);
+    tokens = tokens.slice(1);
+  }
+  if (tokens.length > 1 && censusNormalizeDirection(tokens[tokens.length - 1])) {
+    if (!direction) direction = censusNormalizeDirection(tokens[tokens.length - 1]);
+    tokens = tokens.slice(0, -1);
+  }
+  let suffix = '';
+  if (tokens.length && censusNormalizeSuffix(tokens[tokens.length - 1])) {
+    suffix = censusNormalizeSuffix(tokens[tokens.length - 1]);
+    tokens = tokens.slice(0, -1);
+  }
+  return { house, direction, suffix, name: tokens.join(' ') };
+}
+
+function censusDirectionAgrees(requestDirection, match) {
+  if (!requestDirection) return true;
+  const comps = match && match.addressComponents && typeof match.addressComponents === 'object'
+    ? match.addressComponents
+    : {};
+  const pre = censusNormalizeDirection(comps.preDirection);
+  const suf = censusNormalizeDirection(comps.suffixDirection);
+  return pre === requestDirection || suf === requestDirection;
+}
+
+function censusSuffixAgrees(requestSuffix, match) {
+  if (!requestSuffix) return true;
+  const comps = match && match.addressComponents && typeof match.addressComponents === 'object'
+    ? match.addressComponents
+    : {};
+  return censusNormalizeSuffix(comps.suffixType) === requestSuffix;
 }
 
 function censusMatchQuality(match, requestStreet) {
   const matchType = String(match && match.matchType || '').trim();
+  if (matchType && matchType !== 'Exact') return 'approximate';
+  const parsed = censusParseRequestStreet(requestStreet);
+  if (!censusDirectionAgrees(parsed.direction, match) || !censusSuffixAgrees(parsed.suffix, match)) {
+    return 'approximate';
+  }
   if (matchType === 'Exact') return 'exact';
-  if (matchType) return 'approximate';
   const matchedAddress = String(match && match.matchedAddress || '');
-  const requestHouse = censusLeadingHouse(requestStreet);
   const matchedHouse = censusLeadingHouse(matchedAddress);
-  const requestName = censusStreetNameFromRequest(requestStreet);
   const matchedName = censusCollapse(match && match.addressComponents && match.addressComponents.streetName);
-  if (requestHouse && matchedHouse && requestHouse === matchedHouse && requestName && matchedName && requestName === matchedName) {
+  if (parsed.house && matchedHouse && parsed.house === matchedHouse && parsed.name && matchedName && parsed.name === matchedName) {
     return 'exact';
   }
   return 'approximate';

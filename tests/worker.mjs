@@ -950,7 +950,11 @@ function censusLiveMatch({
   zip = '00000',
   lat = 20.22,
   lng = -20.22,
-  matchType = undefined
+  matchType = undefined,
+  preDirection = '',
+  suffixDirection = '',
+  suffixType = 'ST',
+  fromAddress = '100'
 } = {}) {
   const row = {
     tigerLine: { side: 'L', tigerLineId: '1' },
@@ -960,11 +964,11 @@ function censusLiveMatch({
       streetName,
       preType: '',
       city,
-      preDirection: '',
-      suffixDirection: '',
-      fromAddress: '100',
+      preDirection,
+      suffixDirection,
+      fromAddress,
       state,
-      suffixType: 'ST',
+      suffixType,
       toAddress: '198',
       suffixQualifier: '',
       preQualifier: ''
@@ -1074,6 +1078,77 @@ await check('Census house or street mismatch becomes approximate, Non_Exact stay
     });
     const tie = await worker.fetch(censusReq({ headers: { 'CF-Connecting-IP': '203.0.113.33' } }), {});
     assert.deepEqual(await tie.json(), { match: false });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('Census direction and suffix mismatches stay approximate', async () => {
+  resetMemoryGeocodeRate();
+  const original = globalThis.fetch;
+  async function classify(street, match, ip) {
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ result: { addressMatches: [match] } })
+    });
+    const res = await worker.fetch(censusReq({
+      body: { street, city: 'SAMPLETOWN', state: 'ZZ', zip: '00000' },
+      headers: { 'CF-Connecting-IP': ip }
+    }), {});
+    return res.json();
+  }
+  try {
+    const westEast = await classify(
+      '300 W CENTER ST',
+      censusLiveMatch({
+        matchedAddress: '300 E CENTER ST, SAMPLETOWN, ZZ, 00000',
+        streetName: 'CENTER',
+        preDirection: 'E',
+        suffixType: 'ST',
+        fromAddress: '300'
+      }),
+      '203.0.113.51'
+    );
+    assert.equal(westEast.quality, 'approximate');
+
+    const stAve = await classify(
+      '100 OAK ST',
+      censusLiveMatch({
+        matchedAddress: '100 OAK AVE, SAMPLETOWN, ZZ, 00000',
+        streetName: 'OAK',
+        suffixType: 'AVE'
+      }),
+      '203.0.113.52'
+    );
+    assert.equal(stAve.quality, 'approximate');
+
+    const matching = await classify(
+      '300 W CENTER ST',
+      censusLiveMatch({
+        matchedAddress: '300 W CENTER ST, SAMPLETOWN, ZZ, 00000',
+        streetName: 'CENTER',
+        preDirection: 'W',
+        suffixType: 'ST',
+        fromAddress: '300'
+      }),
+      '203.0.113.53'
+    );
+    assert.equal(matching.quality, 'exact');
+
+    const noSuffix = await classify(
+      '100 SYNTHETIC',
+      censusLiveMatch(),
+      '203.0.113.54'
+    );
+    assert.equal(noSuffix.quality, 'exact');
+
+    const spelled = await classify(
+      '100 SYNTHETIC STREET',
+      censusLiveMatch({ suffixType: 'ST' }),
+      '203.0.113.55'
+    );
+    assert.equal(spelled.quality, 'exact');
   } finally {
     globalThis.fetch = original;
   }
