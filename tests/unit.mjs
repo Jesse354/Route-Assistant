@@ -4885,6 +4885,44 @@ await check('route push HKDF vectors stay stable and pairing checksum rejects ta
   assert.equal(again.readHash, keys.readHash);
 });
 
+await check('pairing codes round-trip 5000 secrets including grouped copy and dash checksums', async () => {
+  const {
+    generateRoutePushSecret,
+    formatPairingCode,
+    parsePairingCode,
+    pairingCodeDisplayGroups,
+    pairingChecksum
+  } = await import('../src/routePush.js');
+  const dashFixtures = [];
+  for (let i = 0; i < 5000; i++) {
+    const secret = generateRoutePushSecret();
+    const code = await formatPairingCode(secret);
+    const raw = await parsePairingCode(code);
+    assert.equal(raw.ok, true);
+    assert.equal(Buffer.from(raw.secret).equals(Buffer.from(secret)), true);
+    const grouped = pairingCodeDisplayGroups(code);
+    const spaced = await parsePairingCode(grouped);
+    assert.equal(spaced.ok, true);
+    const broken = await parsePairingCode(grouped.replace(/ /g, '\n'));
+    assert.equal(broken.ok, true);
+    const checksum = await pairingChecksum(secret);
+    if (checksum.includes('-') && dashFixtures.length < 3) dashFixtures.push({ secret, code, checksum });
+  }
+  assert.equal(dashFixtures.length >= 1, true);
+  for (const fixture of dashFixtures) {
+    assert.match(fixture.checksum, /-/);
+    const parsed = await parsePairingCode(fixture.code);
+    assert.equal(parsed.ok, true);
+    const grouped = await parsePairingCode(pairingCodeDisplayGroups(fixture.code));
+    assert.equal(grouped.ok, true);
+  }
+  const fs = await import('node:fs');
+  const tool = fs.readFileSync(new URL('../tools/push-route.mjs', import.meta.url), 'utf8');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.match(tool, /parsePairingCode/);
+  assert.match(app, /formatPairingCode/);
+});
+
 await check('route push tool encrypt round-trips through app decrypt and rejects tampering', async () => {
   const {
     deriveRoutePushKeys,
@@ -4954,10 +4992,14 @@ await check('route push tool encrypt round-trips through app decrypt and rejects
   assert.equal(stale.ok, false);
   const future = inspectPushPlaintext({ ...plain, createdAt: Date.now() + 10 * 60 * 1000 }, { expectedDate: route.date });
   assert.equal(future.ok, false);
+  assert.equal(future.reason, 'future');
+  const { pushOpenFailureShouldAck, pushOpenFailureNeedsBanner } = await import('../src/routePush.js');
+  assert.equal(pushOpenFailureNeedsBanner('future'), false);
+  assert.equal(pushOpenFailureShouldAck('future'), false);
+  assert.equal(pushOpenFailureShouldAck('stale'), true);
   const replay = inspectPushPlaintext(plain, { expectedDate: route.date, importedMsgIds: [plain.msgId] });
   assert.equal(replay.ok, false);
   assert.equal(replay.reason, 'replay');
-  const { pushOpenFailureNeedsBanner } = await import('../src/routePush.js');
   assert.equal(pushOpenFailureNeedsBanner('replay'), false);
   assert.equal(pushOpenFailureNeedsBanner('stale'), true);
   assert.equal(pushOpenFailureNeedsBanner('validation'), true);
@@ -5083,6 +5125,12 @@ await check('route push tool refuses past and far route dates with fixed message
   const far = spawnSync(process.execPath, ['tools/push-route.mjs', farPath, '--pairing', pairingPath], { encoding: 'utf8' });
   assert.equal(far.status === 0, false);
   assert.equal(far.stdout.trim(), ROUTE_PUSH_DATE_TOO_FAR);
+  if (process.platform !== 'win32') {
+    fs.chmodSync(pairingPath, 0o644);
+    const loose = spawnSync(process.execPath, ['tools/push-route.mjs', pastPath, '--pairing', pairingPath], { encoding: 'utf8' });
+    assert.match(loose.stdout, /warning: pairing\.key should be mode 600/);
+    assert.match(loose.stdout, new RegExp(ROUTE_PUSH_DATE_OVER));
+  }
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

@@ -96,7 +96,15 @@ export async function openRoutePushSlot({
   }
   const inspected = inspectPushPlaintext(plain, { expectedDate: date, now, importedMsgIds });
   plain = null;
-  if (!inspected.ok) return { ok: false, definite: true, dateTag, date, reason: inspected.reason };
+  if (!inspected.ok) {
+    return {
+      ok: false,
+      definite: inspected.reason !== 'future',
+      dateTag,
+      date,
+      reason: inspected.reason
+    };
+  }
   const validated = validateRouteFileObject(inspected.route, { profile });
   if (!validated.ok) {
     return { ok: false, definite: true, dateTag, date, msgId: inspected.msgId, reason: 'validation' };

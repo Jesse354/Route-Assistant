@@ -107,6 +107,7 @@ import {
   pruneDismissedPushIds,
   dismissedPushHasMsgId,
   pushOpenFailureNeedsBanner,
+  pushOpenFailureShouldAck,
   zeroBytes
 } from './routePush.js';
 import {
@@ -1446,7 +1447,7 @@ async function pollRoutePush({ force = false } = {}) {
       if (!opened.ok) {
         if (!pushOpenFailureNeedsBanner(opened.reason)) {
           routePushBanners = routePushBanners.filter((item) => item.dateTag !== opened.dateTag);
-          if (opened.definite) await ackPushSlot(opened.dateTag);
+          if (opened.definite && pushOpenFailureShouldAck(opened.reason)) await ackPushSlot(opened.dateTag);
           continue;
         }
         upsertRoutePushBanner({
@@ -1456,7 +1457,7 @@ async function pollRoutePush({ force = false } = {}) {
           dateTag: opened.dateTag,
           text: ROUTE_PUSH_OPEN_FAILED
         });
-        if (opened.definite) await ackPushSlot(opened.dateTag);
+        if (opened.definite && pushOpenFailureShouldAck(opened.reason)) await ackPushSlot(opened.dateTag);
         changed = true;
         continue;
       }
@@ -1590,6 +1591,12 @@ async function reviewRoutePushBanner(bannerId) {
       profile: profile()
     });
     if (!opened.ok) {
+      if (!pushOpenFailureNeedsBanner(opened.reason)) {
+        if (opened.definite && pushOpenFailureShouldAck(opened.reason)) {
+          await ackPushSlot(opened.dateTag || banner.dateTag);
+        }
+        return;
+      }
       upsertRoutePushBanner({
         id: 'failed-' + (opened.dateTag || banner.dateTag),
         kind: 'failed',
@@ -1597,7 +1604,9 @@ async function reviewRoutePushBanner(bannerId) {
         dateTag: opened.dateTag || banner.dateTag,
         text: ROUTE_PUSH_OPEN_FAILED
       });
-      if (opened.definite) await ackPushSlot(opened.dateTag || banner.dateTag);
+      if (opened.definite && pushOpenFailureShouldAck(opened.reason)) {
+        await ackPushSlot(opened.dateTag || banner.dateTag);
+      }
       render();
       return;
     }

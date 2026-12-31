@@ -177,18 +177,11 @@ export function pairingCodeDisplayGroups(code) {
 }
 
 export async function parsePairingCode(code) {
-  const raw = String(code == null ? '' : code).trim().replace(/\s+/g, '');
-  if (!raw.startsWith(ROUTE_PUSH_PAIRING_PREFIX)) {
-    return { ok: false, error: ROUTE_PUSH_BAD_CHECKSUM };
-  }
-  const rest = raw.slice(ROUTE_PUSH_PAIRING_PREFIX.length);
-  const split = rest.lastIndexOf('-');
-  if (split <= 0) return { ok: false, error: ROUTE_PUSH_BAD_CHECKSUM };
-  const secretPart = rest.slice(0, split);
-  const checksum = rest.slice(split + 1);
-  if (!B64URL_RE.test(secretPart) || checksum.length !== 4 || !B64URL_RE.test(checksum)) {
-    return { ok: false, error: ROUTE_PUSH_BAD_CHECKSUM };
-  }
+  const raw = String(code == null ? '' : code).replace(/\s+/g, '');
+  const match = raw.match(/^RA1-([A-Za-z0-9_-]{43})-([A-Za-z0-9_-]{4})$/);
+  if (!match) return { ok: false, error: ROUTE_PUSH_BAD_CHECKSUM };
+  const secretPart = match[1];
+  const checksum = match[2];
   let secret;
   try {
     secret = base64UrlToBytes(secretPart);
@@ -393,7 +386,13 @@ export function inspectPushPlaintext(plain, { expectedDate, now = Date.now(), im
 }
 
 export function pushOpenFailureNeedsBanner(reason) {
-  return String(reason || '') !== 'replay';
+  const value = String(reason || '');
+  return value !== 'replay' && value !== 'future';
+}
+
+export function pushOpenFailureShouldAck(reason) {
+  const value = String(reason || '');
+  return value !== 'future';
 }
 
 export function rememberImportedMsgId(list, msgId) {

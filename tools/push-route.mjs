@@ -58,6 +58,13 @@ try {
   process.exit(1);
 }
 
+if (process.platform !== 'win32') {
+  try {
+    const mode = fs.statSync(pairing).mode & 0o777;
+    if (mode & 0o077) process.stdout.write('warning: pairing.key should be mode 600\n');
+  } catch (_) {}
+}
+
 const parsedCode = await parsePairingCode(pairingText);
 pairingText = '';
 if (!parsedCode.ok) {
