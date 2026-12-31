@@ -2164,6 +2164,9 @@ async function optimizeRoute() {
     if (result.mode === 'street' || result.streetGrouping) {
       optimizeStatus = streetGroupingStatusText(unlocated, pendingTotal);
       optimizeStatusWarn = true;
+    } else if (result.keptListedOrder || result.mode === 'unchanged') {
+      optimizeStatus = 'Route order is unchanged.';
+      optimizeStatusWarn = false;
     } else if (result.mode === 'osrm') {
       const mins = result.durationSec ? Math.round(result.durationSec / 60) : null;
       optimizeStatus = 'Optimized by driving time' + (mins ? ' (about ' + mins + ' min)' : '') + '. Use Undo Optimize to restore the previous order.';

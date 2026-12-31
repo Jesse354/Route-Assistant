@@ -2576,7 +2576,7 @@ try {
       /1 stop needs a pin/i.test(noticeText) &&
         /1 may arrive after closing/i.test(noticeText) &&
         !/Stop A|Stop B|Stop C/.test(noticeText) &&
-        /Optimized on this device/i.test(noticeText),
+        (/Optimized on this device/i.test(noticeText) || /Route order is unchanged/i.test(noticeText)),
       noticeText
     );
     const warnCopy = await p.locator('.warn-text, .notice').allInnerTexts();

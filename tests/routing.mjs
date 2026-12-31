@@ -202,8 +202,11 @@ await check('3b 2.4 km street outlier is rejected or flagged when a same-street 
   }
 });
 
-await check('4 geocode failure places T14 and T16 inside Cluster M and flags them', () => {
-  const stops = pendingDriven().map((s) => {
+await check('4 geocode failure keeps T14 and T16 at their listed slots and flags them', () => {
+  const listed = pendingDriven();
+  const t14Listed = listed.findIndex((s) => s.id === 't14');
+  const t16Listed = listed.findIndex((s) => s.id === 't16');
+  const stops = listed.map((s) => {
     if (s.id === 't14' || s.id === 't16') {
       const next = { ...s };
       delete next.lat;
@@ -214,18 +217,12 @@ await check('4 geocode failure places T14 and T16 inside Cluster M and flags the
   });
   const result = plan(stops);
   const order = pendingIds(result);
-  assert.equal(contiguous(order, AREAS.clusterM.filter((id) => order.includes(id))), true);
   const t14 = result.stops.find((s) => s.id === 't14');
   const t16 = result.stops.find((s) => s.id === 't16');
   assert.equal(t14.needsPin, true);
   assert.equal(t16.needsPin, true);
-  assert.notEqual(order[order.length - 1], 't14');
-  assert.notEqual(order[order.length - 1], 't16');
-  const mIdx = AREAS.clusterM.map((id) => order.indexOf(id)).filter((i) => i >= 0);
-  const t14i = order.indexOf('t14');
-  const t16i = order.indexOf('t16');
-  assert.equal(t14i >= Math.min(...mIdx) && t14i <= Math.max(...mIdx), true);
-  assert.equal(t16i >= Math.min(...mIdx) && t16i <= Math.max(...mIdx), true);
+  assert.equal(order[t14Listed], 't14');
+  assert.equal(order[t16Listed], 't16');
 });
 
 await check('5 Cluster M stops stay in one contiguous run', () => {
@@ -1175,6 +1172,93 @@ await check('street-grouping drive estimate honors params.unlocatedLegDriveMinut
   assert.equal(short.streetGrouping, true);
   assert.equal(long.arrivals[2] > short.arrivals[2], true);
   assert.equal(long.arrivals[2] - short.arrivals[2] >= 30, true);
+});
+
+function tenStopMinorityUnlocated() {
+  const rows = [
+    ['s1', '10 OAK ST, SAMPLETOWN, ZZ 00000', 0.2, 0.1],
+    ['s2', '20 OAK ST, SAMPLETOWN, ZZ 00000', 0.4, 0.1],
+    ['s3', '30 PINE ST, SAMPLETOWN, ZZ 00000', 4.8, 3.4],
+    ['s4', '40 PINE ST, SAMPLETOWN, ZZ 00000', 0.6, 0.2],
+    ['s5', '50 CEDAR ST, SAMPLETOWN, ZZ 00000', 0.8, 0.2],
+    ['s6', '60 CEDAR ST, SAMPLETOWN, ZZ 00000', 1.0, 0.3],
+    ['s7', '70 MAPLE ST, SAMPLETOWN, ZZ 00000', -3.2, 2.8],
+    ['s8', '80 MAPLE ST, SAMPLETOWN, ZZ 00000', 1.2, 0.3],
+    ['s9', '90 BIRCH ST, SAMPLETOWN, ZZ 00000', 1.4, 0.4],
+    ['s10', '15 BIRCH ST, SAMPLETOWN, ZZ 00000', 1.6, 0.4]
+  ];
+  return rows.map(([id, address, east, north]) => ({
+    id,
+    status: 'pending',
+    address,
+    notes: '',
+    ...kmToLatLng(east, north)
+  }));
+}
+
+await check('minority unlocated stops stay at listed positions 3 and 7', () => {
+  const stops = tenStopMinorityUnlocated().map((s, idx) => {
+    if (idx === 2 || idx === 6) {
+      const next = { ...s };
+      delete next.lat;
+      delete next.lng;
+      return next;
+    }
+    return s;
+  });
+  const result = plan(stops);
+  const order = pendingIds(result);
+  assert.equal(result.streetGrouping, false);
+  assert.equal(order[2], 's3');
+  assert.equal(order[6], 's7');
+  assert.equal(result.stops.find((s) => s.id === 's3').needsPin, true);
+  assert.equal(result.stops.find((s) => s.id === 's7').needsPin, true);
+  const located = order.filter((id) => id !== 's3' && id !== 's7');
+  assert.equal(located.length, 8);
+});
+
+await check('distance guard keeps the listed order when it is already optimal', () => {
+  const located = tenStopMinorityUnlocated();
+  const optimized = plan(located);
+  const listed = optimized.stops.filter((s) => s.status === 'pending' || !s.status).map((s) => ({ ...s }));
+  const listedIds = listed.map((s) => s.id);
+  const withGaps = listed.map((s, idx) => {
+    if (idx === 2 || idx === 6) {
+      const next = { ...s };
+      delete next.lat;
+      delete next.lng;
+      return next;
+    }
+    return s;
+  });
+  const result = plan(withGaps);
+  const resultLocated = routeLengthMeters(result.stops.filter((s) => Number.isFinite(s.lat)));
+  const listedLocated = routeLengthMeters(withGaps.filter((s) => Number.isFinite(s.lat)));
+  assert.equal(resultLocated <= listedLocated + 1, true);
+  if (result.keptListedOrder) {
+    assert.deepEqual(pendingIds(result), withGaps.map((s) => s.id));
+    assert.equal(result.mode, 'unchanged');
+  }
+  assert.equal(listedIds.length, 10);
+});
+
+await check('time windows still move a close-at-3 stop when two stops are unlocated', () => {
+  const stops = tenStopMinorityUnlocated().map((s, idx) => {
+    const next = { ...s };
+    if (idx === 2 || idx === 6) {
+      delete next.lat;
+      delete next.lng;
+    }
+    if (idx === 9) next.notes = 'CLOSES AT 3';
+    return next;
+  });
+  const result = plan(stops, { routeStartMinutes: 14 * 60, weekday: 2 });
+  const order = pendingIds(result);
+  const idx = order.indexOf('s10');
+  const stop = result.stops.find((s) => s.id === 's10');
+  const warned = !!(stop.timeWindowWarning || (result.warnings || []).some((w) => /closing|after/i.test(w)));
+  assert.equal(idx < 9 || warned, true);
+  assert.equal(result.arrivals[idx] < 15 * 60 || warned, true);
 });
 
 await check('street grouping status copy stays pending approval and names the locate counts', async () => {

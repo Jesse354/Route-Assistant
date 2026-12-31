@@ -906,72 +906,62 @@ function repairTimeWindows(stops, start, durationFn, opts, params) {
   return { stops: order, warnings, arrivals: arrivalsOf(order) };
 }
 
-function zipOf(address) {
-  return parseAddressParts(address).zip || '';
+function sameSiteOrAccount(a, b) {
+  if (!a || !b) return false;
+  if (sameHouseAndStreet(a, b) || linkedTogether(a, b)) return true;
+  const acctA = String(a.accountNumber || a.account || '').trim();
+  const acctB = String(b.accountNumber || b.account || '').trim();
+  return !!(acctA && acctB && acctA === acctB && sameStreet(a, b));
 }
 
-function placeUnmappedStops(mappedOrdered, unmapped, clusters, originalPending = []) {
-  const placed = mappedOrdered.slice();
+function locatedSequenceDistance(stops, start, end, distanceMatrix, indexOf, pairDistance) {
+  let total = 0;
+  let prev = start;
+  for (const stop of stops || []) {
+    if (hasCoords(prev) && hasCoords(stop)) total += metersBetween(prev, stop, distanceMatrix, indexOf, pairDistance);
+    if (hasCoords(stop)) prev = stop;
+  }
+  if (hasCoords(prev) && hasCoords(end)) total += metersBetween(prev, end, distanceMatrix, indexOf, pairDistance);
+  return total;
+}
+
+function fillUnlocatedListedSlots(pending, optimizedLocated) {
+  const slots = new Array(pending.length).fill(null);
   const flagged = [];
-  for (const stop of unmapped) {
+  const pinnedLocated = new Set();
+  pending.forEach((stop, idx) => {
+    if (hasCoords(stop)) return;
     stop.needsPin = true;
     stop.geocodeQuality = stop.geocodeQuality || 'failed';
+    slots[idx] = stop;
     flagged.push(stop);
-    const key = streetKey(stop.address);
-    const name = streetNameOnly(stop.address);
-    const zip = zipOf(stop.address);
-    let insertAt = -1;
-    for (let i = 0; i < placed.length; i++) {
-      if (streetKey(placed[i].address) === key || (name && streetNameOnly(placed[i].address) === name)) {
-        insertAt = i + 1;
-        const num = houseNum(stop);
-        const other = houseNum(placed[i]);
-        if (num != null && other != null && num < other) insertAt = i;
+  });
+
+  // Keep same-site / same-account mates beside a pinned unlocated stop.
+  pending.forEach((stop, idx) => {
+    if (hasCoords(stop)) return;
+    const mates = optimizedLocated.filter((located) => sameSiteOrAccount(stop, located) && !pinnedLocated.has(located.id));
+    let cursor = idx;
+    for (const mate of mates) {
+      let placed = false;
+      for (const delta of [1, -1, 2, -2]) {
+        const at = cursor + delta;
+        if (at < 0 || at >= slots.length || slots[at]) continue;
+        slots[at] = mate;
+        pinnedLocated.add(mate.id);
+        placed = true;
+        break;
       }
+      if (!placed) break;
     }
-    if (insertAt < 0) {
-      let bestCluster = null;
-      let bestScore = 0;
-      for (const cluster of clusters) {
-        let score = 0;
-        for (const member of cluster.members) {
-          if (streetKey(member.address) === key || (name && streetNameOnly(member.address) === name)) score += 3;
-          else if (name && streetNameOnly(member.address).split(' ')[0] === name.split(' ')[0]) score += 1;
-          else if (zip && zipOf(member.address) === zip) score += 0.25;
-        }
-        if (score > bestScore) { bestScore = score; bestCluster = cluster; }
-      }
-      if (!bestCluster && originalPending.length) {
-        const idx = originalPending.findIndex((s) => s.id === stop.id);
-        const neighbor = [originalPending[idx - 1], originalPending[idx + 1]].find((s) => s && hasCoords(s));
-        if (neighbor) {
-          const placedNeighbor = placed.find((s) => s.id === neighbor.id);
-          if (placedNeighbor) bestCluster = clusters.find((c) => c.id === placedNeighbor.clusterId) || { id: placedNeighbor.clusterId };
-        }
-      }
-      if (bestCluster) {
-        const lastIdx = placed.map((s) => s.clusterId).lastIndexOf(bestCluster.id);
-        insertAt = lastIdx >= 0 ? lastIdx + 1 : placed.length;
-        stop.clusterId = bestCluster.id;
-      }
-    } else {
-      stop.clusterId = placed[Math.max(0, insertAt - 1)] && placed[Math.max(0, insertAt - 1)].clusterId;
-    }
-    if (insertAt < 0 || (insertAt === placed.length && placed.length)) {
-      // Never append after the sweep: park the stop inside the nearest non-plant cluster run.
-      const fallback = clusters.find((c) => !c.plant) || clusters[0];
-      if (fallback) {
-        const lastIdx = placed.map((s) => s.clusterId).lastIndexOf(fallback.id);
-        insertAt = lastIdx >= 0 ? lastIdx + 1 : 0;
-        if (insertAt === placed.length && lastIdx >= 0) insertAt = lastIdx;
-        stop.clusterId = fallback.id;
-      } else {
-        insertAt = 0;
-      }
-    }
-    placed.splice(insertAt, 0, stop);
+  });
+
+  const remaining = optimizedLocated.filter((stop) => !pinnedLocated.has(stop.id));
+  let ri = 0;
+  for (let i = 0; i < slots.length; i++) {
+    if (!slots[i]) slots[i] = remaining[ri++];
   }
-  return { stops: placed, flagged };
+  return { stops: slots.filter(Boolean), flagged };
 }
 
 function buildIndex(points) {
@@ -1120,21 +1110,36 @@ export function planPendingRoute(pendingStops, start, end, opts = {}) {
 
   ordered = constrainedImprove(ordered, start, end, (a, b) => durationBetween(a, b, durationMatrix, distanceMatrix, indexOf, pairDuration, pairDistance));
 
-  const placed = placeUnmappedStops(ordered, unmapped, clusters, pending);
-  const repaired = repairTimeWindows(placed.stops, start, (a, b) => durationBetween(a, b, durationMatrix, distanceMatrix, indexOf, pairDuration, pairDistance), opts, params);
-
-  let distanceMeters = 0;
-  let prev = start;
-  for (const stop of repaired.stops) {
-    if (hasCoords(prev) && hasCoords(stop)) distanceMeters += metersBetween(prev, stop, distanceMatrix, indexOf, pairDistance);
-    if (hasCoords(stop)) prev = stop;
+  const durationFn = (a, b) => durationBetween(a, b, durationMatrix, distanceMatrix, indexOf, pairDuration, pairDistance);
+  const listedLocatedDistance = locatedSequenceDistance(pending, start, end, distanceMatrix, indexOf, pairDistance);
+  let candidate = ordered;
+  let flagged = [];
+  if (unmapped.length) {
+    const filled = fillUnlocatedListedSlots(pending, ordered);
+    candidate = filled.stops;
+    flagged = filled.flagged;
   }
-  if (hasCoords(prev) && hasCoords(end)) distanceMeters += metersBetween(prev, end, distanceMatrix, indexOf, pairDistance);
+  const candidateDistance = locatedSequenceDistance(candidate, start, end, distanceMatrix, indexOf, pairDistance);
+  const keptListedOrder = unmapped.length > 0 && !(candidateDistance < listedLocatedDistance);
+  const baseOrder = keptListedOrder ? pending.map((s) => {
+    if (!hasCoords(s)) {
+      s.needsPin = true;
+      s.geocodeQuality = s.geocodeQuality || 'failed';
+    }
+    return s;
+  }) : candidate;
+  const repaired = repairTimeWindows(baseOrder, start, durationFn, opts, params);
 
-  const warnings = repaired.warnings.concat(placed.flagged.length ? ['pin'] : []);
+  const distanceMeters = locatedSequenceDistance(repaired.stops, start, end, distanceMatrix, indexOf, pairDistance);
+
+  const warnings = repaired.warnings.concat(flagged.length || unmapped.length ? ['pin'] : []);
+  const mode = keptListedOrder
+    ? 'unchanged'
+    : ((opts.distanceMatrix || opts.pairDistance) ? 'osrm' : 'coords');
   return {
     stops: repaired.stops,
-    mode: (opts.distanceMatrix || opts.pairDistance) ? 'osrm' : 'coords',
+    mode,
+    keptListedOrder,
     streetGrouping: false,
     mappedCount: mapped.length,
     unmappedCount: unmapped.length,
@@ -1206,6 +1211,7 @@ export function optimizePendingStops(stops, start = null, end = null, opts = {})
     stops: finished.concat(planned.stops),
     mode: planned.mode,
     streetGrouping: !!planned.streetGrouping,
+    keptListedOrder: !!planned.keptListedOrder,
     mappedCount,
     unmappedCount,
     unlocatedCount: planned.unlocatedCount != null ? planned.unlocatedCount : unmappedCount,
@@ -1420,8 +1426,9 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
       });
       return {
         stops: finished.concat(planned.stops),
-        mode: planned.streetGrouping ? 'street' : 'osrm',
+        mode: planned.streetGrouping ? 'street' : planned.mode,
         streetGrouping: !!planned.streetGrouping,
+        keptListedOrder: !!planned.keptListedOrder,
         durationSec: null,
         distanceMeters: planned.distanceMeters,
         geocodedCount,
@@ -1462,8 +1469,9 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
       });
       return {
         stops: finished.concat(planned.stops),
-        mode: planned.streetGrouping ? 'street' : 'osrm',
+        mode: planned.streetGrouping ? 'street' : planned.mode,
         streetGrouping: !!planned.streetGrouping,
+        keptListedOrder: !!planned.keptListedOrder,
         durationSec: null,
         distanceMeters: planned.distanceMeters,
         geocodedCount,
