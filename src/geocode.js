@@ -310,6 +310,23 @@ export function streetNameOnly(address) {
   return parseAddressParts(address).name.toLowerCase();
 }
 
+/** Direction + street + city. Used for outlier mates, not for grouping. */
+export function streetIdentity(address) {
+  const parsed = parseAddressParts(address);
+  const suffix = parsed.suffix || KNOWN_SUFFIX[parsed.name] || '';
+  return [parsed.direction, parsed.name, suffix, parsed.postDirection, parsed.city]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+}
+
+export function sameStreetMates(addressA, addressB) {
+  const cityA = parseAddressParts(addressA).city;
+  const cityB = parseAddressParts(addressB).city;
+  if (cityA && cityB) return streetIdentity(addressA) === streetIdentity(addressB);
+  return streetNameOnly(addressA) === streetNameOnly(addressB);
+}
+
 /** Build a geocoder payload from a stop. Only address parts are copied. */
 export function addressOnlyPayload(stopOrAddress, siblingStops = []) {
   const address = typeof stopOrAddress === 'string'

@@ -25,7 +25,9 @@ import {
   geocodeThrottleStamps,
   parseAddressParts,
   streetKey,
-  streetNameOnly
+  streetNameOnly,
+  streetIdentity,
+  sameStreetMates
 } from '../src/geocode.js';
 import { ROUTE_PARAMS } from '../src/routeParams.js';
 import {
@@ -1046,6 +1048,133 @@ await check('3 of 27 located: close-at-3 lands before 15:00 or is warned', () =>
   assert.equal(result.streetGrouping, true);
   assert.equal(result.unlocatedCount, 24);
   assertCloseStopCovered(result);
+});
+
+function townPairStops(order) {
+  const sample = kmToLatLng(0, 0);
+  const other = kmToLatLng(2.2, 0);
+  const rows = {
+    sample: { id: 'oak-sample', status: 'pending', address: '10 OAK ST SAMPLETOWN, ZZ 00000', notes: '', expect: sample },
+    other: { id: 'oak-other', status: 'pending', address: '20 OAK ST OTHERVILLE, ZZ 00000', notes: '', expect: other }
+  };
+  return order.map((id) => ({ ...rows[id] }));
+}
+
+async function geocodeTownPair(order) {
+  resetGeocodeThrottles();
+  const sample = kmToLatLng(0, 0);
+  const other = kmToLatLng(2.2, 0);
+  const fetchImpl = async (url) => {
+    const text = decodeURIComponent(String(url).replace(/\+/g, ' ')).toUpperCase();
+    if (!text.includes('NOMINATIM')) return jsonResponse([]);
+    const hit = text.includes('OTHERVILLE') ? other : sample;
+    const city = text.includes('OTHERVILLE') ? 'Otherville' : 'Sampletown';
+    return jsonResponse([{
+      lat: String(hit.lat),
+      lon: String(hit.lng),
+      class: 'place',
+      type: 'house',
+      address: { house_number: '10', city, postcode: '00000' }
+    }]);
+  };
+  const stops = townPairStops(order).map((s) => {
+    const next = { ...s };
+    delete next.expect;
+    return next;
+  });
+  return optimizeRoadRoute(stops, { ...DEPOT, ...sample }, { ...DEPOT, ...sample }, {
+    fetchImpl,
+    pairDistance,
+    pairDuration,
+    rateLimitMs: 0,
+    routeStartMinutes: 9 * 60 + 30,
+    weekday: 2
+  });
+}
+
+await check('same street name in two towns 2.2 km apart keeps both geocodes in either order', async () => {
+  assert.equal(streetKey('10 OAK ST SAMPLETOWN, ZZ 00000'), streetKey('20 OAK ST OTHERVILLE, ZZ 00000'));
+  assert.notEqual(streetIdentity('10 OAK ST SAMPLETOWN, ZZ 00000'), streetIdentity('20 OAK ST OTHERVILLE, ZZ 00000'));
+  assert.equal(sameStreetMates('10 OAK ST SAMPLETOWN, ZZ 00000', '20 OAK ST OTHERVILLE, ZZ 00000'), false);
+  assert.equal(sameStreetMates('10 OAK ST', '20 OAK ST SAMPLETOWN, ZZ 00000'), true);
+  const gap = haversineMeters(kmToLatLng(0, 0), kmToLatLng(2.2, 0));
+  assert.equal(gap > 1500, true);
+  assert.equal(gap < 2500, true);
+
+  for (const order of [['sample', 'other'], ['other', 'sample']]) {
+    const result = await geocodeTownPair(order);
+    const sampleStop = result.stops.find((s) => s.id === 'oak-sample');
+    const otherStop = result.stops.find((s) => s.id === 'oak-other');
+    assert.equal(Number.isFinite(sampleStop.lat) && Number.isFinite(sampleStop.lng), true);
+    assert.equal(Number.isFinite(otherStop.lat) && Number.isFinite(otherStop.lng), true);
+    assert.equal(sampleStop.needsPin === true, false);
+    assert.equal(otherStop.needsPin === true, false);
+    assert.equal(haversineMeters(sampleStop, kmToLatLng(0, 0)) < 50, true);
+    assert.equal(haversineMeters(otherStop, kmToLatLng(2.2, 0)) < 50, true);
+  }
+});
+
+await check('same-town 5 km street outlier is still rejected in either order', async () => {
+  const home = kmToLatLng(0, 0);
+  const mateB = kmToLatLng(0.05, 0);
+  const far = kmToLatLng(5, 0);
+  assert.equal(haversineMeters(home, far) > 1500, true);
+
+  async function run(order) {
+    resetGeocodeThrottles();
+    const fetchImpl = async (url) => {
+      if (!String(url).includes('nominatim')) return jsonResponse([]);
+      return jsonResponse([{
+        lat: String(far.lat),
+        lon: String(far.lng),
+        class: 'place',
+        type: 'house',
+        address: { house_number: '30', city: 'Sampletown', postcode: '00000' }
+      }]);
+    };
+    const rows = {
+      mateA: { id: 'mate-a', status: 'pending', address: '10 OAK ST SAMPLETOWN, ZZ 00000', notes: '', ...home },
+      outlier: { id: 'outlier', status: 'pending', address: '30 OAK ST SAMPLETOWN, ZZ 00000', notes: '' },
+      mateB: { id: 'mate-b', status: 'pending', address: '20 OAK ST SAMPLETOWN, ZZ 00000', notes: '', ...mateB }
+    };
+    return optimizeRoadRoute(order.map((id) => ({ ...rows[id] })), { ...DEPOT, ...home }, { ...DEPOT, ...home }, {
+      fetchImpl,
+      pairDistance,
+      pairDuration,
+      rateLimitMs: 0
+    });
+  }
+
+  for (const order of [['mateA', 'outlier', 'mateB'], ['mateB', 'outlier', 'mateA']]) {
+    const result = await run(order);
+    const outlier = result.stops.find((s) => s.id === 'outlier');
+    const keptFar = Number.isFinite(outlier.lat) && haversineMeters(outlier, far) < 50;
+    assert.equal(keptFar, false);
+    assert.equal(outlier.needsPin, true);
+    assert.equal(result.stops.find((s) => s.id === 'mate-a').needsPin === true, false);
+    assert.equal(result.stops.find((s) => s.id === 'mate-b').needsPin === true, false);
+  }
+});
+
+await check('street-grouping drive estimate honors params.unlocatedLegDriveMinutes', () => {
+  const stops = [
+    { id: 'p1', status: 'pending', address: '10 PINE RD SAMPLETOWN, ZZ 00000', notes: '' },
+    { id: 'p2', status: 'pending', address: '20 CEDAR RD SAMPLETOWN, ZZ 00000', notes: '' },
+    { id: 'p3', status: 'pending', address: '30 OAK ST SAMPLETOWN, ZZ 00000', notes: '' }
+  ];
+  const short = planPendingRoute(stops, DEPOT, DEPOT, {
+    routeStartMinutes: 9 * 60,
+    weekday: 2,
+    params: { unlocatedLegDriveMinutes: 1 }
+  });
+  const long = planPendingRoute(stops, DEPOT, DEPOT, {
+    routeStartMinutes: 9 * 60,
+    weekday: 2,
+    params: { unlocatedLegDriveMinutes: 20 }
+  });
+  assert.equal(short.streetGrouping, true);
+  assert.equal(long.arrivals[2] > short.arrivals[2], true);
+  assert.equal(long.arrivals[2] - short.arrivals[2] >= 30, true);
 });
 
 await check('street grouping status copy stays pending approval and names the locate counts', async () => {

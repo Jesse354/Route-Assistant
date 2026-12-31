@@ -8,6 +8,7 @@ import {
   parseAddressParts,
   streetKey,
   streetNameOnly,
+  sameStreetMates,
   geocodeAddress,
   rejectStreetOutlier,
   haversineMeters
@@ -785,7 +786,10 @@ function estimateArrivals(stops, start, durationFn, startMinutes, serviceMinutes
   let prev = start;
   return stops.map((stop) => {
     if (prev && hasCoords(prev) && hasCoords(stop)) t += durationFn(prev, stop) / 60;
-    else if (prev && unlocatedLegMinutes > 0) t += unlocatedLegMinutes;
+    else if (prev && unlocatedLegMinutes > 0) {
+      const sec = durationFn(prev, stop);
+      t += Number.isFinite(sec) && sec > 0 ? sec / 60 : unlocatedLegMinutes;
+    }
     const arrival = t;
     t += serviceMinutes;
     prev = (hasCoords(stop) || unlocatedLegMinutes > 0) ? stop : prev;
@@ -1028,9 +1032,11 @@ function moveCloseWindowStopsEarlier(stops, weekday) {
   return withClose.concat(rest);
 }
 
-function fallbackDurationFn(a, b) {
-  if (hasCoords(a) && hasCoords(b)) return haversineMeters(a, b) / 12;
-  return (ROUTE_PARAMS.unlocatedLegDriveMinutes || 0) * 60;
+function fallbackDurationFn(params = ROUTE_PARAMS) {
+  return (a, b) => {
+    if (hasCoords(a) && hasCoords(b)) return haversineMeters(a, b) / 12;
+    return (Number(params.unlocatedLegDriveMinutes) || 0) * 60;
+  };
 }
 
 function planStreetGroupingFallback(pending, start, opts, params) {
@@ -1041,7 +1047,7 @@ function planStreetGroupingFallback(pending, start, opts, params) {
   assignStreetFallbackIds(ordered);
   const weekday = weekdayFromDate(opts.weekday != null ? opts.weekday : opts.routeDate);
   ordered = moveCloseWindowStopsEarlier(ordered, weekday);
-  const repaired = repairTimeWindows(ordered, start, fallbackDurationFn, { ...opts, estimateUnlocatedLegs: true }, params);
+  const repaired = repairTimeWindows(ordered, start, fallbackDurationFn(params), { ...opts, estimateUnlocatedLegs: true }, params);
   return {
     stops: repaired.stops,
     mode: 'street',
@@ -1371,7 +1377,7 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
       backoffMs: rateLimitMs > 0 ? ROUTE_PARAMS.geocodeBackoffMs : 0
     });
     if (hit && hasCoords(hit) && !hit.rejected) {
-      const streetMates = siblings.filter((s) => s !== obj && hasCoords(s) && streetNameOnly(s.address) === streetNameOnly(obj.address));
+      const streetMates = siblings.filter((s) => s !== obj && hasCoords(s) && sameStreetMates(s.address, obj.address));
       const checked = rejectStreetOutlier(hit, streetMates);
       if (checked.rejected) {
         applyHitToStop(obj, checked);
@@ -1491,4 +1497,4 @@ export function orderedRouteDistanceMeters(stops, start = null, end = null, dist
 }
 
 export { ROUTE_PARAMS, routeParams };
-export { geocodeAddress, normalizeAddressForGeocode, addressOnlyPayload, geocodePointAddressProvider } from './geocode.js';
+export { geocodeAddress, normalizeAddressForGeocode, addressOnlyPayload, geocodePointAddressProvider, streetIdentity, sameStreetMates } from './geocode.js';
