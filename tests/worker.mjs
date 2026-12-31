@@ -1149,6 +1149,27 @@ await check('Census direction and suffix mismatches stay approximate', async () 
       '203.0.113.55'
     );
     assert.equal(spelled.quality, 'exact');
+
+    const censusOnlyDirection = await classify(
+      '1600 PENNSYLVANIA AVE',
+      censusLiveMatch({
+        matchedAddress: '1600 PENNSYLVANIA AVE NW, SAMPLETOWN, ZZ, 00000',
+        streetName: 'PENNSYLVANIA',
+        preDirection: '',
+        suffixDirection: 'NW',
+        suffixType: 'AVE',
+        fromAddress: '1600'
+      }),
+      '203.0.113.56'
+    );
+    assert.equal(censusOnlyDirection.quality, 'approximate');
+
+    const neitherDirection = await classify(
+      '100 SYNTHETIC ST',
+      censusLiveMatch({ preDirection: '', suffixDirection: '' }),
+      '203.0.113.57'
+    );
+    assert.equal(neitherDirection.quality, 'exact');
   } finally {
     globalThis.fetch = original;
   }

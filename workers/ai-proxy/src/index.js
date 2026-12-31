@@ -245,12 +245,12 @@ function censusParseRequestStreet(street) {
 }
 
 function censusDirectionAgrees(requestDirection, match) {
-  if (!requestDirection) return true;
   const comps = match && match.addressComponents && typeof match.addressComponents === 'object'
     ? match.addressComponents
     : {};
   const pre = censusNormalizeDirection(comps.preDirection);
   const suf = censusNormalizeDirection(comps.suffixDirection);
+  if (!requestDirection) return !pre && !suf;
   return pre === requestDirection || suf === requestDirection;
 }
 
