@@ -980,6 +980,79 @@ function durationFromDistance(distanceMatrix) {
   return distanceMatrix.map((row) => row.map((m) => (Number.isFinite(m) ? m / 12 : 1e7)));
 }
 
+/**
+ * "Most" unlocated: unlocated pending stops are a strict majority
+ * (unlocated * 2 > pending). Half located is not most. Fewer than 2 located
+ * stops also cannot run distance ordering, so that case uses street grouping too.
+ */
+export function isMostStopsUnlocated(unlocatedCount, pendingCount) {
+  const total = Number(pendingCount) || 0;
+  const missing = Number(unlocatedCount) || 0;
+  if (total <= 0) return false;
+  return missing * 2 > total;
+}
+
+export function shouldUseStreetGrouping(mappedCount, pendingCount) {
+  const mapped = Number(mappedCount) || 0;
+  const total = Number(pendingCount) || 0;
+  const unlocated = Math.max(0, total - mapped);
+  return mapped < 2 || isMostStopsUnlocated(unlocated, total);
+}
+
+function assignStreetFallbackIds(stops) {
+  stops.forEach((stop, idx) => {
+    const key = streetKey(stop.address) || streetNameOnly(stop.address) || ('stop-' + idx);
+    stop.clusterId = 'street-' + key;
+    stop.siteId = 'site-' + (stop.id || idx);
+  });
+  return stops;
+}
+
+function moveCloseWindowStopsEarlier(stops, weekday) {
+  const withClose = [];
+  const rest = [];
+  for (const stop of stops) {
+    const win = parseStopTimeWindows(stop, weekday);
+    if (win.closeMinutes != null) withClose.push(stop);
+    else rest.push(stop);
+  }
+  withClose.sort((a, b) => {
+    const ca = parseStopTimeWindows(a, weekday).closeMinutes;
+    const cb = parseStopTimeWindows(b, weekday).closeMinutes;
+    return ca - cb;
+  });
+  return withClose.concat(rest);
+}
+
+function fallbackDurationFn(a, b) {
+  if (hasCoords(a) && hasCoords(b)) return haversineMeters(a, b) / 12;
+  return 0;
+}
+
+function planStreetGroupingFallback(pending, start, opts, params) {
+  const mapped = pending.filter(hasCoords);
+  const unmapped = pending.filter((s) => !hasCoords(s));
+  let ordered = clusterByStreet(pending);
+  ordered.forEach((s) => { if (!hasCoords(s)) s.needsPin = true; });
+  assignStreetFallbackIds(ordered);
+  const weekday = weekdayFromDate(opts.weekday != null ? opts.weekday : opts.routeDate);
+  if (mapped.length < 2) ordered = moveCloseWindowStopsEarlier(ordered, weekday);
+  const repaired = repairTimeWindows(ordered, start, fallbackDurationFn, opts, params);
+  return {
+    stops: repaired.stops,
+    mode: 'street',
+    streetGrouping: true,
+    mappedCount: mapped.length,
+    unmappedCount: unmapped.length,
+    unlocatedCount: unmapped.length,
+    pendingCount: pending.length,
+    warnings: repaired.warnings.concat(unmapped.length ? ['pin'] : []),
+    clusters: [],
+    distanceMeters: null,
+    arrivals: repaired.arrivals
+  };
+}
+
 export function planPendingRoute(pendingStops, start, end, opts = {}) {
   const params = routeParams(opts.params);
   const pending = dedupeStops(pendingStops.map(cloneStop));
@@ -991,16 +1064,8 @@ export function planPendingRoute(pendingStops, start, end, opts = {}) {
 
   const mapped = pending.filter(hasCoords);
   const unmapped = pending.filter((s) => !hasCoords(s));
-  if (mapped.length < 2) {
-    const ordered = clusterByStreet(pending);
-    ordered.forEach((s) => { if (!hasCoords(s)) s.needsPin = true; });
-    return {
-      stops: ordered,
-      mode: mapped.length ? 'coords' : 'street',
-      warnings: unmapped.length ? ['pin'] : [],
-      clusters: [],
-      distanceMeters: null
-    };
+  if (shouldUseStreetGrouping(mapped.length, pending.length)) {
+    return planStreetGroupingFallback(pending, start, opts, params);
   }
 
   const points = [];
@@ -1060,6 +1125,11 @@ export function planPendingRoute(pendingStops, start, end, opts = {}) {
   return {
     stops: repaired.stops,
     mode: (opts.distanceMatrix || opts.pairDistance) ? 'osrm' : 'coords',
+    streetGrouping: false,
+    mappedCount: mapped.length,
+    unmappedCount: unmapped.length,
+    unlocatedCount: unmapped.length,
+    pendingCount: pending.length,
     warnings,
     clusters: clusterOrder,
     clusterRuns: clusterRuns(repaired.stops),
@@ -1115,7 +1185,7 @@ export function optimizePendingStops(stops, start = null, end = null, opts = {})
   const finished = stops.filter((s) => s.status !== 'pending');
   const pending = stops.filter((s) => s.status === 'pending');
   if (pending.length <= 1) {
-    return { stops: stops.slice(), mode: 'unchanged', mappedCount: pending.filter(hasCoords).length, unmappedCount: pending.filter((s) => !hasCoords(s)).length, warnings: [] };
+    return { stops: stops.slice(), mode: 'unchanged', mappedCount: pending.filter(hasCoords).length, unmappedCount: pending.filter((s) => !hasCoords(s)).length, unlocatedCount: pending.filter((s) => !hasCoords(s)).length, pendingCount: pending.length, streetGrouping: false, warnings: [] };
   }
   const effectiveStart = resolveStart(finished, start, opts.currentGps);
   const effectiveEnd = hasCoords(end) ? end : (end || start);
@@ -1125,8 +1195,11 @@ export function optimizePendingStops(stops, start = null, end = null, opts = {})
   return {
     stops: finished.concat(planned.stops),
     mode: planned.mode,
+    streetGrouping: !!planned.streetGrouping,
     mappedCount,
     unmappedCount,
+    unlocatedCount: planned.unlocatedCount != null ? planned.unlocatedCount : unmappedCount,
+    pendingCount: planned.pendingCount != null ? planned.pendingCount : pending.length,
     warnings: planned.warnings,
     distanceMeters: planned.distanceMeters,
     clusters: planned.clusters,
@@ -1326,7 +1399,7 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
   }
 
   const mapped = pending.filter(hasCoords);
-  if (mapped.length >= 2 && mapped.length <= 95) {
+  if (!shouldUseStreetGrouping(mapped.length, pending.length) && mapped.length <= 95) {
     if (onProgress) onProgress({ stage: 'routing', current: mapped.length, total: mapped.length });
     let table = null;
     if (pairDistance) {
@@ -1337,11 +1410,14 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
       });
       return {
         stops: finished.concat(planned.stops),
-        mode: 'osrm',
+        mode: planned.streetGrouping ? 'street' : 'osrm',
+        streetGrouping: !!planned.streetGrouping,
         durationSec: null,
         distanceMeters: planned.distanceMeters,
         geocodedCount,
         unmappedCount: planned.stops.filter((s) => !hasCoords(s) || s.needsPin).length,
+        unlocatedCount: planned.unlocatedCount,
+        pendingCount: planned.pendingCount,
         warnings: planned.warnings,
         arrivals: planned.arrivals
       };
@@ -1376,11 +1452,14 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
       });
       return {
         stops: finished.concat(planned.stops),
-        mode: 'osrm',
+        mode: planned.streetGrouping ? 'street' : 'osrm',
+        streetGrouping: !!planned.streetGrouping,
         durationSec: null,
         distanceMeters: planned.distanceMeters,
         geocodedCount,
         unmappedCount: planned.stops.filter((s) => !hasCoords(s) || s.needsPin).length,
+        unlocatedCount: planned.unlocatedCount,
+        pendingCount: planned.pendingCount,
         warnings: planned.warnings,
         arrivals: planned.arrivals
       };

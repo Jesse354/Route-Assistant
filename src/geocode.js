@@ -33,9 +33,22 @@ function collapse(text) {
   return String(text || '').toUpperCase().replace(/[.,]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+function trailingStateZip(text) {
+  const m = String(text || '').trim().match(/^(.*?)(?:[,\s]+)?\b([A-Z]{2})\s+(\d{5}(?:-\d{4})?)\s*$/i);
+  if (!m) return null;
+  const state = m[2].toUpperCase();
+  // Street suffixes such as ST/RD are not states when they sit at the end.
+  if (SUFFIX_VALUES.has(state) || SUFFIX[state.toLowerCase()]) return null;
+  return { head: m[1].trim(), state, zip: m[3].slice(0, 5) };
+}
+
 function extractCityStateZip(raw) {
   const text = String(raw || '');
   const bracket = text.match(/\[([^\]]+)\]/);
+  if (!bracket && !text.includes(',')) {
+    const trailing = trailingStateZip(text);
+    if (trailing) return { city: '', state: trailing.state, zip: trailing.zip };
+  }
   const tail = bracket ? bracket[1] : (text.includes(',') ? text.slice(text.indexOf(',') + 1) : '');
   const zipMatch = (tail || text).match(/\b(\d{5})(?:-\d{4})?\b/);
   const zip = zipMatch ? zipMatch[1] : '';
@@ -46,6 +59,140 @@ function extractCityStateZip(raw) {
     city = collapse(tail.replace(/\b[A-Z]{2}\b/i, ' ').replace(/\b\d{5}(?:-\d{4})?\b/, ''));
   }
   return { city, state, zip };
+}
+
+function isSuffixToken(token) {
+  const upper = String(token || '').toUpperCase();
+  return !!(SUFFIX[upper.toLowerCase()] || SUFFIX_VALUES.has(upper));
+}
+
+function isUnitWord(token) {
+  return /^(?:APT|APARTMENT|STE|SUITE|UNIT|BLDG|BUILDING|FL|FLOOR|#)$/.test(String(token || '').toUpperCase());
+}
+
+function isRouteNumber(token) {
+  return /^\d+[A-Z]?$/.test(String(token || '').toUpperCase());
+}
+
+function looksLikeCityToken(token) {
+  const upper = String(token || '').toUpperCase();
+  if (!upper) return false;
+  if (isSuffixToken(upper) || DIRECTIONS.has(upper) || isUnitWord(upper) || isRouteNumber(upper)) return false;
+  if (/^\d{5}(?:-\d{4})?$/.test(upper)) return false;
+  return /[A-Z]/.test(upper);
+}
+
+function consumeHighwayTail(tokens, start) {
+  let i = start;
+  if (i < tokens.length && isRouteNumber(tokens[i])) i += 1;
+  else if (
+    i < tokens.length &&
+    tokens[i].length <= 3 &&
+    looksLikeCityToken(tokens[i]) === false &&
+    i + 1 < tokens.length &&
+    DIRECTIONS.has(tokens[i + 1])
+  ) {
+    i += 1;
+  } else if (
+    i < tokens.length &&
+    /^[A-Z0-9]{1,3}$/.test(tokens[i]) &&
+    i + 1 < tokens.length &&
+    (DIRECTIONS.has(tokens[i + 1]) || isRouteNumber(tokens[i + 1]))
+  ) {
+    i += 1;
+  }
+  if (i < tokens.length && DIRECTIONS.has(tokens[i])) i += 1;
+  return i;
+}
+
+function consumeUnits(tokens, start) {
+  let i = start;
+  while (i < tokens.length && isUnitWord(tokens[i])) {
+    i += 1;
+    if (i < tokens.length && !isUnitWord(tokens[i]) && (!looksLikeCityToken(tokens[i]) || /\d/.test(tokens[i]))) {
+      i += 1;
+    }
+  }
+  return i;
+}
+
+function cityTokensAfter(tokens, start) {
+  const i = consumeUnits(tokens, start);
+  const city = tokens.slice(i);
+  if (!city.length) return [];
+  if (city.every((tok) => isUnitWord(tok) || isRouteNumber(tok) || DIRECTIONS.has(tok) || isSuffixToken(tok))) return [];
+  if (!city.some(looksLikeCityToken)) return [];
+  return city;
+}
+
+/**
+ * When the comma tail is only state + ZIP, peel the glued-on town from the
+ * street line. Split after the last street suffix so SAMPLETOWN HWY keeps the
+ * town-named street and drops only the trailing city. No town gazetteer.
+ */
+function peelTownFromStreetLine(streetLine) {
+  const collapsed = collapse(streetLine);
+  if (!collapsed) return { street: '', city: '' };
+  const tokens = collapsed.split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) return { street: collapsed, city: '' };
+
+  const po = collapsed.match(/^(?:P O BOX|PO BOX|POST OFFICE BOX)\s+(\d+[A-Z]?)\s+(.+)$/);
+  if (po && po[2] && po[2].split(/\s+/).some(looksLikeCityToken)) {
+    return { street: 'PO BOX ' + po[1], city: po[2] };
+  }
+
+  let houseOffset = 0;
+  if (/^\d+$/.test(tokens[0])) houseOffset = 1;
+  if (houseOffset < tokens.length && DIRECTIONS.has(tokens[houseOffset])) houseOffset += 1;
+
+  for (let i = tokens.length - 1; i >= houseOffset; i--) {
+    if (!isSuffixToken(tokens[i])) continue;
+    let after = i + 1;
+    const suf = SUFFIX[tokens[i].toLowerCase()] || tokens[i];
+    if (suf === 'HWY') after = consumeHighwayTail(tokens, after);
+    else if (
+      after < tokens.length &&
+      /^(?:N|S|E|W|NE|NW|SE|SW)$/.test(tokens[after]) &&
+      after + 1 < tokens.length
+    ) {
+      // Abbreviated trailing direction stays on the street: OAK ST W SAMPLETOWN.
+      // Full words such as NORTH start a multi-word town: BLVD NORTH SAMPLETOWN.
+      after += 1;
+    }
+    const city = cityTokensAfter(tokens, after);
+    if (city.length) {
+      const streetTokens = tokens.slice(0, tokens.length - city.length);
+      return { street: streetTokens.join(' '), city: city.join(' ') };
+    }
+  }
+
+  const nameTok = tokens[houseOffset] || '';
+  if (KNOWN_SUFFIX[nameTok] && houseOffset + 1 < tokens.length) {
+    const city = cityTokensAfter(tokens, houseOffset + 1);
+    if (city.length) {
+      return { street: tokens.slice(0, tokens.length - city.length).join(' '), city: city.join(' ') };
+    }
+  }
+
+  // Suffix-less fallback: last token as the town when a house number and state/ZIP
+  // are present. Multi-word suffix-less towns keep only the last word as city.
+  if (/^\d+$/.test(tokens[0]) && tokens.length >= 3) {
+    const last = tokens[tokens.length - 1];
+    if (looksLikeCityToken(last)) {
+      return { street: tokens.slice(0, -1).join(' '), city: last };
+    }
+  }
+
+  return { street: collapsed, city: '' };
+}
+
+function streetLineForParse(raw) {
+  const text = String(raw || '').replace(/\[[^\]]*\]/g, '').trim();
+  if (text.includes(',')) return text.split(',')[0].trim();
+  return text
+    .replace(/\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?\s*$/i, '')
+    .replace(/\s+\d{5}(?:-\d{4})?\s*$/i, '')
+    .trim();
 }
 
 function stripUnits(streetLine) {
@@ -92,10 +239,26 @@ export function inferStreetSuffix(name, suffix, siblingStops = []) {
 
 export function parseAddressParts(address) {
   const raw = String(address || '');
-  const streetRaw = raw.split(',')[0].replace(/\[[^\]]*\]/g, '').trim();
+  let streetRaw = raw.split(',')[0].replace(/\[[^\]]*\]/g, '').trim();
   const loc = extractCityStateZip(raw);
+  let peeledCity = '';
+  let peeledStreet = '';
+  // Comma-separated city stays on the existing path. Peel only when the city
+  // was glued to the street (no comma before the town).
+  if (!loc.city && (loc.state || loc.zip)) {
+    const line = streetLineForParse(raw);
+    const peeled = peelTownFromStreetLine(line);
+    if (peeled.city) {
+      peeledCity = peeled.city;
+      peeledStreet = peeled.street;
+      streetRaw = peeled.street;
+    } else if (!raw.includes(',')) {
+      streetRaw = line;
+    }
+  }
   const split = splitHouseAndStreet(streetRaw);
-  return { ...split, ...loc, raw };
+  if (peeledStreet) split.streetLine = collapse(peeledStreet);
+  return { ...split, ...loc, city: peeledCity || loc.city, raw };
 }
 
 export function normalizeAddressForGeocode(address, siblingStops = []) {

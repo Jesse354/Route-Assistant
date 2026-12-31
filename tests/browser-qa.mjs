@@ -2594,6 +2594,63 @@ try {
     const errors = [];
     const fails = [];
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const p = await ctx.newPage();
+    attachPageGuards(p, errors, fails);
+    await p.goto(base, { waitUntil: 'networkidle' });
+    await p.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
+    await p.evaluate(async () => {
+      const { Store, todayKey } = await import('./src/store.js');
+      const date = todayKey();
+      Store.update((st) => {
+        st.days[date] = {
+          date,
+          stops: [
+            { id: 'qa-u1', stopNumber: 'T1', code: 'T1', customerName: 'Stop A', name: 'Stop A', address: '10 PINE RD SAMPLETOWN, ZZ 00000', notes: '', status: 'pending', lat: null, lng: null, counts: {}, bottleReturns: 0, logNote: '' },
+            { id: 'qa-u2', stopNumber: 'T2', code: 'T2', customerName: 'Stop B', name: 'Stop B', address: '20 CEDAR RD SAMPLETOWN, ZZ 00000', notes: '', status: 'pending', lat: null, lng: null, counts: {}, bottleReturns: 0, logNote: '' },
+            { id: 'qa-u3', stopNumber: 'T3', code: 'T3', customerName: 'Stop C', name: 'Stop C', address: '90 OAK ST OTHERVILLE, ZZ 00000', notes: 'CLOSES AT 3', status: 'pending', lat: null, lng: null, counts: {}, bottleReturns: 0, logNote: '' }
+          ],
+          phase: 'before',
+          phaseTimes: {}
+        };
+      });
+    });
+    await p.reload({ waitUntil: 'networkidle' });
+    await p.waitForSelector('[data-action="optimize"]', { timeout: 15000 });
+    await ctx.setOffline(true);
+    await p.click('[data-action="optimize"]');
+    await p.waitForFunction(() => {
+      const notice = document.querySelector('.notice');
+      return notice && /Couldn.t locate|unchanged|Could not optimize/i.test(notice.textContent || '');
+    }, { timeout: 15000 });
+    const notice = p.locator('.notice[role="status"]');
+    const noticeText = await notice.innerText();
+    const noticeClass = await notice.getAttribute('class');
+    const buttonText = await p.locator('[data-action="optimize"], [data-action="undo-optimize"]').allInnerTexts();
+    const order = await p.locator('.stop').evaluateAll((nodes) => nodes.map((n) => n.getAttribute('data-id') || n.innerText));
+    const firstStop = await p.locator('.stop').first().innerText();
+    record(
+      'ungeocoded route status warns that the order is only grouped by street',
+      /Couldn.t locate 3 of 3 stops/.test(noticeText) &&
+        /only grouped by street, not by distance/.test(noticeText) &&
+        /3 stops need a pin/.test(noticeText) &&
+        /\bwarn\b/.test(noticeClass || '') &&
+        !/Optimized/i.test(noticeText) &&
+        buttonText.every((label) => !/Optimized/i.test(label)),
+      noticeText + ' | class=' + noticeClass + ' | buttons=' + buttonText.join(',')
+    );
+    record(
+      'ungeocoded route still moves a CLOSES AT 3 stop up',
+      /Stop C|T3|90 OAK ST/i.test(firstStop),
+      firstStop.slice(0, 160) + ' | order=' + JSON.stringify(order).slice(0, 180)
+    );
+    record('ungeocoded street-group QA has zero console errors', errors.length === 0, errors.join(' | '));
+    await ctx.close();
+  }
+
+  {
+    const errors = [];
+    const fails = [];
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     await ctx.addInitScript(() => { globalThis.__RA_ACCOUNT_BYPASS__ = false; });
     const p = await ctx.newPage();
     attachPageGuards(p, errors, fails);
