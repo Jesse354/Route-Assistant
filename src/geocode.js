@@ -385,7 +385,30 @@ function cacheStore(cache, key, hit) {
     quality: hit.quality || 'point',
     side: hit.side || null,
     city: hit.city || '',
-    zip: hit.zip || ''
+    zip: hit.zip || '',
+    censusChecked: hit.censusChecked === true
+  };
+}
+
+function isWeakCacheQuality(quality) {
+  const value = String(quality || '').toLowerCase();
+  return value === 'street' || value === 'approximate';
+}
+
+function markCensusChecked(cache, key) {
+  if (!cache || !key || !cache[key] || typeof cache[key] !== 'object') return;
+  cache[key].censusChecked = true;
+}
+
+function cachedHitResult(cached, payload) {
+  return {
+    lat: cached.lat,
+    lng: cached.lng,
+    fromCache: true,
+    quality: cached.quality || 'cache',
+    side: cached.side || null,
+    needsPin: cachedNeedsPin(cached.quality),
+    payload
   };
 }
 
@@ -604,6 +627,18 @@ function parseCensusMatchedLocality(matchedAddress) {
   return { city, state, zip };
 }
 
+function censusLocalityOk(payload, gotCity, gotZip) {
+  const expectedCity = collapse(payload && payload.city);
+  const city = collapse(gotCity);
+  if (expectedCity) {
+    if (!city) return false;
+    return expectedCity === city || expectedCity.includes(city) || city.includes(expectedCity);
+  }
+  if (!payload || !payload.zip) return true;
+  if (!gotZip) return true;
+  return String(payload.zip) === String(gotZip).slice(0, 5);
+}
+
 function classifyCensusWorkerHit(json, payload) {
   if (!json || typeof json !== 'object' || json.match === false) return null;
   const lat = Number(json.lat);
@@ -612,15 +647,17 @@ function classifyCensusWorkerHit(json, payload) {
   const quality = String(json.quality || '').toLowerCase();
   if (quality !== 'exact' && quality !== 'approximate') return null;
   const matchedAddress = String(json.matchedAddress || '');
-  const locality = parseCensusMatchedLocality(matchedAddress);
-  const cityOk = cityMatches(payload.city, payload.zip, locality.city, locality.zip);
+  const fallback = parseCensusMatchedLocality(matchedAddress);
+  const city = String(json.city || fallback.city || '');
+  const zip = String(json.zip || fallback.zip || '');
+  const cityOk = censusLocalityOk(payload, city, zip);
   if (!cityOk) {
     return {
       lat,
       lng,
       quality: 'wrong-city',
-      city: locality.city,
-      zip: locality.zip,
+      city,
+      zip,
       side: null,
       house: quality === 'exact',
       display: matchedAddress
@@ -630,8 +667,8 @@ function classifyCensusWorkerHit(json, payload) {
     lat,
     lng,
     quality,
-    city: locality.city,
-    zip: locality.zip,
+    city,
+    zip,
     side: null,
     house: quality === 'exact',
     display: matchedAddress
@@ -682,8 +719,21 @@ export async function geocodeCensusViaWorker(payload, opts = {}) {
     headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
     retryHttp: false
   }, censusQueue, interval);
-  if (!fetched.ok) return { hit: null, url: CENSUS_WORKER_URL, blocked: !!fetched.retryable, status: fetched.status };
-  return { hit: classifyCensusWorkerHit(fetched.json, payload), url: CENSUS_WORKER_URL };
+  if (!fetched.ok) {
+    return {
+      hit: null,
+      url: CENSUS_WORKER_URL,
+      blocked: !!fetched.retryable,
+      status: fetched.status,
+      definitive: false
+    };
+  }
+  return {
+    hit: classifyCensusWorkerHit(fetched.json, payload),
+    url: CENSUS_WORKER_URL,
+    definitive: true,
+    status: fetched.status
+  };
 }
 
 /**
@@ -724,18 +774,6 @@ export async function geocodeAddress(stopOrAddress, {
   const payload = addressOnlyPayload(stopOrAddress, siblingStops);
   if (!payload.query && !payload.street) return null;
   const cached = cacheLookup(geocodeCache, payload.cacheKey, typeof stopOrAddress === 'string' ? stopOrAddress : stopOrAddress && stopOrAddress.address);
-  if (cached) {
-    return {
-      lat: cached.lat,
-      lng: cached.lng,
-      fromCache: true,
-      quality: cached.quality || 'cache',
-      side: cached.side || null,
-      needsPin: cachedNeedsPin(cached.quality),
-      payload
-    };
-  }
-
   const opts = {
     fetchImpl,
     signal,
@@ -747,6 +785,19 @@ export async function geocodeAddress(stopOrAddress, {
     enableCensus,
     enableCensusWorker
   };
+  if (cached) {
+    const weak = isWeakCacheQuality(cached.quality);
+    if (weak && censusWorkerEnabled(opts) && cached.censusChecked !== true) {
+      const census = await geocodeCensusViaWorker(payload, opts);
+      if (census.hit && census.hit.quality === 'exact' && acceptHit(census.hit)) {
+        cacheStore(geocodeCache, payload.cacheKey, { ...census.hit, censusChecked: true });
+        return { ...census.hit, fromCache: false, provider: 'census', needsPin: false, payload, requestUrl: census.url };
+      }
+      if (census.definitive) cached.censusChecked = true;
+    }
+    return cachedHitResult(cached, payload);
+  }
+
   let streetFallback = null;
 
   const nom = await geocodeNominatimStructured(payload, opts);
@@ -767,7 +818,7 @@ export async function geocodeAddress(stopOrAddress, {
     census = await geocodeCensusAddress(payload, opts);
   }
   if (census.hit && census.hit.quality === 'exact' && acceptHit(census.hit)) {
-    cacheStore(geocodeCache, payload.cacheKey, census.hit);
+    cacheStore(geocodeCache, payload.cacheKey, { ...census.hit, censusChecked: true });
     return { ...census.hit, fromCache: false, provider: 'census', needsPin: false, payload, requestUrl: census.url };
   }
 
@@ -778,7 +829,10 @@ export async function geocodeAddress(stopOrAddress, {
   }
 
   if (allowStreetFallback && streetFallback && hasCoords(streetFallback) && streetFallback.quality !== 'wrong-city') {
-    cacheStore(geocodeCache, payload.cacheKey, streetFallback);
+    cacheStore(geocodeCache, payload.cacheKey, {
+      ...streetFallback,
+      censusChecked: census.definitive === true
+    });
     return { ...streetFallback, fromCache: false, needsPin: true, payload };
   }
   if (
@@ -787,7 +841,7 @@ export async function geocodeAddress(stopOrAddress, {
     hasCoords(census.hit) &&
     census.hit.quality !== 'wrong-city'
   ) {
-    cacheStore(geocodeCache, payload.cacheKey, census.hit);
+    cacheStore(geocodeCache, payload.cacheKey, { ...census.hit, censusChecked: census.definitive === true });
     return { ...census.hit, fromCache: false, provider: 'census', needsPin: true, payload, requestUrl: census.url };
   }
   return { hit: null, quality: 'failed', needsPin: true, payload, requestUrl: (nom && nom.url) || (census && census.url) || '' };

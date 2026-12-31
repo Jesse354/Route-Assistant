@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import worker, { resetMemoryGeocodeRate } from '../workers/ai-proxy/src/index.js';
 import { createMemoryVoiceQuotaNamespace } from '../workers/ai-proxy/src/voiceQuota.js';
-import { GEOCODE_RATE_LIMIT } from '../workers/ai-proxy/src/geocodeRate.js';
+import { GEOCODE_RATE_LIMIT, GEOCODE_RATE_WINDOW_MS, GeocodeRateDO } from '../workers/ai-proxy/src/geocodeRate.js';
 
 const ORIGIN = 'https://jesse354.github.io';
 
@@ -789,6 +789,80 @@ await check('Census route allows the exact GitHub Pages and Capacitor origins', 
   }
 });
 
+await check('Census route rejects an oversized declared Content-Length without reading', async () => {
+  resetMemoryGeocodeRate();
+  const original = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls++;
+    return { ok: true, status: 200, json: async () => ({ result: { addressMatches: [] } }) };
+  };
+  try {
+    const res = await worker.fetch(censusReq({
+      headers: { 'CF-Connecting-IP': '203.0.113.41', 'Content-Length': '2048' }
+    }), {});
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.equal(data.error, 'Request body must be JSON with street, city, state, and zip only.');
+    assert.equal(censusErrorHasAddress(data), false);
+    assert.equal(fetchCalls, 0);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('Census route rejects an oversized body with no or lying Content-Length', async () => {
+  resetMemoryGeocodeRate();
+  const original = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls++;
+    return { ok: true, status: 200, json: async () => ({ result: { addressMatches: [] } }) };
+  };
+  try {
+    const oversized = JSON.stringify({ ...CENSUS_BODY, street: 'S'.repeat(1100) });
+    assert.equal(oversized.length > 1024, true);
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(oversized));
+        controller.close();
+      }
+    });
+    const noLength = new Request('https://route-assistant.example/geocode/census', {
+      method: 'POST',
+      headers: {
+        Origin: ORIGIN,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '203.0.113.42'
+      },
+      body: stream,
+      duplex: 'half'
+    });
+    const noLengthRes = await worker.fetch(noLength, {});
+    assert.equal(noLengthRes.status, 400);
+    assert.equal((await noLengthRes.json()).error, 'Request body must be JSON with street, city, state, and zip only.');
+
+    const lying = new Request('https://route-assistant.example/geocode/census', {
+      method: 'POST',
+      headers: {
+        Origin: ORIGIN,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '203.0.113.43',
+        'Content-Length': '12'
+      },
+      body: oversized
+    });
+    const lyingRes = await worker.fetch(lying, {});
+    assert.equal(lyingRes.status, 400);
+    const lyingBody = await lyingRes.json();
+    assert.equal(lyingBody.error, 'Request body must be JSON with street, city, state, and zip only.');
+    assert.equal(censusErrorHasAddress(lyingBody), false);
+    assert.equal(fetchCalls, 0);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 await check('Census route rejects extra fields, over-long street, and non-JSON with 400', async () => {
   resetMemoryGeocodeRate();
   const extra = await worker.fetch(censusReq({ body: { ...CENSUS_BODY, name: 'Sample Shop' } }), {});
@@ -868,7 +942,40 @@ await check('Census timeout and upstream errors use fixed strings plus upstreamS
   }
 });
 
-await check('Census Worker returns a mocked Exact match and Non_Exact as approximate', async () => {
+function censusLiveMatch({
+  matchedAddress = '100 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000',
+  streetName = 'SYNTHETIC',
+  city = 'SAMPLETOWN',
+  state = 'ZZ',
+  zip = '00000',
+  lat = 20.22,
+  lng = -20.22,
+  matchType = undefined
+} = {}) {
+  const row = {
+    tigerLine: { side: 'L', tigerLineId: '1' },
+    coordinates: { x: lng, y: lat },
+    addressComponents: {
+      zip,
+      streetName,
+      preType: '',
+      city,
+      preDirection: '',
+      suffixDirection: '',
+      fromAddress: '100',
+      state,
+      suffixType: 'ST',
+      toAddress: '198',
+      suffixQualifier: '',
+      preQualifier: ''
+    },
+    matchedAddress
+  };
+  if (matchType) row.matchType = matchType;
+  return row;
+}
+
+await check('Census Worker classifies a live-shaped match without matchType as exact', async () => {
   resetMemoryGeocodeRate();
   const original = globalThis.fetch;
   let sawHost = '';
@@ -881,16 +988,7 @@ await check('Census Worker returns a mocked Exact match and Non_Exact as approxi
     return {
       ok: true,
       status: 200,
-      json: async () => ({
-        result: {
-          addressMatches: [{
-            matchType: 'Exact',
-            matchedAddress: '100 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000',
-            coordinates: { x: -20.22, y: 20.22 },
-            addressComponents: { city: 'SAMPLETOWN', zip: '00000' }
-          }]
-        }
-      })
+      json: async () => ({ result: { addressMatches: [censusLiveMatch()] } })
     };
   };
   try {
@@ -903,26 +1001,64 @@ await check('Census Worker returns a mocked Exact match and Non_Exact as approxi
       lat: 20.22,
       lng: -20.22,
       matchedAddress: '100 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000',
-      quality: 'exact'
+      quality: 'exact',
+      city: 'SAMPLETOWN',
+      state: 'ZZ',
+      zip: '00000'
     });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('Census house or street mismatch becomes approximate, Non_Exact stays approximate', async () => {
+  resetMemoryGeocodeRate();
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        result: {
+          addressMatches: [censusLiveMatch({
+            matchedAddress: '102 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000',
+            lat: 20.33,
+            lng: -20.33
+          })]
+        }
+      })
+    });
+    const house = await worker.fetch(censusReq({ headers: { 'CF-Connecting-IP': '203.0.113.32' } }), {});
+    const houseBody = await house.json();
+    assert.equal(houseBody.quality, 'approximate');
+    assert.equal(houseBody.lat, 20.33);
 
     globalThis.fetch = async () => ({
       ok: true,
       status: 200,
       json: async () => ({
         result: {
-          addressMatches: [{
-            matchType: 'Non_Exact',
-            matchedAddress: '100 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000',
-            coordinates: { x: -20.33, y: 20.33 }
-          }]
+          addressMatches: [censusLiveMatch({
+            matchedAddress: '100 OTHER ST, SAMPLETOWN, ZZ, 00000',
+            streetName: 'OTHER',
+            lat: 20.34,
+            lng: -20.34
+          })]
         }
       })
     });
-    const approx = await worker.fetch(censusReq({ headers: { 'CF-Connecting-IP': '203.0.113.32' } }), {});
-    const approxBody = await approx.json();
-    assert.equal(approxBody.quality, 'approximate');
-    assert.equal(approxBody.lat, 20.33);
+    const street = await worker.fetch(censusReq({ headers: { 'CF-Connecting-IP': '203.0.113.34' } }), {});
+    assert.equal((await street.json()).quality, 'approximate');
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        result: { addressMatches: [censusLiveMatch({ matchType: 'Non_Exact', lat: 20.35, lng: -20.35 })] }
+      })
+    });
+    const legacy = await worker.fetch(censusReq({ headers: { 'CF-Connecting-IP': '203.0.113.35' } }), {});
+    assert.equal((await legacy.json()).quality, 'approximate');
 
     globalThis.fetch = async () => ({
       ok: true,
@@ -930,8 +1066,8 @@ await check('Census Worker returns a mocked Exact match and Non_Exact as approxi
       json: async () => ({
         result: {
           addressMatches: [
-            { matchType: 'Exact', matchedAddress: '100 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000', coordinates: { x: -20.1, y: 20.1 } },
-            { matchType: 'Exact', matchedAddress: '102 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000', coordinates: { x: -20.2, y: 20.2 } }
+            censusLiveMatch(),
+            censusLiveMatch({ matchedAddress: '102 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000', lat: 20.2, lng: -20.2 })
           ]
         }
       })
@@ -941,6 +1077,31 @@ await check('Census Worker returns a mocked Exact match and Non_Exact as approxi
   } finally {
     globalThis.fetch = original;
   }
+});
+
+await check('GeocodeRateDO deletes idle per-IP records after the window', async () => {
+  const map = new Map();
+  const storage = {
+    async get(key) { return map.has(key) ? map.get(key) : undefined; },
+    async put(key, value) { map.set(key, value); },
+    async delete(key) { map.delete(key); },
+    async deleteAll() { map.clear(); },
+    async setAlarm() {}
+  };
+  const dob = new GeocodeRateDO({ storage });
+  const hit = await dob.fetch(new Request('https://geocode-rate/hit', { method: 'POST' }));
+  assert.equal(hit.status, 200);
+  assert.equal(map.has('rate'), true);
+  map.set('rate', { stamps: [Date.now() - GEOCODE_RATE_WINDOW_MS - 5] });
+  await dob.alarm();
+  assert.equal(map.size, 0);
+
+  map.set('rate', { stamps: [Date.now() - GEOCODE_RATE_WINDOW_MS - 5] });
+  const again = await dob.fetch(new Request('https://geocode-rate/hit', { method: 'POST' }));
+  assert.equal(again.status, 200);
+  const stored = map.get('rate');
+  assert.equal(Array.isArray(stored.stamps), true);
+  assert.equal(stored.stamps.length, 1);
 });
 
 console.log('\n' + passed + ' worker checks passed');

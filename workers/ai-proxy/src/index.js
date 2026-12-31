@@ -33,6 +33,7 @@ const CENSUS_ALLOWED_ORIGINS = new Set([
   'http://localhost'
 ]);
 const CENSUS_BAD_REQUEST = 'Request body must be JSON with street, city, state, and zip only.';
+const CENSUS_MAX_BODY_CHARS = 1024;
 const CENSUS_FORBIDDEN = 'Origin is not allowed.';
 const CENSUS_RATE_LIMITED = 'Too many geocode requests. Try again shortly.';
 const CENSUS_UNAVAILABLE = 'Geocoding is unavailable right now.';
@@ -168,11 +169,58 @@ function validateCensusBody(body) {
   return { ok: true, street, city, state, zip };
 }
 
-function censusMatchQuality(matchType) {
-  const value = String(matchType || '').trim();
-  if (value === 'Exact') return 'exact';
-  if (value === 'Non_Exact' || value === 'Non-Exact' || value === 'NonExact') return 'approximate';
-  return '';
+const CENSUS_SUFFIXES = new Set([
+  'ST', 'STREET', 'AVE', 'AVENUE', 'AV', 'RD', 'ROAD', 'DR', 'DRIVE', 'LN', 'LANE',
+  'BLVD', 'BOULEVARD', 'CT', 'COURT', 'WAY', 'PL', 'PLACE', 'CIR', 'CIRCLE',
+  'HWY', 'HIGHWAY', 'PKWY', 'PARKWAY', 'TER', 'TERRACE'
+]);
+const CENSUS_DIRECTIONS = new Set(['N', 'S', 'E', 'W', 'NE', 'NW', 'SE', 'SW', 'NORTH', 'SOUTH', 'EAST', 'WEST']);
+const CENSUS_UNIT_WORDS = /\b(?:APT|APARTMENT|STE|SUITE|UNIT|BLDG|BUILDING|FL|FLOOR|#)\b[\s.#-]*[A-Z0-9-]*\b/gi;
+
+function censusCollapse(text) {
+  return String(text || '').toUpperCase().replace(/[.,]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function censusLeadingHouse(text) {
+  const match = censusCollapse(text).match(/^(\d+)/);
+  return match ? match[1] : '';
+}
+
+function censusStreetNameFromRequest(street) {
+  let tokens = censusCollapse(street)
+    .replace(CENSUS_UNIT_WORDS, ' ')
+    .replace(/\s+#\s*[A-Z0-9-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean);
+  if (tokens.length && /^\d+[A-Z]?$/.test(tokens[0])) tokens = tokens.slice(1);
+  if (tokens.length && CENSUS_DIRECTIONS.has(tokens[0])) tokens = tokens.slice(1);
+  if (tokens.length > 1 && CENSUS_DIRECTIONS.has(tokens[tokens.length - 1])) tokens = tokens.slice(0, -1);
+  if (tokens.length && CENSUS_SUFFIXES.has(tokens[tokens.length - 1])) tokens = tokens.slice(0, -1);
+  return tokens.join(' ');
+}
+
+function censusMatchQuality(match, requestStreet) {
+  const matchType = String(match && match.matchType || '').trim();
+  if (matchType === 'Exact') return 'exact';
+  if (matchType) return 'approximate';
+  const matchedAddress = String(match && match.matchedAddress || '');
+  const requestHouse = censusLeadingHouse(requestStreet);
+  const matchedHouse = censusLeadingHouse(matchedAddress);
+  const requestName = censusStreetNameFromRequest(requestStreet);
+  const matchedName = censusCollapse(match && match.addressComponents && match.addressComponents.streetName);
+  if (requestHouse && matchedHouse && requestHouse === matchedHouse && requestName && matchedName && requestName === matchedName) {
+    return 'exact';
+  }
+  return 'approximate';
+}
+
+function censusComponentField(match, key, max) {
+  const comps = match && match.addressComponents && typeof match.addressComponents === 'object'
+    ? match.addressComponents
+    : {};
+  return String(comps[key] == null ? '' : comps[key]).trim().slice(0, max);
 }
 
 function censusCoords(match) {
@@ -202,9 +250,27 @@ async function handleCensusGeocode(request, env) {
   const allowed = await allowCensusRequest(request, env);
   if (!allowed) return jsonResponse({ error: CENSUS_RATE_LIMITED }, 429);
 
+  const declaredLength = request.headers.get('Content-Length');
+  if (declaredLength != null && declaredLength !== '') {
+    const length = Number(declaredLength);
+    if (!Number.isFinite(length) || length > CENSUS_MAX_BODY_CHARS) {
+      return jsonResponse({ error: CENSUS_BAD_REQUEST }, 400);
+    }
+  }
+
+  let raw = '';
+  try {
+    raw = await request.text();
+  } catch (_) {
+    return jsonResponse({ error: CENSUS_BAD_REQUEST }, 400);
+  }
+  if (raw.length > CENSUS_MAX_BODY_CHARS) {
+    return jsonResponse({ error: CENSUS_BAD_REQUEST }, 400);
+  }
+
   let body;
   try {
-    body = await request.json();
+    body = JSON.parse(raw);
   } catch (_) {
     return jsonResponse({ error: CENSUS_BAD_REQUEST }, 400);
   }
@@ -259,7 +325,7 @@ async function handleCensusGeocode(request, env) {
   if (matches.length !== 1) return jsonResponse({ match: false }, 200);
 
   const match = matches[0] || {};
-  const quality = censusMatchQuality(match.matchType);
+  const quality = censusMatchQuality(match, checked.street);
   const coords = censusCoords(match);
   const matchedAddress = typeof match.matchedAddress === 'string' ? match.matchedAddress : '';
   if (!quality || !coords || !matchedAddress) return jsonResponse({ match: false }, 200);
@@ -267,7 +333,10 @@ async function handleCensusGeocode(request, env) {
     lat: coords.lat,
     lng: coords.lng,
     matchedAddress,
-    quality
+    quality,
+    city: censusComponentField(match, 'city', 60),
+    state: censusComponentField(match, 'state', 2).toUpperCase(),
+    zip: censusComponentField(match, 'zip', 10)
   }, 200);
 }
 
