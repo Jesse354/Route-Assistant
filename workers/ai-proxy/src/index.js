@@ -3,6 +3,11 @@
 
 import { verifyEntitlementToken } from './entitlement.js';
 import {
+  GeocodeRateDO,
+  resetMemoryGeocodeRate,
+  takeMemoryGeocodeRateSlot
+} from './geocodeRate.js';
+import {
   CONNECT_TTL_SEC,
   LEASE_CHUNK_SEC,
   VoiceQuotaDO,
@@ -10,7 +15,7 @@ import {
   quotaPeriodKey
 } from './voiceQuota.js';
 
-export { VoiceQuotaDO };
+export { VoiceQuotaDO, GeocodeRateDO, resetMemoryGeocodeRate };
 
 const ALLOWED_GITHUB_ORIGIN = 'https://jesse354.github.io';
 const XAI_CHAT_URL = 'https://api.x.ai/v1/chat/completions';
@@ -18,6 +23,22 @@ const XAI_CLIENT_SECRETS_URL = 'https://api.x.ai/v1/realtime/client_secrets';
 const DEFAULT_MODEL = 'grok-4.3';
 const DEFAULT_TIMEOUT_MS = 25000;
 const DEFAULT_VISION_TIMEOUT_MS = 80000;
+const CENSUS_TIMEOUT_MS = 8000;
+const CENSUS_HOST = 'geocoding.geo.census.gov';
+const CENSUS_ADDRESS_URL = 'https://geocoding.geo.census.gov/geocoder/locations/address';
+const CENSUS_ALLOWED_ORIGINS = new Set([
+  'https://jesse354.github.io',
+  'https://localhost',
+  'capacitor://localhost',
+  'http://localhost'
+]);
+const CENSUS_BAD_REQUEST = 'Request body must be JSON with street, city, state, and zip only.';
+const CENSUS_FORBIDDEN = 'Origin is not allowed.';
+const CENSUS_RATE_LIMITED = 'Too many geocode requests. Try again shortly.';
+const CENSUS_UNAVAILABLE = 'Geocoding is unavailable right now.';
+const CENSUS_TIMED_OUT = 'Geocoding timed out.';
+const MAX_CENSUS_STREET = 120;
+const MAX_CENSUS_CITY = 60;
 const MAX_TRANSCRIPT_CHARS = 2000;
 const MAX_IMAGE_DATA_URL_CHARS = 2_400_000;
 const VISION_MAX_TOKENS = 4000;
@@ -69,6 +90,185 @@ function corsHeaders(request) {
   };
   if (isAllowedOrigin(origin)) headers['Access-Control-Allow-Origin'] = origin;
   return headers;
+}
+
+function isCensusAllowedOrigin(origin) {
+  return CENSUS_ALLOWED_ORIGINS.has(String(origin || ''));
+}
+
+function censusCorsHeaders(request) {
+  const origin = request.headers.get('Origin') || '';
+  const headers = {
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin'
+  };
+  if (isCensusAllowedOrigin(origin)) headers['Access-Control-Allow-Origin'] = origin;
+  return headers;
+}
+
+function withCensusCors(response, request) {
+  const headers = new Headers(response.headers);
+  const cors = censusCorsHeaders(request);
+  for (const [key, value] of Object.entries(cors)) headers.set(key, value);
+  return new Response(response.body, { status: response.status, headers });
+}
+
+function censusTimeoutMs(env) {
+  const n = Number(env && env.CENSUS_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : CENSUS_TIMEOUT_MS;
+}
+
+function censusClientId(request) {
+  return String(request.headers.get('CF-Connecting-IP') || 'unknown').trim() || 'unknown';
+}
+
+function censusRateStub(env, clientId) {
+  if (!env || !env.GEOCODE_RATE || typeof env.GEOCODE_RATE.idFromName !== 'function') return null;
+  const id = env.GEOCODE_RATE.idFromName(String(clientId));
+  return env.GEOCODE_RATE.get(id);
+}
+
+function censusUpstreamFailure(status) {
+  const body = { error: CENSUS_UNAVAILABLE, code: 'UPSTREAM' };
+  if (Number.isInteger(status)) body.upstreamStatus = status;
+  return jsonResponse(body, 502);
+}
+
+function isPlainObject(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validateCensusBody(body) {
+  if (!isPlainObject(body)) return { ok: false };
+  const keys = Object.keys(body);
+  if (keys.some((key) => key !== 'street' && key !== 'city' && key !== 'state' && key !== 'zip')) {
+    return { ok: false };
+  }
+  if (typeof body.street !== 'string') return { ok: false };
+  const street = body.street.trim();
+  if (!street || street.length > MAX_CENSUS_STREET) return { ok: false };
+  let city = '';
+  if (body.city != null) {
+    if (typeof body.city !== 'string' || body.city.length > MAX_CENSUS_CITY) return { ok: false };
+    city = body.city.trim();
+    if (city.length > MAX_CENSUS_CITY) return { ok: false };
+  }
+  let state = '';
+  if (body.state != null && body.state !== '') {
+    if (typeof body.state !== 'string' || !/^[A-Za-z]{2}$/.test(body.state.trim())) return { ok: false };
+    state = body.state.trim().toUpperCase();
+  }
+  let zip = '';
+  if (body.zip != null && body.zip !== '') {
+    if (typeof body.zip !== 'string' || !/^\d{5}(?:-?\d{4})?$/.test(body.zip.trim())) return { ok: false };
+    zip = body.zip.trim();
+  }
+  return { ok: true, street, city, state, zip };
+}
+
+function censusMatchQuality(matchType) {
+  const value = String(matchType || '').trim();
+  if (value === 'Exact') return 'exact';
+  if (value === 'Non_Exact' || value === 'Non-Exact' || value === 'NonExact') return 'approximate';
+  return '';
+}
+
+function censusCoords(match) {
+  const coords = match && match.coordinates ? match.coordinates : {};
+  const lat = Number(coords.y);
+  const lng = Number(coords.x);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return { lat, lng };
+}
+
+async function allowCensusRequest(request, env) {
+  const clientId = censusClientId(request);
+  const stub = censusRateStub(env, clientId);
+  if (stub) {
+    const reserved = await stub.fetch('https://geocode-rate/hit', { method: 'POST' });
+    return reserved.status !== 429;
+  }
+  return takeMemoryGeocodeRateSlot(clientId);
+}
+
+async function handleCensusGeocode(request, env) {
+  const origin = request.headers.get('Origin') || '';
+  if (!isCensusAllowedOrigin(origin)) {
+    return jsonResponse({ error: CENSUS_FORBIDDEN }, 403);
+  }
+
+  const allowed = await allowCensusRequest(request, env);
+  if (!allowed) return jsonResponse({ error: CENSUS_RATE_LIMITED }, 429);
+
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return jsonResponse({ error: CENSUS_BAD_REQUEST }, 400);
+  }
+  const checked = validateCensusBody(body);
+  if (!checked.ok) return jsonResponse({ error: CENSUS_BAD_REQUEST }, 400);
+
+  const params = new URLSearchParams();
+  params.set('street', checked.street);
+  if (checked.city) params.set('city', checked.city);
+  if (checked.state) params.set('state', checked.state);
+  if (checked.zip) params.set('zip', checked.zip);
+  params.set('benchmark', 'Public_AR_Current');
+  params.set('format', 'json');
+  const censusUrl = `${CENSUS_ADDRESS_URL}?${params.toString()}`;
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(censusUrl);
+  } catch (_) {
+    return censusUpstreamFailure();
+  }
+  if (parsedUrl.protocol !== 'https:' || parsedUrl.hostname !== CENSUS_HOST) {
+    return censusUpstreamFailure();
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), censusTimeoutMs(env));
+  let resp;
+  try {
+    resp = await fetch(censusUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal
+    });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      return jsonResponse({ error: CENSUS_TIMED_OUT, code: 'TIMEOUT', upstreamStatus: 504 }, 504);
+    }
+    return censusUpstreamFailure(0);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!resp || !resp.ok) {
+    const status = resp && Number.isInteger(resp.status) ? resp.status : 0;
+    return censusUpstreamFailure(status);
+  }
+
+  const payload = await resp.json().catch(() => null);
+  const matches = payload && payload.result && Array.isArray(payload.result.addressMatches)
+    ? payload.result.addressMatches
+    : [];
+  if (matches.length !== 1) return jsonResponse({ match: false }, 200);
+
+  const match = matches[0] || {};
+  const quality = censusMatchQuality(match.matchType);
+  const coords = censusCoords(match);
+  const matchedAddress = typeof match.matchedAddress === 'string' ? match.matchedAddress : '';
+  if (!quality || !coords || !matchedAddress) return jsonResponse({ match: false }, 200);
+  return jsonResponse({
+    lat: coords.lat,
+    lng: coords.lng,
+    matchedAddress,
+    quality
+  }, 200);
 }
 
 function withCors(response, request) {
@@ -578,12 +778,26 @@ async function handleManifestScan(request, env) {
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+
+    if (path === '/geocode/census') {
+      const origin = request.headers.get('Origin') || '';
+      if (!isCensusAllowedOrigin(origin)) {
+        return withCensusCors(jsonResponse({ error: CENSUS_FORBIDDEN }, 403), request);
+      }
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: censusCorsHeaders(request) });
+      }
+      if (request.method === 'POST') {
+        return withCensusCors(await handleCensusGeocode(request, env || {}), request);
+      }
+      return withCensusCors(jsonResponse({ error: CENSUS_BAD_REQUEST }, 405), request);
+    }
+
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders(request) });
     }
-
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
 
     if (request.method === 'GET' && (path === '/health' || path === '/')) {
       return withCors(jsonResponse({
@@ -609,6 +823,6 @@ export default {
       return withCors(await handleVoiceSessionEnd(request, env || {}), request);
     }
 
-    return withCors(jsonResponse({ error: 'Use GET /health, POST /api/voice-parse, POST /api/manifest-scan, POST /voice/session, or POST /voice/session/end.' }, 404), request);
+    return withCors(jsonResponse({ error: 'Use GET /health, POST /api/voice-parse, POST /api/manifest-scan, POST /voice/session, POST /voice/session/end, or POST /geocode/census.' }, 404), request);
   }
 };

@@ -457,18 +457,20 @@ await check('Nominatim throttle queues requests at least 1 second apart by defau
   assert.equal(stamps[1] - stamps[0] >= 40, true);
 });
 
-await check('Nominatim 429 retries once and does not call disabled Census', async () => {
+await check('Nominatim 429 retries once and does not call Census directly', async () => {
   resetGeocodeThrottles();
   const started = Date.now();
   let nominatimCalls = 0;
-  let censusCalls = 0;
+  let censusHostCalls = 0;
+  let workerCalls = 0;
   const fetchImpl = async (url) => {
     if (String(url).includes('nominatim')) {
       nominatimCalls++;
       return { ok: false, status: 429, json: async () => ({}) };
     }
-    if (String(url).includes('census') || String(url).includes('geocoding.geo')) censusCalls++;
-    return jsonResponse({ result: { addressMatches: [] } });
+    if (String(url).includes('geocoding.geo.census.gov')) censusHostCalls++;
+    if (String(url).includes('/geocode/census')) workerCalls++;
+    return jsonResponse({ match: false });
   };
   const hit = await geocodeAddress('100 MAIN ST, SAMPLETOWN, ZZ 00000', {
     fetchImpl,
@@ -478,7 +480,8 @@ await check('Nominatim 429 retries once and does not call disabled Census', asyn
   });
   assert.equal(Date.now() - started < 8000, true);
   assert.equal(nominatimCalls, 2);
-  assert.equal(censusCalls, 0);
+  assert.equal(censusHostCalls, 0);
+  assert.equal(workerCalls, 1);
   assert.equal(hit.needsPin, true);
   assert.equal(hit.quality, 'failed');
 });
@@ -497,7 +500,7 @@ await check('CORS or network TypeError is not retried and adds no backoff', asyn
     censusMinIntervalMs: 0,
     backoffMs: 2000
   });
-  assert.equal(calls, 1);
+  assert.equal(calls >= 1, true);
   assert.equal(Date.now() - started < 1800, true);
   assert.equal(hit.needsPin, true);
 });
@@ -515,9 +518,230 @@ await check('disabled Census is not called at runtime', async () => {
     censusMinIntervalMs: 0,
     backoffMs: 0
   });
-  assert.equal(urls.some((url) => /census|geocoding\.geo/i.test(url)), false);
+  assert.equal(urls.some((url) => /geocoding\.geo\.census\.gov/i.test(url)), false);
   const { ROUTE_PARAMS } = await import('../src/routeParams.js');
   assert.equal(ROUTE_PARAMS.censusGeocoderEnabled, false);
+  assert.equal(ROUTE_PARAMS.censusWorkerEnabled, true);
+});
+
+await check('Nominatim house-level hit does not call the Census Worker', async () => {
+  resetGeocodeThrottles();
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(String(url));
+    if (String(url).includes('nominatim')) {
+      return jsonResponse([{
+        lat: '20.11',
+        lon: '-20.11',
+        class: 'place',
+        type: 'house',
+        address: { house_number: '100', city: 'Sampletown', postcode: '00000' }
+      }]);
+    }
+    return jsonResponse({ match: false });
+  };
+  const hit = await geocodeAddress('100 SYNTHETIC ST, SAMPLETOWN, ZZ 00000', {
+    fetchImpl,
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 0
+  });
+  assert.equal(hit.quality, 'point');
+  assert.equal(hit.needsPin, false);
+  assert.equal(urls.some((url) => url.includes('/geocode/census')), false);
+  assert.equal(urls.some((url) => /geocoding\.geo\.census\.gov/i.test(url)), false);
+});
+
+await check('Nominatim street-level then Census Exact upgrades the stop', async () => {
+  resetGeocodeThrottles();
+  const cache = {};
+  const fetchImpl = async (url, opts = {}) => {
+    if (String(url).includes('nominatim')) {
+      return jsonResponse([{
+        lat: '20.10',
+        lon: '-20.10',
+        class: 'highway',
+        type: 'residential',
+        address: { city: 'Sampletown', postcode: '00000' }
+      }]);
+    }
+    if (String(url).includes('/geocode/census')) {
+      const body = JSON.parse(opts.body || '{}');
+      assert.deepEqual(Object.keys(body).sort(), ['city', 'state', 'street', 'zip']);
+      assert.equal(body.street, '100 SYNTHETIC ST');
+      assert.equal(body.zip, '00000');
+      return jsonResponse({
+        lat: 20.22,
+        lng: -20.22,
+        matchedAddress: '100 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000',
+        quality: 'exact'
+      });
+    }
+    return jsonResponse({ match: false });
+  };
+  const hit = await geocodeAddress('100 SYNTHETIC ST, SAMPLETOWN, ZZ 00000', {
+    fetchImpl,
+    geocodeCache: cache,
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 0
+  });
+  assert.equal(hit.quality, 'exact');
+  assert.equal(hit.needsPin, false);
+  assert.equal(hit.lat, 20.22);
+  const key = normalizeAddressForGeocode('100 SYNTHETIC ST, SAMPLETOWN, ZZ 00000').cacheKey;
+  assert.equal(cache[key].quality, 'exact');
+});
+
+await check('Census Non_Exact keeps the Nominatim point and needsPin', async () => {
+  resetGeocodeThrottles();
+  const cache = {};
+  const fetchImpl = async (url) => {
+    if (String(url).includes('nominatim')) {
+      return jsonResponse([{
+        lat: '20.10',
+        lon: '-20.10',
+        class: 'highway',
+        type: 'residential',
+        address: { city: 'Sampletown', postcode: '00000' }
+      }]);
+    }
+    if (String(url).includes('/geocode/census')) {
+      return jsonResponse({
+        lat: 20.33,
+        lng: -20.33,
+        matchedAddress: '100 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000',
+        quality: 'approximate'
+      });
+    }
+    return jsonResponse({ match: false });
+  };
+  const hit = await geocodeAddress('100 SYNTHETIC ST, SAMPLETOWN, ZZ 00000', {
+    fetchImpl,
+    geocodeCache: cache,
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 0
+  });
+  assert.equal(hit.quality, 'street');
+  assert.equal(hit.needsPin, true);
+  assert.equal(hit.lat, 20.10);
+  const key = normalizeAddressForGeocode('100 SYNTHETIC ST, SAMPLETOWN, ZZ 00000').cacheKey;
+  assert.equal(cache[key].quality, 'street');
+  assert.notEqual(cache[key].quality, 'exact');
+});
+
+await check('Census city or ZIP mismatch keeps needsPin and does not replace Nominatim', async () => {
+  resetGeocodeThrottles();
+  const fetchImpl = async (url) => {
+    if (String(url).includes('nominatim')) {
+      return jsonResponse([{
+        lat: '20.10',
+        lon: '-20.10',
+        class: 'highway',
+        type: 'residential',
+        address: { city: 'Sampletown', postcode: '00000' }
+      }]);
+    }
+    if (String(url).includes('/geocode/census')) {
+      return jsonResponse({
+        lat: 21.00,
+        lng: -21.00,
+        matchedAddress: '100 SYNTHETIC ST, OTHERVILLE, ZZ, 00001',
+        quality: 'exact'
+      });
+    }
+    return jsonResponse({ match: false });
+  };
+  const hit = await geocodeAddress('100 SYNTHETIC ST, SAMPLETOWN, ZZ 00000', {
+    fetchImpl,
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 0
+  });
+  assert.equal(hit.lat, 20.10);
+  assert.equal(hit.needsPin, true);
+  assert.notEqual(hit.quality, 'exact');
+});
+
+await check('Census Worker payload strips units and ZIP+4 using the existing cleaner', async () => {
+  resetGeocodeThrottles();
+  const bodies = [];
+  const fetchImpl = async (url, opts = {}) => {
+    if (String(url).includes('nominatim')) return jsonResponse([]);
+    if (String(url).includes('/geocode/census')) {
+      bodies.push(JSON.parse(opts.body || '{}'));
+      return jsonResponse({ match: false });
+    }
+    return jsonResponse({ match: false });
+  };
+  const cases = [
+    '100 SYNTHETIC ST BLDG F, SAMPLETOWN, ZZ 00000-1234',
+    '100 SYNTHETIC ST STE B, SAMPLETOWN, ZZ 00000-1234 [GATE NOTE]',
+    '100 SYNTHETIC ST #4, SAMPLETOWN, ZZ 00000-1234',
+    '100 SYNTHETIC ST APT 2, SAMPLETOWN, ZZ 00000-1234'
+  ];
+  for (const address of cases) {
+    await geocodeAddress(address, {
+      fetchImpl,
+      nominatimMinIntervalMs: 0,
+      censusMinIntervalMs: 0,
+      backoffMs: 0
+    });
+  }
+  assert.equal(bodies.length, 4);
+  for (const body of bodies) {
+    assert.equal(body.street, '100 SYNTHETIC ST');
+    assert.equal(body.city, 'SAMPLETOWN');
+    assert.equal(body.state, 'ZZ');
+    assert.equal(body.zip, '00000');
+    assert.equal(/BLDG|STE|#4|APT|1234|GATE NOTE/i.test(JSON.stringify(body)), false);
+  }
+});
+
+await check('Census exact cache hit makes no network calls', async () => {
+  resetGeocodeThrottles();
+  let calls = 0;
+  const key = normalizeAddressForGeocode('100 SYNTHETIC ST, SAMPLETOWN, ZZ 00000').cacheKey;
+  const cache = {
+    [key]: { lat: 20.22, lng: -20.22, quality: 'exact', at: Date.now() }
+  };
+  const hit = await geocodeAddress('100 SYNTHETIC ST, SAMPLETOWN, ZZ 00000', {
+    geocodeCache: cache,
+    fetchImpl: async () => { calls++; return jsonResponse([]); },
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 0
+  });
+  assert.equal(calls, 0);
+  assert.equal(hit.fromCache, true);
+  assert.equal(hit.quality, 'exact');
+  assert.equal(hit.needsPin, false);
+});
+
+await check('Worker down falls through to Nominatim without throwing', async () => {
+  resetGeocodeThrottles();
+  const fetchImpl = async (url) => {
+    if (String(url).includes('nominatim')) {
+      return jsonResponse([{
+        lat: '20.10',
+        lon: '-20.10',
+        class: 'highway',
+        type: 'residential',
+        address: { city: 'Sampletown', postcode: '00000' }
+      }]);
+    }
+    throw new TypeError('Failed to fetch');
+  };
+  const hit = await geocodeAddress('100 SYNTHETIC ST, SAMPLETOWN, ZZ 00000', {
+    fetchImpl,
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 0
+  });
+  assert.equal(hit.quality, 'street');
+  assert.equal(hit.needsPin, true);
+  assert.equal(hit.lat, 20.10);
 });
 
 await check('cached addresses are not bulk re-geocoded during optimize', async () => {

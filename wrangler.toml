@@ -9,12 +9,24 @@ compatibility_date = "2025-10-01"
 name = "VOICE_QUOTA"
 class_name = "VoiceQuotaDO"
 
+[[durable_objects.bindings]]
+name = "GEOCODE_RATE"
+class_name = "GeocodeRateDO"
+
 [[migrations]]
 tag = "v1-voice-quota"
 new_sqlite_classes = ["VoiceQuotaDO"]
 
+[[migrations]]
+tag = "v2-geocode-rate"
+new_sqlite_classes = ["GeocodeRateDO"]
+
 # Previews do not inherit production bindings, and this Worker reads
-# VOICE_QUOTA from env.
+# VOICE_QUOTA and GEOCODE_RATE from env.
 [[previews.durable_objects.bindings]]
 name = "VOICE_QUOTA"
 class_name = "VoiceQuotaDO"
+
+[[previews.durable_objects.bindings]]
+name = "GEOCODE_RATE"
+class_name = "GeocodeRateDO"

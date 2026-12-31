@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import worker from '../workers/ai-proxy/src/index.js';
+import worker, { resetMemoryGeocodeRate } from '../workers/ai-proxy/src/index.js';
 import { createMemoryVoiceQuotaNamespace } from '../workers/ai-proxy/src/voiceQuota.js';
+import { GEOCODE_RATE_LIMIT } from '../workers/ai-proxy/src/geocodeRate.js';
 
 const ORIGIN = 'https://jesse354.github.io';
 
@@ -727,6 +728,216 @@ await check('manifest-scan printedProductCodes returns five-digit codes as text 
     assert.deepEqual(data.stops[3].productCodes, ['04567 x2']);
     assert.equal(data.stops[3].notes.includes('01234'), true);
     assert.equal(typeof data.stops[0].productCodes[0], 'string');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+const CENSUS_BODY = {
+  street: '100 SYNTHETIC ST',
+  city: 'SAMPLETOWN',
+  state: 'ZZ',
+  zip: '00000'
+};
+
+function censusReq({ body = CENSUS_BODY, origin = ORIGIN, headers = {}, rawBody = null } = {}) {
+  return new Request('https://route-assistant.example/geocode/census', {
+    method: 'POST',
+    headers: {
+      Origin: origin,
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': headers['CF-Connecting-IP'] || '203.0.113.10',
+      ...headers
+    },
+    body: rawBody != null ? rawBody : JSON.stringify(body)
+  });
+}
+
+function censusErrorHasAddress(data) {
+  const raw = JSON.stringify(data);
+  return /SYNTHETIC|SAMPLETOWN|100 SYNTHETIC|00000/i.test(raw);
+}
+
+await check('Census route rejects a disallowed origin with 403', async () => {
+  resetMemoryGeocodeRate();
+  const res = await worker.fetch(censusReq({ origin: 'https://evil.example' }), {});
+  assert.equal(res.status, 403);
+  assert.equal(res.headers.get('Access-Control-Allow-Origin'), null);
+  const data = await res.json();
+  assert.equal(data.error, 'Origin is not allowed.');
+  assert.equal(censusErrorHasAddress(data), false);
+});
+
+await check('Census route allows the exact GitHub Pages and Capacitor origins', async () => {
+  resetMemoryGeocodeRate();
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ result: { addressMatches: [] } })
+  });
+  try {
+    for (const origin of ['https://jesse354.github.io', 'https://localhost', 'capacitor://localhost', 'http://localhost']) {
+      const res = await worker.fetch(censusReq({ origin }), {});
+      assert.equal(res.status, 200, origin);
+      assert.equal(res.headers.get('Access-Control-Allow-Origin'), origin);
+    }
+    const ported = await worker.fetch(censusReq({ origin: 'http://localhost:8080' }), {});
+    assert.equal(ported.status, 403);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('Census route rejects extra fields, over-long street, and non-JSON with 400', async () => {
+  resetMemoryGeocodeRate();
+  const extra = await worker.fetch(censusReq({ body: { ...CENSUS_BODY, name: 'Sample Shop' } }), {});
+  assert.equal(extra.status, 400);
+  const extraBody = await extra.json();
+  assert.equal(extraBody.error, 'Request body must be JSON with street, city, state, and zip only.');
+  assert.equal(censusErrorHasAddress(extraBody), false);
+
+  const overlong = await worker.fetch(censusReq({
+    body: { ...CENSUS_BODY, street: 'S'.repeat(121) }
+  }), {});
+  assert.equal(overlong.status, 400);
+  assert.equal(censusErrorHasAddress(await overlong.json()), false);
+
+  const nonJson = await worker.fetch(censusReq({ rawBody: 'street=100 SYNTHETIC ST' }), {});
+  assert.equal(nonJson.status, 400);
+  const nonJsonBody = await nonJson.json();
+  assert.equal(nonJsonBody.error, 'Request body must be JSON with street, city, state, and zip only.');
+  assert.equal(censusErrorHasAddress(nonJsonBody), false);
+});
+
+await check('Census route returns 429 after the per-client limit', async () => {
+  resetMemoryGeocodeRate();
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ result: { addressMatches: [] } })
+  });
+  try {
+    let last = null;
+    for (let i = 0; i < GEOCODE_RATE_LIMIT; i++) {
+      last = await worker.fetch(censusReq({ headers: { 'CF-Connecting-IP': '203.0.113.77' } }), {});
+      assert.equal(last.status, 200);
+    }
+    const limited = await worker.fetch(censusReq({ headers: { 'CF-Connecting-IP': '203.0.113.77' } }), {});
+    assert.equal(limited.status, 429);
+    const data = await limited.json();
+    assert.equal(data.error, 'Too many geocode requests. Try again shortly.');
+    assert.equal(censusErrorHasAddress(data), false);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('Census timeout and upstream errors use fixed strings plus upstreamStatus', async () => {
+  resetMemoryGeocodeRate();
+  const original = globalThis.fetch;
+  globalThis.fetch = (_url, opts) => new Promise((_, reject) => {
+    opts.signal.addEventListener('abort', () => {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      reject(err);
+    });
+  });
+  try {
+    const timed = await worker.fetch(censusReq({ headers: { 'CF-Connecting-IP': '203.0.113.21' } }), { CENSUS_TIMEOUT_MS: 40 });
+    assert.equal(timed.status, 504);
+    const timedBody = await timed.json();
+    assert.equal(timedBody.error, 'Geocoding timed out.');
+    assert.equal(timedBody.upstreamStatus, 504);
+    assert.equal(censusErrorHasAddress(timedBody), false);
+
+    globalThis.fetch = async (url) => {
+      assert.equal(new URL(String(url)).hostname, 'geocoding.geo.census.gov');
+      return { ok: false, status: 503, json: async () => ({ error: 'upstream said 100 SYNTHETIC ST' }) };
+    };
+    const upstream = await worker.fetch(censusReq({ headers: { 'CF-Connecting-IP': '203.0.113.22' } }), {});
+    assert.equal(upstream.status, 502);
+    const upstreamBody = await upstream.json();
+    assert.equal(upstreamBody.error, 'Geocoding is unavailable right now.');
+    assert.equal(upstreamBody.upstreamStatus, 503);
+    assert.equal(censusErrorHasAddress(upstreamBody), false);
+    assert.equal(JSON.stringify(upstreamBody).includes('upstream said'), false);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+await check('Census Worker returns a mocked Exact match and Non_Exact as approximate', async () => {
+  resetMemoryGeocodeRate();
+  const original = globalThis.fetch;
+  let sawHost = '';
+  let sawBenchmark = '';
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(String(url));
+    sawHost = parsed.hostname;
+    sawBenchmark = parsed.searchParams.get('benchmark');
+    assert.equal(parsed.searchParams.get('street'), '100 SYNTHETIC ST');
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        result: {
+          addressMatches: [{
+            matchType: 'Exact',
+            matchedAddress: '100 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000',
+            coordinates: { x: -20.22, y: 20.22 },
+            addressComponents: { city: 'SAMPLETOWN', zip: '00000' }
+          }]
+        }
+      })
+    };
+  };
+  try {
+    const exact = await worker.fetch(censusReq({ headers: { 'CF-Connecting-IP': '203.0.113.31' } }), {});
+    assert.equal(exact.status, 200);
+    const exactBody = await exact.json();
+    assert.equal(sawHost, 'geocoding.geo.census.gov');
+    assert.equal(sawBenchmark, 'Public_AR_Current');
+    assert.deepEqual(exactBody, {
+      lat: 20.22,
+      lng: -20.22,
+      matchedAddress: '100 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000',
+      quality: 'exact'
+    });
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        result: {
+          addressMatches: [{
+            matchType: 'Non_Exact',
+            matchedAddress: '100 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000',
+            coordinates: { x: -20.33, y: 20.33 }
+          }]
+        }
+      })
+    });
+    const approx = await worker.fetch(censusReq({ headers: { 'CF-Connecting-IP': '203.0.113.32' } }), {});
+    const approxBody = await approx.json();
+    assert.equal(approxBody.quality, 'approximate');
+    assert.equal(approxBody.lat, 20.33);
+
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        result: {
+          addressMatches: [
+            { matchType: 'Exact', matchedAddress: '100 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000', coordinates: { x: -20.1, y: 20.1 } },
+            { matchType: 'Exact', matchedAddress: '102 SYNTHETIC ST, SAMPLETOWN, ZZ, 00000', coordinates: { x: -20.2, y: 20.2 } }
+          ]
+        }
+      })
+    });
+    const tie = await worker.fetch(censusReq({ headers: { 'CF-Connecting-IP': '203.0.113.33' } }), {});
+    assert.deepEqual(await tie.json(), { match: false });
   } finally {
     globalThis.fetch = original;
   }
