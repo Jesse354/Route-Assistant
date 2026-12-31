@@ -4839,6 +4839,19 @@ await check('route file qty is optional, null means no qty, and bad qty is rejec
   );
   assert.equal(routeFileDetailLine(typedAccount.detail).includes('99-001999'), false);
   assert.equal(routeFileUserError(validateRouteFileText('{')), 'This file isn\'t a Route Assistant route.');
+  const { validatePastedRouteText } = await import('../src/routeFile.js');
+  const { routePasteUserError, ROUTE_PASTE_ERROR_BAD, ROUTE_PASTE_ERROR_TOO_LARGE, ROUTE_FILE_TOO_LARGE } = await import('../src/uiCopy.js');
+  assert.equal(ROUTE_PASTE_ERROR_BAD, 'This text isn\'t a Route Assistant route.');
+  assert.equal(ROUTE_PASTE_ERROR_TOO_LARGE, 'This route is too large to import.');
+  assert.equal(routePasteUserError(validatePastedRouteText('{not json')), 'This text isn\'t a Route Assistant route.');
+  assert.equal(routePasteUserError({ ok: false, error: 'too-large' }), 'This route is too large to import.');
+  assert.equal(routeFileUserError({ ok: false, error: 'too-large' }), ROUTE_FILE_TOO_LARGE);
+  assert.equal(
+    routePasteUserError(validatePastedRouteText(JSON.stringify(sampleRouteFile({
+      stops: [sampleStop({ t: 'T12', account: '99-001999' })]
+    })))),
+    'This text isn\'t a Route Assistant route. Stop 1 (T12): account, must be a string of digits.'
+  );
   const bare = partitionSourceNote('Products: 12180');
   assert.deepEqual(bare.productDisplay, ['12180']);
   assert.deepEqual(partitionSourceNote('Products: 12180 x2').productDisplay, ['12180 x2']);

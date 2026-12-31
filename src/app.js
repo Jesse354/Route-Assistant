@@ -144,6 +144,7 @@ import {
   routeFileDateAskText,
   routeFileDateConfirmText,
   routeFileUserError,
+  routePasteUserError,
   streetGroupingStatusText
 } from './uiCopy.js';
 import {
@@ -2179,7 +2180,7 @@ function importPastedRoute() {
   const result = validatePastedRouteText(text, { profile: profile() });
   text = '';
   if (!result.ok) {
-    showPasteRouteError(routeFileUserError(result));
+    showPasteRouteError(routePasteUserError(result));
     return;
   }
   clearPasteRouteText();

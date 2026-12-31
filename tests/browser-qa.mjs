@@ -2915,7 +2915,12 @@ try {
     await p.setInputFiles('#route-file-input', badPath);
     await p.waitForFunction(() => ((document.querySelector('#toast') || {}).textContent || '').includes("This file isn't a Route Assistant route."));
     const badToast = await p.locator('#toast').innerText();
-    record('malformed route file shows the fixed error', badToast.includes("This file isn't a Route Assistant route."), badToast);
+    record(
+      'malformed route file shows the file wording',
+      badToast.includes("This file isn't a Route Assistant route.") &&
+        badToast.includes("This text isn't a Route Assistant route.") === false,
+      badToast
+    );
     record('route file QA has zero console errors', errors.length === 0, errors.join(' | '));
     record('route file QA has zero broken relative paths', fails.length === 0, fails.join(' | '));
     fs.unlinkSync(goodPath);
@@ -3069,8 +3074,9 @@ try {
     const keptText = await p.inputValue('#route-paste-text');
     const toastText = await p.locator('#toast').innerText();
     record(
-      'bad paste shows the fixed inline error and keeps the textarea text',
-      badError.includes("This file isn't a Route Assistant route.") &&
+      'bad paste shows the paste wording inside the sheet and keeps the textarea text',
+      badError.includes("This text isn't a Route Assistant route.") &&
+        badError.includes("This file isn't a Route Assistant route.") === false &&
         badError.includes('PASTE-WRAP-TOKEN-ZZ99') === false &&
         keptText === badPaste &&
         toastText.includes('PASTE-WRAP-TOKEN-ZZ99') === false,
@@ -3081,6 +3087,24 @@ try {
       return JSON.stringify((Store.getDay(document.querySelector('#route-date').value) || {}).stops || []);
     });
     record('bad paste leaves the day untouched', afterBad === beforeBad);
+    await p.click('[data-action="route-paste-cancel"]');
+
+    await p.click('[data-action="paste-route"]');
+    await p.waitForSelector('#route-paste-text');
+    await p.evaluate((n) => {
+      const el = document.querySelector('#route-paste-text');
+      el.value = 'x'.repeat(n);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }, 256 * 1024 + 1);
+    await p.click('[data-action="route-paste-import"]');
+    await p.waitForSelector('#route-paste-error:not([hidden])');
+    const oversizeError = await p.locator('#route-paste-error').innerText();
+    record(
+      'oversize paste shows the paste too-large wording inside the sheet',
+      oversizeError.includes('This route is too large to import.') &&
+        oversizeError.includes('This route file is too large to import.') === false,
+      oversizeError
+    );
     await p.click('[data-action="route-paste-cancel"]');
 
     const typed = sampleRouteFile({
@@ -3094,7 +3118,7 @@ try {
     const detailError = await p.locator('#route-paste-error').innerText();
     record(
       'stop validation failure shows the detail line without the value',
-      detailError.includes("This file isn't a Route Assistant route.") &&
+      detailError.includes("This text isn't a Route Assistant route.") &&
         detailError.includes('Stop 1 (T12): account, must be a string of digits.') &&
         detailError.includes('99-001999') === false,
       detailError

@@ -83,6 +83,8 @@ export const ROUTE_FILE_DETAIL_WITH_T = 'Stop {n} ({t}): {field}, {reason}.';
 export const ROUTE_FILE_DETAIL_NO_T = 'Stop {n}: {field}, {reason}.';
 export const ROUTE_FILE_BAD = 'This file isn\'t a Route Assistant route.';
 export const ROUTE_FILE_TOO_LARGE = 'This route file is too large to import.';
+export const ROUTE_PASTE_ERROR_BAD = 'This text isn\'t a Route Assistant route.';
+export const ROUTE_PASTE_ERROR_TOO_LARGE = 'This route is too large to import.';
 export const ROUTE_FILE_NO_STOPS = 'This route has no stops.';
 export const ROUTE_FILE_IMPORTED_ONE = 'Imported 1 stop.';
 export const ROUTE_FILE_IMPORTED_MANY = 'Imported {n} stops.';
@@ -155,6 +157,15 @@ export function routeFileUserError(result) {
   const code = result && result.error;
   let base = ROUTE_FILE_BAD;
   if (code === 'too-large') base = ROUTE_FILE_TOO_LARGE;
+  else if (code === 'no-stops') base = ROUTE_FILE_NO_STOPS;
+  const line = routeFileDetailLine(result && result.detail);
+  return line ? base + ' ' + line : base;
+}
+
+export function routePasteUserError(result) {
+  const code = result && result.error;
+  let base = ROUTE_PASTE_ERROR_BAD;
+  if (code === 'too-large') base = ROUTE_PASTE_ERROR_TOO_LARGE;
   else if (code === 'no-stops') base = ROUTE_FILE_NO_STOPS;
   const line = routeFileDetailLine(result && result.detail);
   return line ? base + ' ' + line : base;
