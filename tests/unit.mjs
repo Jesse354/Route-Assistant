@@ -143,7 +143,12 @@ function check(name, fn) {
       console.log('ok  ' + name);
     })
     .catch((err) => {
-      console.error('FAIL  ' + name);
+      const line = 'FAIL  ' + name;
+      console.error(line);
+      console.log(line);
+      if (err && typeof err === 'object') {
+        err.message = name + ': ' + (err.message || String(err));
+      }
       throw err;
     });
 }
@@ -2305,7 +2310,7 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.12\.4/);
+  assert.match(sw, /route-assistant-app-v2\.12\.5/);
   assert.match(sw, /src\/locationPin\.js/);
   assert.match(sw, /src\/manifestScan\.js/);
   assert.match(sw, /src\/stopNotes\.js/);

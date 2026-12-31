@@ -9,6 +9,8 @@ export const ROUTE_PARAMS = {
   penaltyLeftArrivalM: 150,
   penaltyUnprotectedLeftM: 300,
   serviceMinutesPerStop: 6,
+  // Street-grouping fallback has no road matrix for unlocated legs.
+  unlocatedLegDriveMinutes: 4,
   maxWaitMinutes: 10,
   corridorRoadM: 150,
   outlierStreetM: 1500,
