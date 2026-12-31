@@ -125,6 +125,7 @@ export function lookupLocationPin(pins, stop) {
     const pin = hit && typeof hit === 'object' ? normalizePin(hit.lat, hit.lng) : null;
     if (pin) return pin;
   }
+  if (stop && stop.pinSource === 'route-file') return null;
   return pinFromObject(stop);
 }
 
@@ -163,10 +164,14 @@ export function applyPinToTarget(target, pin) {
 
 export function applySavedPinToStop(stop, pins) {
   if (!stop || typeof stop !== 'object') return stop;
-  const existing = pinFromObject(stop);
   const saved = lookupLocationPin(pins, stop);
-  const pin = existing || saved;
-  if (pin) applyPinToTarget(stop, pin);
+  if (saved) {
+    applyPinToTarget(stop, saved);
+    if (stop.pinSource === 'route-file') delete stop.pinSource;
+    return stop;
+  }
+  const existing = pinFromObject(stop);
+  if (existing) applyPinToTarget(stop, existing);
   return stop;
 }
 

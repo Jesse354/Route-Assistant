@@ -4337,6 +4337,22 @@ await check('route file validator accepts a valid synthetic file and rejects bad
   assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [sampleStop({ t: 'T' })] }))).ok, true);
   assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ date: '2026-02-31' }))).ok, false);
   assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [] }))).error, 'no-stops');
+  const noNotes = sampleStop();
+  delete noNotes.notes;
+  delete noNotes.products;
+  const optional = validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [noNotes] })));
+  assert.equal(optional.ok, true);
+  assert.equal(optional.stops[0].notes, '');
+  assert.deepEqual(optional.stops[0].products, []);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [sampleStop({ notes: 12 })] }))).ok, false);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [sampleStop({ products: '01234' })] }))).ok, false);
+  const typed = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ t: 'T12', account: 99001999 })]
+  })));
+  assert.equal(typed.detail.field, 'account');
+  assert.equal(typed.detail.reason, 'must be a string');
+  assert.equal(typed.detail.t, 'T12');
+  assert.equal(JSON.stringify(typed.detail).includes('99001999'), false);
   const proto = JSON.parse(JSON.stringify(sampleRouteFile()));
   proto.__proto__ = { polluted: true };
   proto.stops[0].__proto__ = { hacked: true };
@@ -4494,21 +4510,206 @@ await check('route file CLI prints counts only and uses exit codes', async () =>
   fs.writeFileSync(bad, JSON.stringify(sampleRouteFile({ kind: 'nope' })));
   const ok = spawnSync(process.execPath, ['tools/validate-route-file.mjs', good], { encoding: 'utf8' });
   const fail = spawnSync(process.execPath, ['tools/validate-route-file.mjs', bad], { encoding: 'utf8' });
+  const typedPath = path.join(dir, 'typed.json');
+  const typedStops = twentySevenStopRoute();
+  typedStops.stops[6] = { ...typedStops.stops[6], t: 'T12', account: 'SECRET-ACCOUNT-VALUE' };
+  fs.writeFileSync(typedPath, JSON.stringify(typedStops));
+  const typed = spawnSync(process.execPath, ['tools/validate-route-file.mjs', typedPath], { encoding: 'utf8' });
   fs.rmSync(dir, { recursive: true, force: true });
   assert.equal(ok.status, 0);
   assert.equal(fail.status === 0, false);
+  assert.equal(typed.status === 0, false);
   assert.match(ok.stdout, /stops: 27/);
+  assert.match(ok.stdout, /importable: 25/);
   assert.match(ok.stdout, /mergesExpected: 2/);
   assert.match(ok.stdout, /tNumbers: /);
   assert.equal(/Sample Stop|SAMPLETOWN|MAIN ST|Side door|Dock /.test(ok.stdout), false);
   assert.equal(/Sample Stop|SAMPLETOWN|MAIN ST/.test(fail.stdout), false);
   assert.match(fail.stdout, /valid: no/);
-  const { routeFileReplaceBlockedText, ROUTE_FILE_FINISHED_HINT } = await import('../src/uiCopy.js');
+  assert.match(typed.stdout, /error: bad-file/);
+  assert.match(typed.stdout, /stop: 7 \(T12\)/);
+  assert.match(typed.stdout, /field: account/);
+  assert.match(typed.stdout, /reason: must be a string of digits/);
+  assert.equal(typed.stdout.includes('SECRET-ACCOUNT-VALUE'), false);
+  assert.equal(typed.stdout.includes('Sample Stop'), false);
+  const { routeFileReplaceBlockedText, routeFileImportedText, ROUTE_FILE_FINISHED_HINT } = await import('../src/uiCopy.js');
   assert.equal(
-    routeFileReplaceBlockedText(1),
-    'This day already has 1 finished stops, so the route can\'t replace it. Import it to another day, or finish today\'s route as is.'
+    routeFileReplaceBlockedText(1, 'Thu, Dec 31'),
+    'Thu, Dec 31 already has 1 finished stop, so this route can\'t replace it. Import it to another day, or keep this day\'s stops.'
   );
+  assert.equal(routeFileImportedText(1, 1), 'Imported 1 stop. 1 same-account stop combined.');
   assert.equal(ROUTE_FILE_FINISHED_HINT, 'This day\'s finished stops can\'t be replaced.');
+});
+
+await check('route file summary counts importable stops after Culligan drops and merges', async () => {
+  const { validateRouteFileText } = await import('../src/routeFile.js');
+  const { sampleRouteFile, sampleStop } = await import('./fixtures/syntheticRouteFile.mjs');
+  const result = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    stops: [
+      sampleStop({ t: 'T3', account: '99001003', name: 'Sample Market', street: '10 SAMPLE RD' }),
+      sampleStop({ t: 'T1', account: '99001001', name: 'Sample Bakery', street: '120 OAK ST' }),
+      sampleStop({ t: 'T2', account: '99001003', name: 'Sample Market', street: '10 SAMPLE RD' }),
+      sampleStop({ t: 'T0', account: '99001009', name: 'Skip Stop', street: '1 SAMPLE ST' }),
+      sampleStop({ t: 'T', account: '99001008', name: 'Bare Stop', street: '2 SAMPLE ST' })
+    ]
+  })));
+  assert.equal(result.ok, true);
+  assert.equal(result.summary.stops, 5);
+  assert.equal(result.summary.importable, 2);
+});
+
+await check('route file import matches the scan path for merge and Per >= 2 flags', async () => {
+  const { validateRouteFileText, mapRouteFileStopToScan } = await import('../src/routeFile.js');
+  const { finalizeClientManifestStops, prepareClientManifestStops } = await import('../src/scanMapping.js');
+  const { flaggedPastDueStops, defaultPastDueReviewSettings } = await import('../src/stopNotes.js');
+  const { sampleRouteFile, sampleStop, scanShapeFromSample } = await import('./fixtures/syntheticRouteFile.mjs');
+  const culligan = { clientPreset: 'culligan', clientName: 'Sample Client' };
+  const rows = [
+    sampleStop({ t: 'T3', account: '99001003', name: 'Sample Market', street: '10 SAMPLE RD', per: 1, notes: 'Front desk', lat: 20.1, lng: -20.1, products: [{ code: '01234', qty: 1 }] }),
+    sampleStop({ t: 'T7', account: '99001003', name: 'Sample Market', street: '10 SAMPLE RD', per: 3, notes: 'Side door', products: [{ code: '04567', qty: 0 }] }),
+    sampleStop({ t: 'T4', account: '99001004', name: 'Sample Cafe', street: '9 PINE ST', per: 2, products: [{ code: '01234', qty: 1 }] })
+  ];
+  const fromFile = finalizeClientManifestStops(
+    validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: rows }))).stops.map(mapRouteFileStopToScan),
+    culligan
+  );
+  const fromScan = finalizeClientManifestStops(
+    prepareClientManifestStops(rows.map(scanShapeFromSample), culligan),
+    culligan
+  );
+  const strip = (stop) => {
+    const copy = { ...stop };
+    delete copy.id;
+    delete copy.statusAt;
+    delete copy.pinSource;
+    delete copy.historyId;
+    return copy;
+  };
+  assert.equal(fromFile.length, fromScan.length);
+  assert.deepEqual(fromFile.map(strip), fromScan.map(strip));
+  const review = defaultPastDueReviewSettings(culligan);
+  assert.deepEqual(
+    flaggedPastDueStops(fromFile, review, culligan).map((s) => s.accountNumber),
+    flaggedPastDueStops(fromScan, review, culligan).map((s) => s.accountNumber)
+  );
+  assert.equal(flaggedPastDueStops(fromFile, review, culligan).some((s) => s.per >= 2 || s.billingPeriod >= 2), true);
+});
+
+await check('route file pins stay route-file after reload and do not write locationPins', async () => {
+  const { validateRouteFileText, mapRouteFileStopToScan } = await import('../src/routeFile.js');
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { applySavedPinToStop, applyPinToTarget, hasCustomPin } = await import('../src/locationPin.js');
+  const { sampleRouteFile, sampleStop, FIXTURE_DATE } = await import('./fixtures/syntheticRouteFile.mjs');
+  await signInCulligan('culligan-route-pin');
+  const pinsBefore = JSON.stringify(Store.get().settings.locationPins || {});
+  const cacheBefore = JSON.stringify(Store.get().geocodeCache || {});
+  const validated = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    date: FIXTURE_DATE,
+    stops: [sampleStop({ lat: 20.25, lng: -20.25 })]
+  })));
+  const mapped = finalizeClientManifestStops(validated.stops.map(mapRouteFileStopToScan), Store.get().profile);
+  Store.update((st) => {
+    st.days[FIXTURE_DATE] = { date: FIXTURE_DATE, stops: [], phaseTimes: {} };
+    for (const row of mapped) {
+      const stop = applySavedPinToStop({
+        id: 'st_route_pin',
+        ...row,
+        status: 'pending',
+        counts: {},
+        pinSet: false,
+        hasCustomPin: false
+      }, st.settings.locationPins || {});
+      if (!hasCustomPin(stop) && row.lat != null && row.lng != null) {
+        applyPinToTarget(stop, { lat: row.lat, lng: row.lng });
+        stop.pinSource = 'route-file';
+      }
+      st.days[FIXTURE_DATE].stops.push(stop);
+    }
+  });
+  await Store.flush();
+  Store.lockSession();
+  await Store.login('culligan-route-pin', 'culligan-pass');
+  const reloaded = Store.getDay(FIXTURE_DATE).stops[0];
+  assert.equal(reloaded.pinSource, 'route-file');
+  assert.equal(reloaded.pinSet, true);
+  assert.equal(reloaded.lat, 20.25);
+  assert.equal(JSON.stringify(Store.get().settings.locationPins || {}), pinsBefore);
+  assert.equal(JSON.stringify(Store.get().geocodeCache || {}), cacheBefore);
+});
+
+await check('replacing a day with the same route file does not duplicate stops', async () => {
+  const { validateRouteFileText, mapRouteFileStopToScan } = await import('../src/routeFile.js');
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { twentySevenStopRoute, FIXTURE_DATE } = await import('./fixtures/syntheticRouteFile.mjs');
+  await signInCulligan('culligan-route-replace');
+  const mapped = finalizeClientManifestStops(
+    validateRouteFileText(JSON.stringify(twentySevenStopRoute())).stops.map(mapRouteFileStopToScan),
+    Store.get().profile
+  );
+  const writeDay = (replace) => {
+    Store.update((st) => {
+      if (!st.days[FIXTURE_DATE] || replace) st.days[FIXTURE_DATE] = { date: FIXTURE_DATE, stops: [], phaseTimes: {} };
+      for (const row of mapped) {
+        st.days[FIXTURE_DATE].stops.push({
+          id: 'st_' + st.days[FIXTURE_DATE].stops.length,
+          ...row,
+          status: 'pending',
+          counts: {}
+        });
+      }
+    });
+  };
+  writeDay(true);
+  const first = Store.getDay(FIXTURE_DATE).stops.map((s) => [s.stopNumber, s.accountNumber, s.address, s.notes].join('|'));
+  writeDay(true);
+  const second = Store.getDay(FIXTURE_DATE).stops.map((s) => [s.stopNumber, s.accountNumber, s.address, s.notes].join('|'));
+  assert.equal(first.length, 25);
+  assert.deepEqual(second, first);
+  assert.equal(new Set(second).size, second.length);
+});
+
+await check('copying a day drops route-file pins and a later driver pin still persists', async () => {
+  await signInCulligan('culligan-route-copy');
+  Store.update((st) => {
+    st.days['2026-12-31'] = {
+      date: '2026-12-31',
+      stops: [{
+        id: 'st_file_pin',
+        stopNumber: 'T4',
+        code: 'T4',
+        customerName: 'Sample Bakery',
+        name: 'Sample Bakery',
+        address: '120 OAK ST, SAMPLETOWN, ZZ 00000',
+        notes: '',
+        accountNumber: '99001004',
+        status: 'attempted',
+        lat: 20.25,
+        lng: -20.25,
+        pinSet: true,
+        hasCustomPin: true,
+        locationPin: { lat: 20.25, lng: -20.25 },
+        pinSource: 'route-file',
+        counts: {}
+      }],
+      phaseTimes: {}
+    };
+  });
+  const copied = Store.carryoverStops('2027-01-02', { sourceDate: '2026-12-31' });
+  assert.equal(copied.copiedCount, 1);
+  const next = Store.getDay('2027-01-02').stops[0];
+  assert.equal(next.pinSource === 'route-file', false);
+  assert.equal(next.pinSet === true, false);
+  assert.equal(next.lat, null);
+  assert.equal(next.lng, null);
+  Store.setStopLocationPin(next.id, 21.5, -21.5, '2027-01-02');
+  await Store.flush();
+  Store.lockSession();
+  await Store.login('culligan-route-copy', 'culligan-pass');
+  const saved = Store.getDay('2027-01-02').stops[0];
+  assert.equal(saved.pinSet, true);
+  assert.equal(saved.lat, 21.5);
+  assert.equal(saved.pinSource === 'route-file', false);
+  assert.equal(Object.keys(Store.get().settings.locationPins || {}).length > 0, true);
 });
 
 console.log('\n' + passed + ' unit checks passed');

@@ -36,8 +36,17 @@ const ZIP_RE = /^\d{5}(?:-?\d{4})?$/;
 const PRODUCT_RE = /^\d{5}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-function fail(code) {
-  return { ok: false, error: code, date: '', stops: [], summary: emptySummary() };
+function fail(code, detail = null) {
+  const out = { ok: false, error: code, date: '', stops: [], summary: emptySummary() };
+  if (detail) out.detail = detail;
+  return out;
+}
+
+function detailOf({ stopIndex = null, t = '', field = '', reason = '' } = {}) {
+  const detail = { field, reason };
+  if (stopIndex != null) detail.stopIndex = stopIndex;
+  if (typeof t === 'string' && T_RE.test(t)) detail.t = t;
+  return detail;
 }
 
 function emptySummary() {
@@ -46,6 +55,7 @@ function emptySummary() {
     withPins: 0,
     badPinsDropped: 0,
     mergesExpected: 0,
+    importable: 0,
     perAtLeast2: 0,
     warnings: 0,
     tNumbers: []
@@ -91,45 +101,125 @@ function validCoordPair(lat, lng) {
   return true;
 }
 
-function readProducts(raw) {
-  if (!Array.isArray(raw)) return null;
+function readProducts(raw, stopIndex, t) {
+  if (!Array.isArray(raw)) return { detail: detailOf({ stopIndex, t, field: 'products', reason: 'must be an array' }) };
   if (raw.length > ROUTE_FILE_MAX_PRODUCTS) return { tooMany: true };
   const products = [];
-  for (const item of raw) {
-    if (!isPlainObject(item)) return null;
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!isPlainObject(item)) {
+      return { detail: detailOf({ stopIndex, t, field: 'products', reason: 'must be an object' }) };
+    }
     const code = ownValue(item, 'code');
     const qty = ownValue(item, 'qty');
-    if (typeof code !== 'string' || !PRODUCT_RE.test(code)) return null;
-    if (typeof qty !== 'number' || !Number.isInteger(qty) || qty < 0 || qty > 999) return null;
+    if (typeof code !== 'string') {
+      return { detail: detailOf({ stopIndex, t, field: 'code', reason: 'must be a string' }) };
+    }
+    if (!PRODUCT_RE.test(code)) {
+      return { detail: detailOf({ stopIndex, t, field: 'code', reason: 'not 5 digits' }) };
+    }
+    if (typeof qty !== 'number' || !Number.isInteger(qty) || qty < 0 || qty > 999) {
+      return { detail: detailOf({ stopIndex, t, field: 'qty', reason: 'must be an integer from 0 to 999' }) };
+    }
     products.push({ code, qty });
   }
   return { products };
 }
 
-function readStop(raw) {
-  if (!isPlainObject(raw)) return null;
-  const t = ownValue(raw, 't');
+function readRequiredString(raw, key, max, stopIndex, t, reason) {
+  const value = ownValue(raw, key);
+  if (typeof value !== 'string') return { detail: detailOf({ stopIndex, t, field: key, reason: 'must be a string' }) };
+  if (value.length > max) return { detail: detailOf({ stopIndex, t, field: key, reason: 'too long' }) };
+  if (reason && !reason(value)) return { detail: detailOf({ stopIndex, t, field: key, reason: reason.label }) };
+  return { value };
+}
+
+function readStop(raw, stopIndex) {
+  if (!isPlainObject(raw)) {
+    return { detail: detailOf({ stopIndex, field: 'stop', reason: 'must be an object' }) };
+  }
+  const tRaw = ownValue(raw, 't');
+  const tSafe = typeof tRaw === 'string' && T_RE.test(tRaw) ? tRaw : '';
+  if (typeof tRaw !== 'string') {
+    return { detail: detailOf({ stopIndex, field: 't', reason: 'must be a string' }) };
+  }
+  if (tRaw.length > ROUTE_FILE_T_MAX) {
+    return { detail: detailOf({ stopIndex, t: tSafe, field: 't', reason: 'too long' }) };
+  }
+  if (!T_RE.test(tRaw)) {
+    return { detail: detailOf({ stopIndex, field: 't', reason: 'must match T and up to 3 digits' }) };
+  }
+
   const account = ownValue(raw, 'account');
-  const name = cappedString(ownValue(raw, 'name'), ROUTE_FILE_NAME_MAX);
-  const street = cappedString(ownValue(raw, 'street'), ROUTE_FILE_STREET_MAX);
-  const city = cappedString(ownValue(raw, 'city'), ROUTE_FILE_CITY_MAX);
+  if (typeof account !== 'string') {
+    return { detail: detailOf({ stopIndex, t: tRaw, field: 'account', reason: 'must be a string' }) };
+  }
+  if (account.length > ROUTE_FILE_ACCOUNT_MAX) {
+    return { detail: detailOf({ stopIndex, t: tRaw, field: 'account', reason: 'too long' }) };
+  }
+  if (!ACCOUNT_RE.test(account)) {
+    return { detail: detailOf({ stopIndex, t: tRaw, field: 'account', reason: 'must be a string of digits' }) };
+  }
+
+  const nameRead = readRequiredString(raw, 'name', ROUTE_FILE_NAME_MAX, stopIndex, tRaw);
+  if (nameRead.detail) return nameRead;
+  const streetRead = readRequiredString(raw, 'street', ROUTE_FILE_STREET_MAX, stopIndex, tRaw);
+  if (streetRead.detail) return streetRead;
+  const cityRead = readRequiredString(raw, 'city', ROUTE_FILE_CITY_MAX, stopIndex, tRaw);
+  if (cityRead.detail) return cityRead;
+
   const state = ownValue(raw, 'state');
+  if (typeof state !== 'string') {
+    return { detail: detailOf({ stopIndex, t: tRaw, field: 'state', reason: 'must be a string' }) };
+  }
+  if (state.length > ROUTE_FILE_STATE_MAX || !STATE_RE.test(state)) {
+    return { detail: detailOf({ stopIndex, t: tRaw, field: 'state', reason: 'must be 2 letters' }) };
+  }
+
   const zip = ownValue(raw, 'zip');
+  if (typeof zip !== 'string') {
+    return { detail: detailOf({ stopIndex, t: tRaw, field: 'zip', reason: 'must be a string' }) };
+  }
+  if (zip.length > ROUTE_FILE_ZIP_MAX) {
+    return { detail: detailOf({ stopIndex, t: tRaw, field: 'zip', reason: 'too long' }) };
+  }
+  if (!ZIP_RE.test(zip)) {
+    return { detail: detailOf({ stopIndex, t: tRaw, field: 'zip', reason: 'must be 5 or 9 digits' }) };
+  }
+
   const per = ownValue(raw, 'per');
-  const notes = cappedString(ownValue(raw, 'notes'), ROUTE_FILE_NOTES_MAX);
-  const productsRead = readProducts(ownValue(raw, 'products'));
-  if (typeof t !== 'string' || t.length > ROUTE_FILE_T_MAX || !T_RE.test(t)) return null;
-  if (typeof account !== 'string' || account.length > ROUTE_FILE_ACCOUNT_MAX || !ACCOUNT_RE.test(account)) return null;
-  if (name == null || street == null || city == null || notes == null) return null;
-  if (typeof state !== 'string' || state.length > ROUTE_FILE_STATE_MAX || !STATE_RE.test(state)) return null;
-  if (typeof zip !== 'string' || zip.length > ROUTE_FILE_ZIP_MAX || !ZIP_RE.test(zip)) return null;
-  if (typeof per !== 'number' || !Number.isInteger(per) || per < 0 || per > 99) return null;
-  if (!productsRead || productsRead.tooMany) return productsRead && productsRead.tooMany ? { tooMany: true } : null;
+  if (typeof per !== 'number' || !Number.isInteger(per) || per < 0 || per > 99) {
+    return { detail: detailOf({ stopIndex, t: tRaw, field: 'per', reason: 'must be an integer from 0 to 99' }) };
+  }
+
+  let notes = '';
+  if (Object.prototype.hasOwnProperty.call(raw, 'notes')) {
+    const notesRaw = ownValue(raw, 'notes');
+    if (typeof notesRaw !== 'string') {
+      return { detail: detailOf({ stopIndex, t: tRaw, field: 'notes', reason: 'must be a string' }) };
+    }
+    if (notesRaw.length > ROUTE_FILE_NOTES_MAX) {
+      return { detail: detailOf({ stopIndex, t: tRaw, field: 'notes', reason: 'too long' }) };
+    }
+    notes = notesRaw;
+  }
+
+  let products = [];
+  if (Object.prototype.hasOwnProperty.call(raw, 'products')) {
+    const productsRead = readProducts(ownValue(raw, 'products'), stopIndex, tRaw);
+    if (productsRead.tooMany) return { tooMany: true };
+    if (productsRead.detail) return productsRead;
+    products = productsRead.products;
+  }
 
   const willCallRaw = ownValue(raw, 'willCall');
   const starredRaw = ownValue(raw, 'starred');
-  if (willCallRaw !== undefined && typeof willCallRaw !== 'boolean') return null;
-  if (starredRaw !== undefined && typeof starredRaw !== 'boolean') return null;
+  if (willCallRaw !== undefined && typeof willCallRaw !== 'boolean') {
+    return { detail: detailOf({ stopIndex, t: tRaw, field: 'willCall', reason: 'must be a boolean' }) };
+  }
+  if (starredRaw !== undefined && typeof starredRaw !== 'boolean') {
+    return { detail: detailOf({ stopIndex, t: tRaw, field: 'starred', reason: 'must be a boolean' }) };
+  }
 
   const hasLat = Object.prototype.hasOwnProperty.call(raw, 'lat') && !BLOCKED_KEYS.has('lat');
   const hasLng = Object.prototype.hasOwnProperty.call(raw, 'lng') && !BLOCKED_KEYS.has('lng');
@@ -144,15 +234,15 @@ function readStop(raw) {
 
   return {
     stop: {
-      t,
+      t: tRaw,
       account,
-      name,
-      street,
-      city,
+      name: nameRead.value,
+      street: streetRead.value,
+      city: cityRead.value,
       state: state.toUpperCase(),
       zip,
       per,
-      products: productsRead.products,
+      products,
       notes,
       willCall: willCallRaw === true,
       starred: starredRaw === true,
@@ -178,7 +268,7 @@ export function productDisplayCode(product) {
   const code = String(product && product.code || '');
   const qty = product && product.qty;
   if (!code) return '';
-  if (qty == null || qty === 1) return code;
+  if (qty == null) return code;
   return code + ' x' + qty;
 }
 
@@ -188,7 +278,6 @@ export function mapRouteFileStopToScan(stop) {
     stopNumber: stop.t,
     code: stop.t,
     accountNumber: stop.account,
-    account: stop.account,
     customerName: stop.name,
     name: stop.name,
     address: routeFileAddress(stop),
@@ -246,9 +335,11 @@ export function summarizeRouteFile(stops, profile = { clientPreset: 'culligan' }
     }
   }
   const mergesExpected = countMerges(scanStops, profile);
+  const importable = finalizeClientManifestStops(scanStops, profile).length;
   const warnings = badPinsDropped + duplicateAccountWarnings(list);
   return {
     stops: list.length,
+    importable,
     withPins,
     badPinsDropped,
     mergesExpected,
@@ -266,29 +357,39 @@ export function validateRouteFileText(text, { byteLength = null, profile = { cli
   try {
     parsed = JSON.parse(raw);
   } catch (_) {
-    return fail(ROUTE_FILE_ERROR_BAD);
+    return fail(ROUTE_FILE_ERROR_BAD, detailOf({ field: 'file', reason: 'must be valid JSON' }));
   }
   return validateRouteFileObject(parsed, { profile });
 }
 
 export function validateRouteFileObject(parsed, { profile = { clientPreset: 'culligan' } } = {}) {
-  if (!isPlainObject(parsed)) return fail(ROUTE_FILE_ERROR_BAD);
+  if (!isPlainObject(parsed)) {
+    return fail(ROUTE_FILE_ERROR_BAD, detailOf({ field: 'file', reason: 'must be an object' }));
+  }
   const kind = ownValue(parsed, 'kind');
   const version = ownValue(parsed, 'version');
   const date = ownValue(parsed, 'date');
   const stopsRaw = ownValue(parsed, 'stops');
-  if (kind !== ROUTE_FILE_KIND) return fail(ROUTE_FILE_ERROR_BAD);
-  if (version !== ROUTE_FILE_VERSION) return fail(ROUTE_FILE_ERROR_BAD);
-  if (!isRealDate(date)) return fail(ROUTE_FILE_ERROR_BAD);
-  if (!Array.isArray(stopsRaw)) return fail(ROUTE_FILE_ERROR_BAD);
+  if (kind !== ROUTE_FILE_KIND) {
+    return fail(ROUTE_FILE_ERROR_BAD, detailOf({ field: 'kind', reason: 'must be route-assistant-route' }));
+  }
+  if (version !== ROUTE_FILE_VERSION) {
+    return fail(ROUTE_FILE_ERROR_BAD, detailOf({ field: 'version', reason: 'must be 1' }));
+  }
+  if (!isRealDate(date)) {
+    return fail(ROUTE_FILE_ERROR_BAD, detailOf({ field: 'date', reason: 'must be a real YYYY-MM-DD date' }));
+  }
+  if (!Array.isArray(stopsRaw)) {
+    return fail(ROUTE_FILE_ERROR_BAD, detailOf({ field: 'stops', reason: 'must be an array' }));
+  }
   if (stopsRaw.length > ROUTE_FILE_MAX_STOPS) return fail(ROUTE_FILE_ERROR_TOO_LARGE);
   if (!stopsRaw.length) return fail(ROUTE_FILE_ERROR_NO_STOPS);
 
   const stops = [];
-  for (const raw of stopsRaw) {
-    const read = readStop(raw);
-    if (!read) return fail(ROUTE_FILE_ERROR_BAD);
+  for (let i = 0; i < stopsRaw.length; i++) {
+    const read = readStop(stopsRaw[i], i);
     if (read.tooMany) return fail(ROUTE_FILE_ERROR_TOO_LARGE);
+    if (read.detail) return fail(ROUTE_FILE_ERROR_BAD, read.detail);
     stops.push(read.stop);
   }
 
@@ -304,13 +405,24 @@ export function validateRouteFileObject(parsed, { profile = { clientPreset: 'cul
 export function formatRouteFileCliSummary(result) {
   if (!result || !result.ok) {
     const code = result && result.error ? result.error : ROUTE_FILE_ERROR_BAD;
-    return 'valid: no\nerror: ' + code + '\n';
+    const lines = ['valid: no', 'error: ' + code];
+    const detail = result && result.detail && typeof result.detail === 'object' ? result.detail : null;
+    if (detail) {
+      if (detail.stopIndex != null && Number.isInteger(detail.stopIndex)) {
+        let stopLine = 'stop: ' + (detail.stopIndex + 1);
+        if (typeof detail.t === 'string' && T_RE.test(detail.t)) stopLine += ' (' + detail.t + ')';
+        lines.push(stopLine);
+      }
+      if (detail.field) lines.push('field: ' + detail.field);
+      if (detail.reason) lines.push('reason: ' + detail.reason);
+    }
+    return lines.join('\n') + '\n';
   }
   const s = result.summary || emptySummary();
   return [
     'valid: yes',
     'stops: ' + s.stops,
-    'withPins: ' + s.withPins,
+    'importable: ' + s.importable,
     'badPinsDropped: ' + s.badPinsDropped,
     'mergesExpected: ' + s.mergesExpected,
     'perAtLeast2: ' + s.perAtLeast2,

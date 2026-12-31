@@ -2706,6 +2706,9 @@ try {
     await p.waitForSelector('label[for="route-file-input"]', { timeout: 15000 });
     const importButtons = await p.locator('label[for="route-file-input"]').count();
     record('Import route button is visible on the empty Route screen', importButtons >= 1);
+    const filledImport = await p.locator('label.btn[for="route-file-input"]:not(.ghost)').count();
+    const ghostImport = await p.locator('label.btn.ghost[for="route-file-input"]').count();
+    record('empty card keeps the only filled Import route button', filledImport === 1 && ghostImport === 1, 'filled=' + filledImport + ' ghost=' + ghostImport);
     const importBox = await p.locator('label[for="route-file-input"]').first().boundingBox();
     record('Import route control is at least 44 px tall', !!(importBox && importBox.height >= 44), importBox ? String(importBox.height) : 'missing');
 
@@ -2753,6 +2756,11 @@ try {
       finishedHint.includes("This day's finished stops can't be replaced.") &&
         (await p.locator('label[for="route-file-input"]').count()) >= 1
     );
+    record(
+      'Undo import is unavailable after a stop is completed and the completion is kept',
+      (await p.locator('[data-action="undo-route-file"]').count()) === 0 &&
+        (await p.locator('.stop.done').count()) >= 1
+    );
     const beforeBlocked = await p.evaluate(async () => {
       const { Store } = await import('./src/store.js');
       return JSON.stringify((Store.getDay(document.querySelector('#route-date').value) || {}).stops || []);
@@ -2760,9 +2768,14 @@ try {
     await p.setInputFiles('#route-file-input', goodPath);
     await p.waitForSelector('[data-action="route-file-cancel"]');
     const blockedCopy = await p.locator('#sheet-root').innerText();
+    const viewedLabel = await p.evaluate(() => {
+      const key = document.querySelector('#route-date').value;
+      const [y, m, d] = key.split('-').map(Number);
+      return new Date(y, m - 1, d).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+    });
     record(
       'finished target day shows the blocked-replace sheet',
-      blockedCopy.includes('This day already has 1 finished stops, so the route can\'t replace it.') &&
+      blockedCopy.includes(viewedLabel + ' already has 1 finished stop, so this route can\'t replace it.') &&
         blockedCopy.includes('OK') &&
         (await p.locator('[data-action="route-file-replace"]').count()) === 0,
       blockedCopy.slice(0, 220)
@@ -2782,10 +2795,15 @@ try {
     await p.setInputFiles('#route-file-input', otherPath);
     await p.waitForSelector('[data-action="route-file-use-date"]');
     const dateCopy = await p.locator('#sheet-root').innerText();
+    const otherLabel = await p.evaluate((key) => {
+      const [y, m, d] = key.split('-').map(Number);
+      return new Date(y, m - 1, d).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+    }, OTHER_DATE);
     record(
       'date mismatch asks before writing to another day',
-      dateCopy.includes('This route is for ' + OTHER_DATE + '. Import it to that day?') &&
-        dateCopy.includes('Import to ' + OTHER_DATE),
+      dateCopy.includes('This route is for ' + otherLabel + '. Import it to that day?') &&
+        dateCopy.includes('Import to ' + otherLabel) &&
+        dateCopy.includes(OTHER_DATE) === false,
       dateCopy.slice(0, 180)
     );
     await p.click('[data-action="route-file-use-date"]');
@@ -2802,7 +2820,7 @@ try {
     const badPath = path.join('/tmp', 'synthetic-route-bad.json');
     fs.writeFileSync(badPath, '{not json');
     await p.setInputFiles('#route-file-input', badPath);
-    await p.waitForSelector('#toast:not([hidden])');
+    await p.waitForFunction(() => ((document.querySelector('#toast') || {}).textContent || '').includes("This file isn't a Route Assistant route."));
     const badToast = await p.locator('#toast').innerText();
     record('malformed route file shows the fixed error', badToast.includes("This file isn't a Route Assistant route."), badToast);
     record('route file QA has zero console errors', errors.length === 0, errors.join(' | '));

@@ -31,7 +31,7 @@ export function sampleRouteFile(overrides = {}) {
 }
 
 export function scanShapeFromSample(stop = sampleStop()) {
-  const codes = (stop.products || []).map((item) => (item.qty === 1 ? item.code : item.code + ' x' + item.qty));
+  const codes = (stop.products || []).map((item) => item.code + ' x' + item.qty);
   const mapped = {
     stopNumber: stop.t,
     code: stop.t,

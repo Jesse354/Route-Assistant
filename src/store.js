@@ -358,11 +358,14 @@ function normalizeStop(stop) {
   stop.lat = toNumOrNull(stop.lat);
   stop.lng = toNumOrNull(stop.lng);
   const stopPin = pinFromObject(stop);
+  const pinSource = stop.pinSource === 'route-file' ? 'route-file' : '';
   if (stopPin) applyPinToTarget(stop, stopPin);
   else {
     stop.pinSet = false;
     stop.hasCustomPin = false;
   }
+  if (stopPin && pinSource === 'route-file') stop.pinSource = 'route-file';
+  else delete stop.pinSource;
   stop.counts = stop.counts && typeof stop.counts === 'object' ? stop.counts : {};
   stop.bottleReturns = stop.bottleReturns !== null && stop.bottleReturns !== undefined && stop.bottleReturns !== '' && Number.isFinite(Number(stop.bottleReturns)) ? Math.trunc(Number(stop.bottleReturns)) : 0;
   stop.bottleReturnsManuallyEdited = !!stop.bottleReturnsManuallyEdited;
@@ -1496,6 +1499,7 @@ export const Store = {
     let found = null;
     const applyTo = (stop) => {
       applyPinToTarget(stop, pin);
+      delete stop.pinSource;
       state.settings.locationPins = writeLocationPinKeys(state.settings.locationPins, stop, pin);
       found = stop;
     };
@@ -1529,6 +1533,7 @@ export const Store = {
       found = stop;
       state.settings.locationPins = writeLocationPinKeys(state.settings.locationPins, stop, null);
       applyPinToTarget(stop, null);
+      delete stop.pinSource;
       stop.lat = null;
       stop.lng = null;
     }
@@ -1786,6 +1791,7 @@ export const Store = {
       const sig = stopSignature(s);
       if (existingSigs.has(sig)) continue;
       existingSigs.add(sig);
+      const filePin = s.pinSource === 'route-file';
       targetDay.stops.push({
         id: makeUid('st'),
         stopNumber: asStopNumber(s.stopNumber || s.code),
@@ -1801,11 +1807,11 @@ export const Store = {
         pastDueKept: false,
         tags: Array.isArray(s.tags) ? [...s.tags] : [],
         willCall: !!s.willCall,
-        lat: toNumOrNull(s.lat),
-        lng: toNumOrNull(s.lng),
-        pinSet: s.pinSet === true,
-        hasCustomPin: s.hasCustomPin === true || s.pinSet === true,
-        locationPin: s.locationPin && typeof s.locationPin === 'object' ? { lat: s.locationPin.lat, lng: s.locationPin.lng } : undefined,
+        lat: filePin ? null : toNumOrNull(s.lat),
+        lng: filePin ? null : toNumOrNull(s.lng),
+        pinSet: filePin ? false : s.pinSet === true,
+        hasCustomPin: filePin ? false : (s.hasCustomPin === true || s.pinSet === true),
+        locationPin: filePin ? undefined : (s.locationPin && typeof s.locationPin === 'object' ? { lat: s.locationPin.lat, lng: s.locationPin.lng } : undefined),
         status: 'pending',
         statusAt: null,
         counts: {},
