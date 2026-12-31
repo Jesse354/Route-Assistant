@@ -92,6 +92,7 @@ import {
 import {
   ROUTE_FILE_MAX_BYTES,
   mapRouteFileStopToScan,
+  validatePastedRouteText,
   validateRouteFileText
 } from './routeFile.js';
 import {
@@ -126,9 +127,12 @@ import {
   ROUTE_COPY,
   optimizeWarningCounts,
   ROUTE_FILE_IMPORT,
+  ROUTE_FILE_PASTE,
+  ROUTE_FILE_PASTE_HINT,
+  ROUTE_FILE_PASTE_IMPORT,
+  ROUTE_FILE_PASTE_CANCEL,
   ROUTE_FILE_BAD,
   ROUTE_FILE_TOO_LARGE,
-  ROUTE_FILE_NO_STOPS,
   ROUTE_FILE_REPLACE_CONFIRM,
   ROUTE_FILE_REPLACE_CANCEL,
   ROUTE_FILE_REPLACE_BLOCKED_OK,
@@ -139,6 +143,7 @@ import {
   routeFileReplaceBlockedText,
   routeFileDateAskText,
   routeFileDateConfirmText,
+  routeFileUserError,
   streetGroupingStatusText
 } from './uiCopy.js';
 import {
@@ -925,7 +930,7 @@ function renderRoute() {
 
   html += '<div class="grid-2 mb-8">' +
     '<button class="btn" data-action="add-stop">+ Add Stop</button>' +
-    '<label class="btn ghost" for="route-file-input">' + esc(ROUTE_FILE_IMPORT) + '</label>' +
+    '<button class="btn ghost" data-action="paste-route">' + esc(ROUTE_FILE_PASTE) + '</button>' +
   '</div>' +
   (dayHasFinishedStops(stops) ? '<p class="muted small mb-8">' + esc(ROUTE_FILE_FINISHED_HINT) + '</p>' : '') +
   '<div class="grid-2 mb-8">' +
@@ -945,7 +950,8 @@ function renderRoute() {
   if (!stops.length) {
     html += '<div class="card empty"><div class="big">&#128666;</div><h2>No stops yet</h2>' +
       '<p class="muted">Add stops one at a time, paste your day\'s list, or scan a paper manifest.</p>' +
-      '<label class="btn block" for="route-file-input">' + esc(ROUTE_FILE_IMPORT) + '</label>' +
+      '<button class="btn block" data-action="paste-route">' + esc(ROUTE_FILE_PASTE) + '</button>' +
+      '<label class="btn ghost block mt-8" for="route-file-input">' + esc(ROUTE_FILE_IMPORT) + '</label>' +
       '<button class="btn outline mt-8" data-action="load-sample">Load Sample Route</button></div>';
     return html;
   }
@@ -1328,6 +1334,11 @@ function emptyScanState() {
   return { busy: false, error: '', preview: '', progress: '', pages: [], imported: false, reviewStops: [] };
 }
 
+function clearPasteRouteText() {
+  const area = $('#route-paste-text');
+  if (area) area.value = '';
+}
+
 function closeSheet() {
   abortAiRequest();
   scanGeneration += 1;
@@ -1335,6 +1346,7 @@ function closeSheet() {
   scanState.busy = false;
   resetScanPages(scanState.pages);
   scanState = emptyScanState();
+  clearPasteRouteText();
   $('#sheet-root').innerHTML = '';
 }
 
@@ -1539,6 +1551,7 @@ function clearSessionBuffers() {
   if (cameraFallback) cameraFallback.value = '';
   if (uploadInput) uploadInput.value = '';
   if (routeFileInput) routeFileInput.value = '';
+  clearPasteRouteText();
 }
 
 function logoutNow() {
@@ -1709,6 +1722,7 @@ function attemptedSheet(stop) {
 function moreRouteSheet() {
   const stops = stopsOf();
   openSheet('<h2>Route options</h2><div class="stack">' +
+    '<label class="btn ghost block" for="route-file-input">' + esc(ROUTE_FILE_IMPORT) + '</label>' +
     '<button class="btn ghost block" data-action="import">Paste / Import</button>' +
     '<button class="btn ghost block" data-action="reverse-pending"' + (stops.length < 2 ? ' disabled' : '') + '>Reverse pending stops</button>' +
     '<button class="btn ghost block" data-action="sort-code"' + (stops.length < 2 ? ' disabled' : '') + '>Sort by stop code</button>' +
@@ -2113,10 +2127,64 @@ function finishedStopCount(stops) {
   return (Array.isArray(stops) ? stops : []).filter((stop) => stop && (stop.status === 'done' || stop.status === 'attempted')).length;
 }
 
-function routeFileErrorText(code) {
-  if (code === 'too-large') return ROUTE_FILE_TOO_LARGE;
-  if (code === 'no-stops') return ROUTE_FILE_NO_STOPS;
-  return ROUTE_FILE_BAD;
+function syncPasteImportButton() {
+  const area = $('#route-paste-text');
+  const btn = document.querySelector('[data-action="route-paste-import"]');
+  if (!btn) return;
+  btn.disabled = !String(area && area.value || '').trim();
+}
+
+function showPasteRouteError(message) {
+  const box = $('#route-paste-error');
+  if (!box) return;
+  box.hidden = false;
+  box.textContent = String(message || '');
+}
+
+function pasteRouteSheet() {
+  if (Store.needsLogin() || Store.isLocked()) return;
+  openSheet('<h2>' + esc(ROUTE_FILE_PASTE) + '</h2>' +
+    '<p class="muted small">' + esc(ROUTE_FILE_PASTE_HINT) + '</p>' +
+    '<textarea id="route-paste-text" class="mono" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>' +
+    '<div id="route-paste-error" class="notice warn" hidden></div>' +
+    '<div class="sheet-actions">' +
+      '<button class="btn ghost" data-action="route-paste-cancel">' + esc(ROUTE_FILE_PASTE_CANCEL) + '</button>' +
+      '<button class="btn" data-action="route-paste-import" disabled>' + esc(ROUTE_FILE_PASTE_IMPORT) + '</button>' +
+    '</div>');
+  syncPasteImportButton();
+}
+
+function acceptValidatedRouteFile(result) {
+  pendingRouteFile = {
+    date: result.date,
+    stops: result.stops,
+    summary: result.summary
+  };
+  if (result.date !== selectedDate) {
+    routeFileDateSheet(result.date);
+    return;
+  }
+  proceedRouteFileImport(selectedDate);
+}
+
+function importPastedRoute() {
+  if (Store.needsLogin() || Store.isLocked()) return;
+  const area = $('#route-paste-text');
+  let text = area ? String(area.value || '') : '';
+  if (!text.trim()) {
+    text = '';
+    syncPasteImportButton();
+    return;
+  }
+  const result = validatePastedRouteText(text, { profile: profile() });
+  text = '';
+  if (!result.ok) {
+    showPasteRouteError(routeFileUserError(result));
+    return;
+  }
+  clearPasteRouteText();
+  closeSheet();
+  acceptValidatedRouteFile(result);
 }
 
 function dropPendingRouteFile() {
@@ -2226,19 +2294,10 @@ async function readRouteFile(file) {
   const result = validateRouteFileText(text, { byteLength: file.size, profile: profile() });
   text = '';
   if (!result.ok) {
-    toast(routeFileErrorText(result.error));
+    toast(routeFileUserError(result));
     return;
   }
-  pendingRouteFile = {
-    date: result.date,
-    stops: result.stops,
-    summary: result.summary
-  };
-  if (result.date !== selectedDate) {
-    routeFileDateSheet(result.date);
-    return;
-  }
-  proceedRouteFileImport(selectedDate);
+  acceptValidatedRouteFile(result);
 }
 
 function pastDueReviewSheet() {
@@ -3294,6 +3353,16 @@ document.addEventListener('click', async (e) => {
   }
 
   if (a === 'import') { importSheet(); return; }
+  if (a === 'paste-route') { pasteRouteSheet(); return; }
+  if (a === 'route-paste-cancel') {
+    clearPasteRouteText();
+    closeSheet();
+    return;
+  }
+  if (a === 'route-paste-import') {
+    importPastedRoute();
+    return;
+  }
   if (a === 'route-file-cancel') {
     dropPendingRouteFile();
     closeSheet();
@@ -3956,6 +4025,7 @@ document.addEventListener('change', (e) => {
     disarmIntentionalPicker();
     const file = el.files[0];
     el.value = '';
+    closeSheet();
     readRouteFile(file);
     return;
   }
@@ -4018,6 +4088,10 @@ document.addEventListener('input', (e) => {
   }
   if (e.target.id === 'today-search') {
     setTodaySearchQuery(e.target.value);
+    return;
+  }
+  if (e.target && e.target.id === 'route-paste-text') {
+    syncPasteImportButton();
     return;
   }
   if (e.target && e.target.dataset && e.target.dataset.reviewAccount != null) {

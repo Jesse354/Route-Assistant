@@ -75,6 +75,12 @@ export function timeWindowWarningText(kind) {
 
 // Route-file import copy. Placeholder pending Jesse's approval.
 export const ROUTE_FILE_IMPORT = 'Import route';
+export const ROUTE_FILE_PASTE = 'Paste route';
+export const ROUTE_FILE_PASTE_HINT = 'Paste the route text from Adam.';
+export const ROUTE_FILE_PASTE_IMPORT = 'Import';
+export const ROUTE_FILE_PASTE_CANCEL = 'Cancel';
+export const ROUTE_FILE_DETAIL_WITH_T = 'Stop {n} ({t}): {field}, {reason}.';
+export const ROUTE_FILE_DETAIL_NO_T = 'Stop {n}: {field}, {reason}.';
 export const ROUTE_FILE_BAD = 'This file isn\'t a Route Assistant route.';
 export const ROUTE_FILE_TOO_LARGE = 'This route file is too large to import.';
 export const ROUTE_FILE_NO_STOPS = 'This route has no stops.';
@@ -122,6 +128,36 @@ export function routeFileDateAskText(date) {
 
 export function routeFileDateConfirmText(date) {
   return ROUTE_FILE_DATE_CONFIRM.replace('{date}', String(date == null ? '' : date));
+}
+
+export function routeFileDetailLine(detail) {
+  if (!detail || typeof detail !== 'object') return '';
+  if (detail.stopIndex == null || !Number.isInteger(detail.stopIndex) || detail.stopIndex < 0) return '';
+  const field = String(detail.field || '');
+  const reason = String(detail.reason || '');
+  if (!field || !reason) return '';
+  const n = String(detail.stopIndex + 1);
+  const t = typeof detail.t === 'string' && /^T\d{0,3}$/.test(detail.t) ? detail.t : '';
+  if (t) {
+    return ROUTE_FILE_DETAIL_WITH_T
+      .replace('{n}', n)
+      .replace('{t}', t)
+      .replace('{field}', field)
+      .replace('{reason}', reason);
+  }
+  return ROUTE_FILE_DETAIL_NO_T
+    .replace('{n}', n)
+    .replace('{field}', field)
+    .replace('{reason}', reason);
+}
+
+export function routeFileUserError(result) {
+  const code = result && result.error;
+  let base = ROUTE_FILE_BAD;
+  if (code === 'too-large') base = ROUTE_FILE_TOO_LARGE;
+  else if (code === 'no-stops') base = ROUTE_FILE_NO_STOPS;
+  const line = routeFileDetailLine(result && result.detail);
+  return line ? base + ' ' + line : base;
 }
 
 export function optimizeWarningCounts(stops) {

@@ -2310,7 +2310,7 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.12\.7/);
+  assert.match(sw, /route-assistant-app-v2\.12\.8/);
   assert.match(sw, /src\/routeFile\.js/);
   assert.match(sw, /src\/locationPin\.js/);
   assert.match(sw, /src\/manifestScan\.js/);
@@ -4448,6 +4448,19 @@ await check('route file import uses the scan path, merges, pins, and never calls
     assert.equal(fromJson[0].address, fromScan[0].address);
     assert.equal(fromJson[0].notes, fromScan[0].notes);
     assert.deepEqual(fromJson[0].mergedStopNumbers, fromScan[0].mergedStopNumbers);
+    const noQtyPair = [
+      sampleStop({ t: 'T3', account: '99001003', name: 'Sample Market', street: '10 SAMPLE RD', products: [{ code: '12180' }] }),
+      sampleStop({ t: 'T7', account: '99001003', name: 'Sample Market', street: '10 SAMPLE RD', products: [{ code: '04567' }] })
+    ];
+    const noQtyFile = finalizeClientManifestStops(
+      validateRouteFileText(JSON.stringify(sampleRouteFile({ date: FIXTURE_DATE, stops: noQtyPair }))).stops.map(mapRouteFileStopToScan),
+      culligan
+    );
+    const noQtyScan = finalizeClientManifestStops(noQtyPair.map(scanShapeFromSample), culligan);
+    assert.equal(noQtyFile.length, 1);
+    assert.deepEqual(noQtyFile[0].tags, noQtyScan[0].tags);
+    assert.equal((noQtyFile[0].tags || []).includes('12180'), true);
+    assert.equal((noQtyFile[0].tags || []).some((tag) => /12180\s+x/i.test(tag)), false);
     const dropped = finalizeClientManifestStops(
       validateRouteFileText(JSON.stringify(sampleRouteFile({
         stops: [
@@ -4570,7 +4583,7 @@ await check('route file import matches the scan path for merge and Per >= 2 flag
   const { sampleRouteFile, sampleStop, scanShapeFromSample } = await import('./fixtures/syntheticRouteFile.mjs');
   const culligan = { clientPreset: 'culligan', clientName: 'Sample Client' };
   const rows = [
-    sampleStop({ t: 'T3', account: '99001003', name: 'Sample Market', street: '10 SAMPLE RD', per: 1, notes: 'Front desk', lat: 20.1, lng: -20.1, products: [{ code: '01234', qty: 1 }] }),
+    sampleStop({ t: 'T3', account: '99001003', name: 'Sample Market', street: '10 SAMPLE RD', per: 1, notes: 'Front desk', lat: 20.1, lng: -20.1, products: [{ code: '01234', qty: 1 }, { code: '12180' }] }),
     sampleStop({ t: 'T7', account: '99001003', name: 'Sample Market', street: '10 SAMPLE RD', per: 3, notes: 'Side door', products: [{ code: '04567', qty: 0 }] }),
     sampleStop({ t: 'T4', account: '99001004', name: 'Sample Cafe', street: '9 PINE ST', per: 2, products: [{ code: '01234', qty: 1 }] })
   ];
@@ -4715,6 +4728,120 @@ await check('copying a day drops route-file pins and a later driver pin still pe
   assert.equal(saved.lat, 21.5);
   assert.equal(saved.pinSource === 'route-file', false);
   assert.equal(Object.keys(Store.get().settings.locationPins || {}).length > 0, true);
+});
+
+await check('paste normalizer strips BOM, zero-width, NBSP, fences, surrounding text, and CRLF', async () => {
+  const {
+    normalizePastedRouteText,
+    validatePastedRouteText
+  } = await import('../src/routeFile.js');
+  const { sampleRouteFile, sampleStop } = await import('./fixtures/syntheticRouteFile.mjs');
+  const json = JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ name: "Sample O'Bakery" })]
+  }));
+  assert.equal(normalizePastedRouteText('\uFEFF' + json), json);
+  assert.equal(normalizePastedRouteText('\u200B' + json + '\u200D'), json);
+  assert.equal(normalizePastedRouteText('\u00A0' + json + '\u00A0').includes('\u00A0'), false);
+  assert.equal(validatePastedRouteText('\uFEFF\u200B' + json).ok, true);
+  assert.equal(validatePastedRouteText('\u00A0' + json).stops[0].name, "Sample O'Bakery");
+  assert.equal(validatePastedRouteText('```json\n' + json + '\n```').ok, true);
+  assert.equal(validatePastedRouteText('```\n' + json + '\n```').ok, true);
+  assert.equal(validatePastedRouteText('Adam says:\n\n' + json + '\nThanks').ok, true);
+  assert.equal(validatePastedRouteText('\n\n  ' + json + '  \n\n').ok, true);
+  assert.equal(validatePastedRouteText(json.replace(/\n/g, '\r\n')).ok, true);
+  let quoteFlip = 0;
+  const curlyQuoted = json.replace(/"/g, () => {
+    quoteFlip += 1;
+    return quoteFlip % 2 === 1 ? '\u201C' : '\u201D';
+  });
+  assert.equal(validatePastedRouteText(curlyQuoted).ok, true);
+  const apostrophe = validatePastedRouteText(json);
+  assert.equal(apostrophe.ok, true);
+  assert.equal(apostrophe.stops[0].name, "Sample O'Bakery");
+  const curlyInside = JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ name: 'Sample “Bakery”' })]
+  }));
+  const kept = validatePastedRouteText(curlyInside);
+  assert.equal(kept.ok, true);
+  assert.equal(kept.stops[0].name, 'Sample “Bakery”');
+  assert.equal(validatePastedRouteText('').error, 'bad-file');
+  assert.equal(validatePastedRouteText('   \n\n  ').error, 'bad-file');
+  const broken = json.replace('"Sample O\'Bakery"', '"Sample\nO\'Bakery"');
+  assert.equal(validatePastedRouteText(broken).error, 'bad-file');
+  assert.equal(validatePastedRouteText(json.slice(0, 40)).error, 'bad-file');
+  assert.equal(validatePastedRouteText(json + json).error, 'bad-file');
+});
+
+await check('paste size cap counts UTF-8 bytes after trimming outer whitespace', async () => {
+  const { validatePastedRouteText, utf8ByteLength, ROUTE_FILE_MAX_BYTES } = await import('../src/routeFile.js');
+  const { sampleRouteFile } = await import('./fixtures/syntheticRouteFile.mjs');
+  const base = JSON.stringify(sampleRouteFile());
+  const padTo = (text, n) => {
+    const extra = n - utf8ByteLength(text);
+    return text.replace('{', '{' + ' '.repeat(extra));
+  };
+  const exact = padTo(base, ROUTE_FILE_MAX_BYTES);
+  const over = padTo(base, ROUTE_FILE_MAX_BYTES + 1);
+  assert.equal(utf8ByteLength(exact), ROUTE_FILE_MAX_BYTES);
+  assert.equal(utf8ByteLength(over), ROUTE_FILE_MAX_BYTES + 1);
+  assert.equal(validatePastedRouteText(exact).ok, true);
+  assert.equal(validatePastedRouteText('  \n' + exact + '\n  ').ok, true);
+  assert.equal(validatePastedRouteText(over).error, 'too-large');
+  assert.equal(validatePastedRouteText('  ' + over + '  ').error, 'too-large');
+  const multi = 'é'.repeat(10);
+  assert.equal(utf8ByteLength(multi) > multi.length, true);
+});
+
+await check('route file qty is optional, null means no qty, and bad qty is rejected', async () => {
+  const { validateRouteFileText, mapRouteFileStopToScan, productDisplayCode } = await import('../src/routeFile.js');
+  const { partitionSourceNote } = await import('../src/accountMerge.js');
+  const { sampleRouteFile, sampleStop } = await import('./fixtures/syntheticRouteFile.mjs');
+  const { routeFileUserError, routeFileDetailLine } = await import('../src/uiCopy.js');
+  const missing = sampleStop({ products: [{ code: '12180' }] });
+  const missingResult = validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [missing] })));
+  assert.equal(missingResult.ok, true);
+  assert.equal(missingResult.stops[0].products[0].qty, undefined);
+  assert.equal(productDisplayCode(missingResult.stops[0].products[0]), '12180');
+  assert.deepEqual(mapRouteFileStopToScan(missingResult.stops[0]).products, ['12180']);
+  const nulled = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ products: [{ code: '12180', qty: null }] })]
+  })));
+  assert.equal(nulled.ok, true);
+  assert.equal(productDisplayCode(nulled.stops[0].products[0]), '12180');
+  const zero = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ products: [{ code: '12180', qty: 0 }] })]
+  })));
+  assert.equal(zero.ok, true);
+  assert.equal(productDisplayCode(zero.stops[0].products[0]), '12180 x0');
+  const neg = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ t: 'T12', products: [{ code: '12180', qty: -1 }] })]
+  })));
+  assert.equal(neg.ok, false);
+  assert.equal(neg.detail.field, 'qty');
+  assert.equal(neg.detail.t, 'T12');
+  assert.equal(JSON.stringify(neg.detail).includes('-1'), false);
+  const asString = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ t: 'T12', products: [{ code: '12180', qty: '2' }] })]
+  })));
+  assert.equal(asString.ok, false);
+  assert.equal(asString.detail.field, 'qty');
+  assert.equal(JSON.stringify(asString.detail).includes('"2"'), false);
+  const empty = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ products: [{ code: '12180', qty: '' }] })]
+  })));
+  assert.equal(empty.ok, false);
+  const typedAccount = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ t: 'T12', account: '99-001999' })]
+  })));
+  assert.equal(
+    routeFileUserError(typedAccount),
+    'This file isn\'t a Route Assistant route. Stop 1 (T12): account, must be a string of digits.'
+  );
+  assert.equal(routeFileDetailLine(typedAccount.detail).includes('99-001999'), false);
+  assert.equal(routeFileUserError(validateRouteFileText('{')), 'This file isn\'t a Route Assistant route.');
+  const bare = partitionSourceNote('Products: 12180');
+  assert.deepEqual(bare.productDisplay, ['12180']);
+  assert.deepEqual(partitionSourceNote('Products: 12180 x2').productDisplay, ['12180 x2']);
 });
 
 console.log('\n' + passed + ' unit checks passed');

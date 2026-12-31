@@ -118,6 +118,11 @@ function readProducts(raw, stopIndex, t) {
     if (!PRODUCT_RE.test(code)) {
       return { detail: detailOf({ stopIndex, t, field: 'code', reason: 'not 5 digits' }) };
     }
+    const hasQty = Object.prototype.hasOwnProperty.call(item, 'qty') && !BLOCKED_KEYS.has('qty');
+    if (!hasQty || qty == null) {
+      products.push({ code });
+      continue;
+    }
     if (typeof qty !== 'number' || !Number.isInteger(qty) || qty < 0 || qty > 999) {
       return { detail: detailOf({ stopIndex, t, field: 'qty', reason: 'must be an integer from 0 to 999' }) };
     }
@@ -349,17 +354,80 @@ export function summarizeRouteFile(stops, profile = { clientPreset: 'culligan' }
   };
 }
 
+export function utf8ByteLength(text) {
+  const raw = String(text == null ? '' : text);
+  if (typeof TextEncoder === 'function') return new TextEncoder().encode(raw).length;
+  return unescape(encodeURIComponent(raw)).length;
+}
+
+function stripZeroWidth(text) {
+  return String(text == null ? '' : text).replace(/[\u200B\u200C\u200D\u2060\uFEFF]/g, '');
+}
+
+function stripMarkdownFence(text) {
+  const raw = String(text == null ? '' : text).trim();
+  const fenced = raw.match(/^```(?:json)?[ \t]*\r?\n?([\s\S]*?)\r?\n?```$/i);
+  if (!fenced) return raw;
+  return String(fenced[1] || '').trim();
+}
+
+function extractJsonObjectText(text) {
+  const raw = String(text == null ? '' : text);
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start === -1 || end === -1 || end < start) return raw;
+  return raw.slice(start, end + 1);
+}
+
+export function normalizePastedRouteText(text) {
+  let raw = String(text == null ? '' : text);
+  raw = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (raw.charCodeAt(0) === 0xFEFF) raw = raw.slice(1);
+  raw = stripZeroWidth(raw);
+  raw = raw.replace(/\u00A0/g, ' ');
+  raw = raw.trim();
+  raw = stripMarkdownFence(raw);
+  raw = raw.trim();
+  return extractJsonObjectText(raw);
+}
+
+function convertCurlyDoubleQuotes(text) {
+  return String(text == null ? '' : text).replace(/[\u201C\u201D]/g, '"');
+}
+
+function parseJsonQuiet(text) {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch (_) {
+    return { ok: false, value: null };
+  }
+}
+
 export function validateRouteFileText(text, { byteLength = null, profile = { clientPreset: 'culligan' } } = {}) {
   if (byteLength != null && Number(byteLength) > ROUTE_FILE_MAX_BYTES) return fail(ROUTE_FILE_ERROR_TOO_LARGE);
   const raw = stripBom(text);
   if (raw.length > ROUTE_FILE_MAX_BYTES) return fail(ROUTE_FILE_ERROR_TOO_LARGE);
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (_) {
+  const parsed = parseJsonQuiet(raw);
+  if (!parsed.ok) {
     return fail(ROUTE_FILE_ERROR_BAD, detailOf({ field: 'file', reason: 'must be valid JSON' }));
   }
-  return validateRouteFileObject(parsed, { profile });
+  return validateRouteFileObject(parsed.value, { profile });
+}
+
+export function validatePastedRouteText(text, { profile = { clientPreset: 'culligan' } } = {}) {
+  const trimmed = String(text == null ? '' : text).trim();
+  if (utf8ByteLength(trimmed) > ROUTE_FILE_MAX_BYTES) return fail(ROUTE_FILE_ERROR_TOO_LARGE);
+  if (!trimmed) return fail(ROUTE_FILE_ERROR_BAD, detailOf({ field: 'file', reason: 'must be valid JSON' }));
+  const normalized = normalizePastedRouteText(trimmed);
+  let parsed = parseJsonQuiet(normalized);
+  if (!parsed.ok) {
+    const converted = convertCurlyDoubleQuotes(normalized);
+    if (converted !== normalized) parsed = parseJsonQuiet(converted);
+  }
+  if (!parsed.ok) {
+    return fail(ROUTE_FILE_ERROR_BAD, detailOf({ field: 'file', reason: 'must be valid JSON' }));
+  }
+  return validateRouteFileObject(parsed.value, { profile });
 }
 
 export function validateRouteFileObject(parsed, { profile = { clientPreset: 'culligan' } } = {}) {

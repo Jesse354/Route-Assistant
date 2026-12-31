@@ -46,7 +46,7 @@ UTF-8 JSON object. A leading UTF-8 BOM is accepted. MIME type is ignored; the ap
 | `state` | string | Two letters. |
 | `zip` | string | 5 digits, or 9 digits with an optional hyphen. JSON numbers are rejected. |
 | `per` | integer | `>= 0` and `<= 99`. Negatives are rejected. Parsed later the same way as a scan. |
-| `products` | array | Optional. Missing means `[]`. If present, must be an array of at most 12 items. Each item: `code` (5-digit string) and `qty` (integer 0..999). A wrong type is rejected. Import maps each product to the printed form `{code} x{qty}`, including `x1` and `x0`, matching a scan. |
+| `products` | array | Optional. Missing means `[]`. If present, must be an array of at most 12 items. Each item: `code` (5-digit string) and optional `qty`. Missing `qty` or `qty: null` means no quantity. If `qty` is present and not null, it must be an integer `0..999` (a JSON number, not a string). `0` is valid and renders as `x0`, matching a scan. `""`, any other string, a negative number, a non-integer, or a value over 999 is rejected. The Culligan manifest leaves Qty blank, and Freq is not a quantity, so do not transcribe Freq as qty. Import maps a product with qty to `{code} x{qty}`, including `x1` and `x0`. A product with no qty maps to the code only (`12180`). |
 | `notes` | string | Optional. Missing means `''`. If present, must be a string of at most 500 characters, matching the scanner. A wrong type is rejected. |
 | `willCall` | boolean | Optional. Maps to the existing stop `willCall` field. |
 | `starred` | boolean | Optional. Derived from Per: the manifest star marks Per >= 2. Do not transcribe it. Accepted if present and not stored. |
@@ -59,10 +59,24 @@ Over a cap rejects the whole file. Nothing is truncated.
 Limits:
 
 - File size: 256 KB, checked before the text is read
+- Paste size: 256 KB of UTF-8, measured after trimming outer whitespace and before JSON.parse. Exactly 256 KB is accepted. 256 KB + 1 byte is rejected.
 - Stops: 150
 - Products per stop: 12
 - Notes: 500 characters
 - Name: 160, street: 160, city: 80
+
+## Paste
+
+The driver can paste the same JSON route from a chat message when the phone cannot save the `.json` file. Paste uses the same validator, date-mismatch question, finished-stops block, Replace sheet, Undo, pins, merge, Per >= 2 pop-up, and T0/bare-T exclusion as file import.
+
+- Paste the whole JSON object.
+- A surrounding Markdown code fence (` ``` ` or ` ```json `) is tolerated.
+- Extra text before or after the object is tolerated: the app takes the substring from the first `{` to the last `}`.
+- Leading and trailing whitespace, blank lines, a UTF-8 BOM, zero-width characters, NBSP, and CRLF line endings are normalized.
+- Typographic double quotes (`U+201C` and `U+201D`) are converted to `"` only when the text does not parse as-is. Single quotes and apostrophes are left unchanged.
+- The size cap is 256 KB of UTF-8 after trimming outer whitespace. Exactly 256 KB is accepted. 256 KB + 1 byte is rejected with the too-large message.
+- Empty or whitespace-only text, a truncated paste, a raw line break inside a string, and two routes pasted back to back fail with the fixed bad-route message.
+- Paste import makes no network calls and does not keep the raw pasted text.
 
 ## Example
 
@@ -81,7 +95,7 @@ Limits:
       "state": "ZZ",
       "zip": "00000",
       "per": 1,
-      "products": [{ "code": "01234", "qty": 2 }],
+      "products": [{ "code": "01234", "qty": 2 }, { "code": "12180" }],
       "notes": "Side door",
       "willCall": false,
       "lat": 20.001,
@@ -116,11 +130,13 @@ The scan pipeline then runs:
 
 A pin the driver saved by hand for that stop wins over file coordinates. File `lat`/`lng` become that day's stop pin only, marked `pinSource: 'route-file'`, skip geocoding, and are not written to the geocode cache or to saved account pins. Only an explicit driver pin edit writes `settings.locationPins`. Copying a day drops route-file pins so the copied stop geocodes normally, unless a saved driver pin applies. Stops without coordinates geocode on Optimize like scanned stops. A bad pair (string, out of range, lone lat, `0,0`) does not fail the import: the pin is dropped and the stop geocodes later.
 
-If the target day already has stops and none are completed or attempted, the app asks before replacing. Cancel leaves the day unchanged. After a replace, one Undo restores the previous stops. If any stop on the target day is completed or attempted, replace is blocked with a sheet and the day stays unchanged. The block is checked after the date-mismatch choice, against the target day. **Import route** stays enabled when the viewed day has finished stops, because the file may belong to another date. On a viewed day with completed or attempted stops, the hint `This day's finished stops can't be replaced.` appears under the button.
+If the target day already has stops and none are completed or attempted, the app asks before replacing. Cancel leaves the day unchanged. After a replace, one Undo restores the previous stops. If any stop on the target day is completed or attempted, replace is blocked with a sheet and the day stays unchanged. The block is checked after the date-mismatch choice, against the target day. **Paste route** and **Import route** stay enabled when the viewed day has finished stops, because the route may belong to another date. On a viewed day with completed or attempted stops, the hint `This day's finished stops can't be replaced.` appears under the toolbar.
+
+When validation fails on a specific stop, the app shows the fixed bad-route message plus one detail line with the stop number, T number when that T is valid, field name, and a fixed reason. It never shows the field value. A pure parse failure shows only the fixed message.
 
 If the file date differs from the viewed day, the app asks before importing to the file date. It never writes silently to another day.
 
-Import runs only while the app is unlocked, writes to the encrypted per-profile store, makes no network calls, and does not keep the raw file text.
+Import runs only while the app is unlocked and signed in, writes to the encrypted per-profile store, makes no network calls, and does not keep the raw file or pasted text.
 
 ## Validate
 
@@ -128,7 +144,7 @@ Import runs only while the app is unlocked, writes to the encrypted per-profile 
 node tools/validate-route-file.mjs path/to/file.json
 ```
 
-The command uses the same validator as the app. On success it prints counts, including `stops` and `importable` (the count after Culligan T0/bare-T drops and same-account merges), and T numbers only. On rejection it prints the error code plus the stop index, T number when that T is valid, field name, and a fixed reason. It never prints field values. Exit code is non-zero when the file is rejected. The app still shows only the generic placeholder.
+The command uses the same validator as the app. On success it prints counts, including `stops` and `importable` (the count after Culligan T0/bare-T drops and same-account merges), and T numbers only. On rejection it prints the error code plus the stop index, T number when that T is valid, field name, and a fixed reason. It never prints field values. Exit code is non-zero when the file is rejected. The app shows the generic placeholder, plus the stop detail line when validation fails on a specific stop.
 
 ## Privacy
 
