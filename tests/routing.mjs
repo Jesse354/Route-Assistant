@@ -1261,6 +1261,73 @@ await check('time windows still move a close-at-3 stop when two stops are unloca
   assert.equal(result.arrivals[idx] < 15 * 60 || warned, true);
 });
 
+function thirteenStopRoute({ unlocatedLast = true, lastNotes = '', lastOpen = false } = {}) {
+  const stops = [];
+  for (let i = 0; i < 13; i++) {
+    const last = i === 12;
+    const stop = {
+      id: 's' + (i + 1),
+      status: 'pending',
+      address: (10 + i) + ' OAK ST, SAMPLETOWN, ZZ 00000',
+      notes: last ? lastNotes : '',
+      ...kmToLatLng(0.15 * i, 0.05)
+    };
+    if (last && unlocatedLast) {
+      delete stop.lat;
+      delete stop.lng;
+    }
+    if (last && lastOpen) stop.notes = 'OPENS AT 10';
+    stops.push(stop);
+  }
+  return stops;
+}
+
+await check('unlocated CLOSES AT 9 listed last at 8:40 moves early enough to make 9:00', () => {
+  const result = plan(thirteenStopRoute({ lastNotes: 'CLOSES AT 9' }), {
+    routeStartMinutes: 8 * 60 + 40,
+    weekday: 2
+  });
+  const order = pendingIds(result);
+  const idx = order.indexOf('s13');
+  const stop = result.stops.find((s) => s.id === 's13');
+  assert.equal(idx < 12, true);
+  assert.equal(result.arrivals[idx] <= 9 * 60, true);
+  assert.equal(stop.needsPin, true);
+});
+
+await check('unlocated CLOSES AT 9 at 8:58 moves forward and warns when slot 1 still misses', () => {
+  const result = plan(thirteenStopRoute({ lastNotes: 'CLOSES AT 9' }), {
+    routeStartMinutes: 8 * 60 + 58,
+    weekday: 2
+  });
+  const order = pendingIds(result);
+  const idx = order.indexOf('s13');
+  const stop = result.stops.find((s) => s.id === 's13');
+  assert.equal(idx < 12, true);
+  assert.equal(!!stop.timeWindowWarning, true);
+  assert.equal(stop.timeWindowKind, 'late');
+  assert.match(stop.timeWindowWarning, /after closing/i);
+});
+
+await check('unlocated stop with no time window stays in its listed slot', () => {
+  const result = plan(thirteenStopRoute({ lastNotes: '' }), {
+    routeStartMinutes: 8 * 60 + 40,
+    weekday: 2
+  });
+  assert.equal(pendingIds(result)[12], 's13');
+  assert.equal(result.stops.find((s) => s.id === 's13').needsPin, true);
+});
+
+await check('unlocated stop that opens later is not pulled too early', () => {
+  const result = plan(thirteenStopRoute({ lastOpen: true }), {
+    routeStartMinutes: 8 * 60 + 40,
+    weekday: 2
+  });
+  const order = pendingIds(result);
+  assert.equal(order[0] === 's13', false);
+  assert.equal(order[12], 's13');
+});
+
 await check('street grouping status copy stays pending approval and names the locate counts', async () => {
   const { STREET_GROUPING_STATUS, streetGroupingStatusText } = await import('../src/uiCopy.js');
   assert.equal(

@@ -842,12 +842,22 @@ function repairTimeWindows(stops, start, durationFn, opts, params) {
     return next;
   };
 
+  const unlocatedMayMove = (stop, violation) => {
+    if (hasCoords(stop)) return true;
+    if (!violation) return false;
+    // Unlocated stops stay in their listed slot unless a close or lunch window
+    // requires a move. An open-later stop is not pulled forward.
+    if (violation.type === 'late' || violation.type === 'avoid') return true;
+    return false;
+  };
+
   for (let pass = 0; pass < 3; pass++) {
     const arrivals = arrivalsOf(order);
     let changed = false;
     for (let i = 0; i < order.length; i++) {
       const v = windowViolation(order[i], arrivals[i], weekday);
       if (!v) continue;
+      if (!unlocatedMayMove(order[i], v)) continue;
       const repaired = tryReorderWithin(order, i);
       if (repaired !== order && clustersIntact(repaired)) {
         const nextArr = arrivalsOf(repaired);
@@ -869,6 +879,14 @@ function repairTimeWindows(stops, start, durationFn, opts, params) {
           break;
         }
       } else if (v.type === 'late') {
+        if (!hasCoords(order[i])) {
+          const next = order.slice();
+          const [moved] = next.splice(i, 1);
+          next.unshift(moved);
+          order = next;
+          changed = true;
+          break;
+        }
         const clusterId = order[i].clusterId;
         const clusterStops = order.filter((s) => s.clusterId === clusterId);
         const rest = order.filter((s) => s.clusterId !== clusterId);
@@ -1110,7 +1128,12 @@ export function planPendingRoute(pendingStops, start, end, opts = {}) {
 
   ordered = constrainedImprove(ordered, start, end, (a, b) => durationBetween(a, b, durationMatrix, distanceMatrix, indexOf, pairDuration, pairDistance));
 
-  const durationFn = (a, b) => durationBetween(a, b, durationMatrix, distanceMatrix, indexOf, pairDuration, pairDistance);
+  const durationFn = (a, b) => {
+    if (hasCoords(a) && hasCoords(b)) {
+      return durationBetween(a, b, durationMatrix, distanceMatrix, indexOf, pairDuration, pairDistance);
+    }
+    return (Number(params.unlocatedLegDriveMinutes) || 0) * 60;
+  };
   const listedLocatedDistance = locatedSequenceDistance(pending, start, end, distanceMatrix, indexOf, pairDistance);
   let candidate = ordered;
   let flagged = [];
@@ -1128,7 +1151,9 @@ export function planPendingRoute(pendingStops, start, end, opts = {}) {
     }
     return s;
   }) : candidate;
-  const repaired = repairTimeWindows(baseOrder, start, durationFn, opts, params);
+  // Guard chooses the base order first. Time-window repair always runs after
+  // and may move a close or lunch stop, including an unlocated one.
+  const repaired = repairTimeWindows(baseOrder, start, durationFn, { ...opts, estimateUnlocatedLegs: true }, params);
 
   const distanceMeters = locatedSequenceDistance(repaired.stops, start, end, distanceMatrix, indexOf, pairDistance);
 
