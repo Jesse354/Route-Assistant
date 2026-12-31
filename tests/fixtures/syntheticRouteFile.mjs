@@ -31,7 +31,7 @@ export function sampleRouteFile(overrides = {}) {
 }
 
 export function scanShapeFromSample(stop = sampleStop()) {
-  const codes = (stop.products || []).map((item) => item.code + ' x' + item.qty);
+  const codes = (stop.products || []).map((item) => (item.qty == null ? item.code : item.code + ' x' + item.qty));
   const mapped = {
     stopNumber: stop.t,
     code: stop.t,
@@ -84,6 +84,32 @@ export function twentySevenStopRoute() {
   }
   stops[0].name = 'Sample <script>alert(1)</script>';
   stops[1].notes = 'RTL \u200Fmark and zero-width \u200B space';
+  return {
+    kind: 'route-assistant-route',
+    version: 1,
+    date: FIXTURE_DATE,
+    stops
+  };
+}
+
+export function thirtyStopRoute() {
+  const stops = [];
+  for (let i = 1; i <= 30; i++) {
+    const stop = sampleStop({
+      t: 'T' + i,
+      account: '99003' + String(i).padStart(3, '0'),
+      name: 'Sample Paste Stop ' + i,
+      street: (200 + i) + ' PINE ST',
+      per: i === 4 ? 2 : 1,
+      products: i === 2 ? [{ code: '12180' }] : [{ code: '01234', qty: i === 3 ? 0 : 1 }],
+      notes: 'Dock ' + i
+    });
+    if (i !== 8 && i !== 15) {
+      stop.lat = 20.5 + i * 0.001;
+      stop.lng = -20.5 - i * 0.001;
+    }
+    stops.push(stop);
+  }
   return {
     kind: 'route-assistant-route',
     version: 1,

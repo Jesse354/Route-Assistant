@@ -2786,14 +2786,24 @@ try {
       };
     });
     await p.goto(base, { waitUntil: 'networkidle' });
-    await p.waitForSelector('label[for="route-file-input"]', { timeout: 15000 });
-    const importButtons = await p.locator('label[for="route-file-input"]').count();
-    record('Import route button is visible on the empty Route screen', importButtons >= 1);
+    await p.waitForSelector('[data-action="paste-route"]', { timeout: 15000 });
+    const pasteButtons = await p.locator('[data-action="paste-route"]').count();
+    record('Paste route button is visible on the empty Route screen', pasteButtons >= 1);
+    const filledPaste = await p.locator('button.btn[data-action="paste-route"]:not(.ghost)').count();
+    const ghostPaste = await p.locator('button.btn.ghost[data-action="paste-route"]').count();
     const filledImport = await p.locator('label.btn[for="route-file-input"]:not(.ghost)').count();
-    const ghostImport = await p.locator('label.btn.ghost[for="route-file-input"]').count();
-    record('empty card keeps the only filled Import route button', filledImport === 1 && ghostImport === 1, 'filled=' + filledImport + ' ghost=' + ghostImport);
-    const importBox = await p.locator('label[for="route-file-input"]').first().boundingBox();
-    record('Import route control is at least 44 px tall', !!(importBox && importBox.height >= 44), importBox ? String(importBox.height) : 'missing');
+    const ghostImport = await p.locator('.card.empty label.btn.ghost[for="route-file-input"]').count();
+    record(
+      'empty card keeps Paste route as the only filled primary and Import route as ghost',
+      filledPaste === 1 && ghostPaste === 1 && filledImport === 0 && ghostImport === 1,
+      'filledPaste=' + filledPaste + ' ghostPaste=' + ghostPaste + ' filledImport=' + filledImport + ' ghostImport=' + ghostImport
+    );
+    const pasteBox = await p.locator('.card.empty [data-action="paste-route"]').boundingBox();
+    record('Paste route control is at least 44 px tall', !!(pasteBox && pasteBox.height >= 44), pasteBox ? String(pasteBox.height) : 'missing');
+    await p.click('[data-action="more-route"]');
+    const moreImport = await p.locator('#sheet-root label[for="route-file-input"]').count();
+    record('Import route moves into the More sheet', moreImport === 1);
+    await p.click('[data-action="close-sheet"]');
 
     const { twentySevenStopRoute, FIXTURE_DATE } = await import('./fixtures/syntheticRouteFile.mjs');
     await p.fill('#route-date', FIXTURE_DATE);
@@ -2835,9 +2845,9 @@ try {
     await completeNextStop(p);
     const finishedHint = await p.locator('#app-view').innerText();
     record(
-      'finished-stop hint appears under Import route and the button stays enabled',
+      'finished-stop hint appears under the toolbar and Paste route stays enabled',
       finishedHint.includes("This day's finished stops can't be replaced.") &&
-        (await p.locator('label[for="route-file-input"]').count()) >= 1
+        (await p.locator('[data-action="paste-route"]').count()) >= 1
     );
     record(
       'Undo import is unavailable after a stop is completed and the completion is kept',
@@ -2905,11 +2915,260 @@ try {
     await p.setInputFiles('#route-file-input', badPath);
     await p.waitForFunction(() => ((document.querySelector('#toast') || {}).textContent || '').includes("This file isn't a Route Assistant route."));
     const badToast = await p.locator('#toast').innerText();
-    record('malformed route file shows the fixed error', badToast.includes("This file isn't a Route Assistant route."), badToast);
+    record(
+      'malformed route file shows the file wording',
+      badToast.includes("This file isn't a Route Assistant route.") &&
+        badToast.includes("This text isn't a Route Assistant route.") === false,
+      badToast
+    );
     record('route file QA has zero console errors', errors.length === 0, errors.join(' | '));
     record('route file QA has zero broken relative paths', fails.length === 0, fails.join(' | '));
     fs.unlinkSync(goodPath);
     fs.unlinkSync(badPath);
+    await ctx.close();
+  }
+
+  {
+    const errors = [];
+    const fails = [];
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await ctx.addInitScript(() => {
+      globalThis.__RA_ACCOUNT_BYPASS__ = false;
+    });
+    const p = await ctx.newPage();
+    attachPageGuards(p, errors, fails);
+    await p.addInitScript(() => {
+      const original = window.fetch.bind(window);
+      window.fetch = (...args) => {
+        window.__routePasteFetchCalls = (window.__routePasteFetchCalls || 0) + 1;
+        return original(...args);
+      };
+      window.__pasteConsole = [];
+      const wrap = (fn) => function (...args) {
+        window.__pasteConsole.push(args.map((item) => String(item)).join(' '));
+        return fn.apply(console, args);
+      };
+      console.log = wrap(console.log.bind(console));
+      console.error = wrap(console.error.bind(console));
+    });
+    await p.goto(base, { waitUntil: 'networkidle' });
+    await createCulliganAccount(p, 'pasterouteqa');
+    const { thirtyStopRoute, FIXTURE_DATE, OTHER_DATE, sampleRouteFile, sampleStop } = await import('./fixtures/syntheticRouteFile.mjs');
+    await p.fill('#route-date', FIXTURE_DATE);
+    await p.waitForTimeout(100);
+
+    await p.click('.card.empty [data-action="paste-route"]');
+    await p.waitForSelector('#route-paste-text');
+    const sheetCopy = await p.locator('#sheet-root').innerText();
+    record(
+      'paste sheet shows the placeholder title and hint',
+      sheetCopy.includes('Paste route') && sheetCopy.includes('Paste the route text from Adam.')
+    );
+    const attrs = await p.locator('#route-paste-text').evaluate((el) => ({
+      autocomplete: el.getAttribute('autocomplete'),
+      autocorrect: el.getAttribute('autocorrect'),
+      autocapitalize: el.getAttribute('autocapitalize'),
+      spellcheck: el.getAttribute('spellcheck')
+    }));
+    record(
+      'paste textarea turns off autocomplete, autocorrect, autocapitalize, and spellcheck',
+      attrs.autocomplete === 'off' && attrs.autocorrect === 'off' && attrs.autocapitalize === 'off' && attrs.spellcheck === 'false',
+      JSON.stringify(attrs)
+    );
+    record('Import stays disabled while the pasted text is empty', await p.locator('[data-action="route-paste-import"]').isDisabled());
+    await p.fill('#route-paste-text', '   ');
+    record('Import stays disabled while the pasted text is only whitespace', await p.locator('[data-action="route-paste-import"]').isDisabled());
+    await p.click('[data-action="route-paste-cancel"]');
+    await p.click('.card.empty [data-action="paste-route"]');
+    await p.waitForSelector('#route-paste-text');
+    record('Cancel clears the paste textarea', (await p.inputValue('#route-paste-text')) === '');
+    await p.fill('#route-paste-text', 'keep-me-not');
+    await p.click('[data-action="route-paste-cancel"]');
+
+    const route = thirtyStopRoute();
+    const json = JSON.stringify(route);
+    const goodPath = path.join('/tmp', 'synthetic-route-paste.json');
+    fs.writeFileSync(goodPath, json);
+    await p.setInputFiles('#route-file-input', goodPath);
+    await p.waitForSelector('.stop', { timeout: 10000 });
+    if (await p.locator('#past-due-review-modal').count()) {
+      await p.click('[data-action="past-due-done"]');
+    }
+    const fileStops = await p.evaluate(async () => {
+      const { Store } = await import('./src/store.js');
+      return ((Store.getDay(document.querySelector('#route-date').value) || {}).stops || []).map((s) => [s.stopNumber, s.accountNumber, s.customerName, s.address, s.notes, (s.tags || []).join(',')].join('|'));
+    });
+    record('30-stop file import renders 30 stops', fileStops.length === 30, String(fileStops.length));
+
+    p.once('dialog', (dialog) => dialog.accept());
+    await p.click('[data-action="more-route"]');
+    await p.click('[data-action="clear-day"]');
+    await p.waitForSelector('.card.empty');
+
+    const fetchBefore = await p.evaluate(() => window.__routePasteFetchCalls || 0);
+    const wrapped = '  \nPASTE-WRAP-TOKEN-ZZ99\n' + json + '\n  ';
+    await p.click('.card.empty [data-action="paste-route"]');
+    await p.waitForSelector('#route-paste-text');
+    await p.fill('#route-paste-text', wrapped);
+    record('Import enables after pasted text is present', await p.locator('[data-action="route-paste-import"]').isEnabled());
+    await p.click('[data-action="route-paste-import"]');
+    await p.waitForSelector('.stop', { timeout: 10000 });
+    if (await p.locator('#past-due-review-modal').count()) {
+      await p.click('[data-action="past-due-done"]');
+    }
+    const pasteStops = await p.evaluate(async () => {
+      const { Store } = await import('./src/store.js');
+      return ((Store.getDay(document.querySelector('#route-date').value) || {}).stops || []).map((s) => [s.stopNumber, s.accountNumber, s.customerName, s.address, s.notes, (s.tags || []).join(',')].join('|'));
+    });
+    record('paste of the same 30-stop JSON imports the same stops as the file', JSON.stringify(pasteStops) === JSON.stringify(fileStops), String(pasteStops.length));
+    const fetchAfter = await p.evaluate(() => window.__routePasteFetchCalls || 0);
+    record('paste import makes no fetch calls', fetchAfter === fetchBefore, String(fetchAfter - fetchBefore));
+    const storageDump = await p.evaluate(async () => {
+      const chunks = [];
+      for (let i = 0; i < localStorage.length; i++) chunks.push(localStorage.getItem(localStorage.key(i)) || '');
+      for (let i = 0; i < sessionStorage.length; i++) chunks.push(sessionStorage.getItem(sessionStorage.key(i)) || '');
+      if (indexedDB.databases) {
+        const dbs = await indexedDB.databases();
+        for (const info of dbs) {
+          if (!info || !info.name) continue;
+          const db = await new Promise((resolve, reject) => {
+            const req = indexedDB.open(info.name);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+          for (const storeName of Array.from(db.objectStoreNames)) {
+            const rows = await new Promise((resolve, reject) => {
+              const tx = db.transaction(storeName, 'readonly');
+              const req = tx.objectStore(storeName).getAll();
+              req.onsuccess = () => resolve(req.result);
+              req.onerror = () => reject(req.error);
+            });
+            chunks.push(JSON.stringify(rows));
+          }
+          db.close();
+        }
+      }
+      return chunks.join('\n');
+    });
+    record(
+      'pasted wrapper text is not stored raw in localStorage or IndexedDB',
+      storageDump.includes('PASTE-WRAP-TOKEN-ZZ99') === false && storageDump.includes(wrapped) === false
+    );
+    const consoleDump = await p.evaluate(() => (window.__pasteConsole || []).join('\n'));
+    record(
+      'console.log and console.error were not called with the pasted text',
+      consoleDump.includes('PASTE-WRAP-TOKEN-ZZ99') === false && consoleDump.includes('Sample Paste Stop 1') === false
+    );
+
+    const beforeBad = await p.evaluate(async () => {
+      const { Store } = await import('./src/store.js');
+      return JSON.stringify((Store.getDay(document.querySelector('#route-date').value) || {}).stops || []);
+    });
+    await p.click('[data-action="paste-route"]');
+    await p.waitForSelector('#route-paste-text');
+    const badPaste = '{not json PASTE-WRAP-TOKEN-ZZ99';
+    await p.fill('#route-paste-text', badPaste);
+    await p.click('[data-action="route-paste-import"]');
+    await p.waitForSelector('#route-paste-error:not([hidden])');
+    const badError = await p.locator('#route-paste-error').innerText();
+    const keptText = await p.inputValue('#route-paste-text');
+    const toastText = await p.locator('#toast').innerText();
+    record(
+      'bad paste shows the paste wording inside the sheet and keeps the textarea text',
+      badError.includes("This text isn't a Route Assistant route.") &&
+        badError.includes("This file isn't a Route Assistant route.") === false &&
+        badError.includes('PASTE-WRAP-TOKEN-ZZ99') === false &&
+        keptText === badPaste &&
+        toastText.includes('PASTE-WRAP-TOKEN-ZZ99') === false,
+      badError
+    );
+    const afterBad = await p.evaluate(async () => {
+      const { Store } = await import('./src/store.js');
+      return JSON.stringify((Store.getDay(document.querySelector('#route-date').value) || {}).stops || []);
+    });
+    record('bad paste leaves the day untouched', afterBad === beforeBad);
+    await p.click('[data-action="route-paste-cancel"]');
+
+    await p.click('[data-action="paste-route"]');
+    await p.waitForSelector('#route-paste-text');
+    await p.evaluate((n) => {
+      const el = document.querySelector('#route-paste-text');
+      el.value = 'x'.repeat(n);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }, 256 * 1024 + 1);
+    await p.click('[data-action="route-paste-import"]');
+    await p.waitForSelector('#route-paste-error:not([hidden])');
+    const oversizeError = await p.locator('#route-paste-error').innerText();
+    record(
+      'oversize paste shows the paste too-large wording inside the sheet',
+      oversizeError.includes('This route is too large to import.') &&
+        oversizeError.includes('This route file is too large to import.') === false,
+      oversizeError
+    );
+    await p.click('[data-action="route-paste-cancel"]');
+
+    const typed = sampleRouteFile({
+      date: FIXTURE_DATE,
+      stops: [sampleStop({ t: 'T12', account: '99-001999', name: 'Sample Typed' })]
+    });
+    await p.click('[data-action="paste-route"]');
+    await p.fill('#route-paste-text', JSON.stringify(typed));
+    await p.click('[data-action="route-paste-import"]');
+    await p.waitForSelector('#route-paste-error:not([hidden])');
+    const detailError = await p.locator('#route-paste-error').innerText();
+    record(
+      'stop validation failure shows the detail line without the value',
+      detailError.includes("This text isn't a Route Assistant route.") &&
+        detailError.includes('Stop 1 (T12): account, must be a string of digits.') &&
+        detailError.includes('99-001999') === false,
+      detailError
+    );
+    await p.click('[data-action="route-paste-cancel"]');
+
+    await p.click('[data-action="paste-route"]');
+    await p.fill('#route-paste-text', json);
+    await p.click('[data-action="route-paste-import"]');
+    await p.waitForSelector('[data-action="route-file-replace"]');
+    const replaceCopy = await p.locator('#sheet-root').innerText();
+    record(
+      'Replace sheet works from paste',
+      replaceCopy.includes("Replace this day's 30 stops with 30 from the route file?"),
+      replaceCopy.slice(0, 180)
+    );
+    await p.click('[data-action="route-file-replace"]');
+    await p.waitForSelector('[data-action="undo-route-file"]');
+    if (await p.locator('#past-due-review-modal').count()) {
+      await p.click('[data-action="past-due-done"]');
+    }
+    await p.click('[data-action="undo-route-file"]');
+    record('Undo after paste replace restores the previous stops', (await p.locator('.stop').count()) === 30);
+
+    const otherDay = thirtyStopRoute();
+    otherDay.date = OTHER_DATE;
+    await p.click('[data-action="paste-route"]');
+    await p.fill('#route-paste-text', JSON.stringify(otherDay));
+    await p.click('[data-action="route-paste-import"]');
+    await p.waitForSelector('[data-action="route-file-use-date"]');
+    const dateCopy = await p.locator('#sheet-root').innerText();
+    record('date-mismatch question works from paste', dateCopy.includes('Import it to that day?'));
+    await p.click('[data-action="route-file-cancel"]');
+
+    await p.click('[data-action="paste-route"]');
+    await p.fill('#route-paste-text', 'LOCK-CLEAR-TOKEN-ZZ99');
+    await p.evaluate(() => document.querySelector('#lock-now-btn').click());
+    await p.waitForSelector('.lock-screen');
+    record('lock closes the paste sheet', (await p.locator('#route-paste-text').count()) === 0);
+    await p.fill('#unlock-pass', 'culligan-pass');
+    await p.click('[data-action="unlock-passphrase"]');
+    await p.waitForSelector('.lock-screen', { state: 'detached', timeout: 8000 });
+    await p.click('[data-action="paste-route"]');
+    await p.waitForSelector('#route-paste-text');
+    record('lock clears the paste textarea', (await p.inputValue('#route-paste-text')) === '');
+    await p.click('[data-action="route-paste-cancel"]');
+
+    record('paste route QA has zero console errors', errors.length === 0, errors.join(' | '));
+    record('paste route QA has zero broken relative paths', fails.length === 0, fails.join(' | '));
+    fs.unlinkSync(goodPath);
     await ctx.close();
   }
 } catch (err) {
