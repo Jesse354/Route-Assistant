@@ -29,7 +29,7 @@ export function hasCoords(p) {
 /** Split "123 N Oak St Apt 2" into { num, street }. Units such as D-1 are stripped. */
 export function parseAddress(address) {
   const parsed = parseAddressParts(address);
-  let street = [parsed.direction, parsed.name, parsed.suffix].filter(Boolean).join(' ').toLowerCase();
+  let street = [parsed.direction, parsed.name, parsed.suffix, parsed.postDirection].filter(Boolean).join(' ').toLowerCase();
   if (!street) {
     const raw = String(address || '').split(',')[0].trim().toLowerCase();
     street = raw
@@ -780,14 +780,15 @@ function minutesNow(opts) {
   return d.getHours() * 60 + d.getMinutes();
 }
 
-function estimateArrivals(stops, start, durationFn, startMinutes, serviceMinutes) {
+function estimateArrivals(stops, start, durationFn, startMinutes, serviceMinutes, unlocatedLegMinutes = 0) {
   let t = startMinutes;
   let prev = start;
   return stops.map((stop) => {
     if (prev && hasCoords(prev) && hasCoords(stop)) t += durationFn(prev, stop) / 60;
+    else if (prev && unlocatedLegMinutes > 0) t += unlocatedLegMinutes;
     const arrival = t;
     t += serviceMinutes;
-    prev = hasCoords(stop) ? stop : prev;
+    prev = (hasCoords(stop) || unlocatedLegMinutes > 0) ? stop : prev;
     return arrival;
   });
 }
@@ -808,7 +809,10 @@ function repairTimeWindows(stops, start, durationFn, opts, params) {
   let order = stops.slice();
   const warnings = [];
 
-  const arrivalsOf = (list) => estimateArrivals(list, start, durationFn, startMinutes, params.serviceMinutesPerStop);
+  const unlocatedLegMinutes = opts && opts.estimateUnlocatedLegs
+    ? (Number(params.unlocatedLegDriveMinutes) || 0)
+    : 0;
+  const arrivalsOf = (list) => estimateArrivals(list, start, durationFn, startMinutes, params.serviceMinutesPerStop, unlocatedLegMinutes);
 
   const tryReorderWithin = (list, idx) => {
     const clusterId = list[idx].clusterId;
@@ -1026,7 +1030,7 @@ function moveCloseWindowStopsEarlier(stops, weekday) {
 
 function fallbackDurationFn(a, b) {
   if (hasCoords(a) && hasCoords(b)) return haversineMeters(a, b) / 12;
-  return 0;
+  return (ROUTE_PARAMS.unlocatedLegDriveMinutes || 0) * 60;
 }
 
 function planStreetGroupingFallback(pending, start, opts, params) {
@@ -1036,8 +1040,8 @@ function planStreetGroupingFallback(pending, start, opts, params) {
   ordered.forEach((s) => { if (!hasCoords(s)) s.needsPin = true; });
   assignStreetFallbackIds(ordered);
   const weekday = weekdayFromDate(opts.weekday != null ? opts.weekday : opts.routeDate);
-  if (mapped.length < 2) ordered = moveCloseWindowStopsEarlier(ordered, weekday);
-  const repaired = repairTimeWindows(ordered, start, fallbackDurationFn, opts, params);
+  ordered = moveCloseWindowStopsEarlier(ordered, weekday);
+  const repaired = repairTimeWindows(ordered, start, fallbackDurationFn, { ...opts, estimateUnlocatedLegs: true }, params);
   return {
     stops: repaired.stops,
     mode: 'street',

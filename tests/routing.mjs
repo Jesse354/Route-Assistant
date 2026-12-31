@@ -777,10 +777,10 @@ await check('comma-separated addresses parse exactly as the pre-fix snapshot', (
     key: 'oak rd', nameOnly: 'oak'
   });
   assert.deepEqual(parserSnapshot('700 HWY 30 W, SAMPLETOWN, ZZ 00000'), {
-    num: 700, direction: '', name: 'HWY 30 W', suffix: '', streetLine: '700 HWY 30 W',
+    num: 700, direction: '', name: 'HWY 30', suffix: '', streetLine: '700 HWY 30 W',
     city: 'SAMPLETOWN', state: 'ZZ', zip: '00000', street: '700 HWY 30 W',
     query: '700 HWY 30 W, SAMPLETOWN, ZZ, 00000', cacheKey: '700 hwy 30 w sampletown zz 00000',
-    key: 'hwy 30 w', nameOnly: 'hwy 30 w'
+    key: 'hwy 30 w', nameOnly: 'hwy 30'
   });
   assert.deepEqual(parserSnapshot('PO BOX 12, SAMPLETOWN, ZZ 00000'), {
     num: null, direction: '', name: 'PO BOX 12', suffix: '', streetLine: 'PO BOX 12',
@@ -789,10 +789,10 @@ await check('comma-separated addresses parse exactly as the pre-fix snapshot', (
     key: 'po box 12', nameOnly: 'po box 12'
   });
   assert.deepEqual(parserSnapshot('12 N OAK ST, SAMPLETOWN, ZZ 00000'), {
-    num: 12, direction: '', name: 'OAK', suffix: 'ST', streetLine: '12 N OAK ST',
-    city: 'SAMPLETOWN', state: 'ZZ', zip: '00000', street: '12 OAK ST',
-    query: '12 OAK ST, SAMPLETOWN, ZZ, 00000', cacheKey: '12 oak st sampletown zz 00000',
-    key: 'oak st', nameOnly: 'oak'
+    num: 12, direction: 'N', name: 'OAK', suffix: 'ST', streetLine: '12 N OAK ST',
+    city: 'SAMPLETOWN', state: 'ZZ', zip: '00000', street: '12 N OAK ST',
+    query: '12 N OAK ST, SAMPLETOWN, ZZ, 00000', cacheKey: '12 n oak st sampletown zz 00000',
+    key: 'n oak st', nameOnly: 'oak'
   });
 });
 
@@ -813,6 +813,67 @@ await check('comma-less QA fixtures peel the town and keep units on the street',
   const hwy = parseAddressParts('5 SAMPLETOWN HWY SAMPLETOWN, ID 00000');
   assert.equal(hwy.city, 'SAMPLETOWN');
   assert.equal(normalizeAddressForGeocode('5 SAMPLETOWN HWY SAMPLETOWN, ID 00000').street, '5 SAMPLETOWN HWY');
+});
+
+await check('letter and hash units stay on the street, including MAPLE FALLS', () => {
+  const cases = [
+    ['9 OAK ST UNIT B SAMPLETOWN, ID 00000', 'SAMPLETOWN', '9 OAK ST UNIT B'],
+    ['9 OAK ST STE A SAMPLETOWN, ID 00000', 'SAMPLETOWN', '9 OAK ST STE A'],
+    ['9 OAK ST #4 SAMPLETOWN, ID 00000', 'SAMPLETOWN', '9 OAK ST #4'],
+    ['9 OAK ST BLDG A SAMPLETOWN, ID 00000', 'SAMPLETOWN', '9 OAK ST BLDG A'],
+    ['9 OAK ST APT 2B SAMPLETOWN, ID 00000', 'SAMPLETOWN', '9 OAK ST APT 2B'],
+    ['9 OAK ST # 4 SAMPLETOWN, ID 00000', 'SAMPLETOWN', '9 OAK ST # 4'],
+    ['9 OAK ST UNIT B MAPLE FALLS, ID 00000', 'MAPLE FALLS', '9 OAK ST UNIT B']
+  ];
+  for (const [address, city, streetLine] of cases) {
+    const parsed = parseAddressParts(address);
+    assert.equal(parsed.city, city, address);
+    assert.equal(parsed.streetLine, streetLine, address);
+    assert.equal(normalizeAddressForGeocode(address).city, city, address);
+    assert.equal(/UNIT B|STE A|#4|BLDG A/.test(normalizeAddressForGeocode(address).city), false);
+  }
+  assert.equal(parseAddressParts('12 OAK ST MAPLE FALLS, ID 00000').city, 'MAPLE FALLS');
+});
+
+await check('bracket notes are stripped before any geocoder query', async () => {
+  const addresses = [
+    '10 PLANT RD, SAMPLETOWN, ZZ 00000 [GATE CODE NOTE]',
+    '123 SAMPLE AVE SAMPLETOWN, ID 00000 [GATE CODE NOTE]'
+  ];
+  for (const address of addresses) {
+    const payload = addressOnlyPayload(address);
+    const query = normalizeAddressForGeocode(address).query;
+    assert.equal(payload.city.includes('GATE'), false);
+    assert.equal(/\[|\]|GATE CODE NOTE/i.test(payload.query), false);
+    assert.equal(/\[|\]|GATE CODE NOTE/i.test(query), false);
+    assert.equal(/SAMPLETOWN/.test(payload.city), true);
+  }
+  const captured = [];
+  resetGeocodeThrottles();
+  await geocodeAddress('10 PLANT RD, SAMPLETOWN, ZZ 00000 [GATE CODE NOTE]', {
+    fetchImpl: async (url) => {
+      captured.push(decodeURIComponent(String(url).replace(/\+/g, ' ')));
+      return jsonResponse([]);
+    },
+    nominatimMinIntervalMs: 0,
+    censusMinIntervalMs: 0,
+    backoffMs: 0
+  });
+  assert.equal(captured.length >= 1, true);
+  assert.equal(/GATE CODE NOTE|\[|\]/i.test(captured[0]), false);
+  assert.equal(/city=SAMPLETOWN/i.test(captured[0]), true);
+});
+
+await check('pre-directional stays on the geocode street and street key', () => {
+  const west = normalizeAddressForGeocode('300 W CENTER ST SAMPLETOWN, ID 00000');
+  const east = normalizeAddressForGeocode('300 E CENTER ST SAMPLETOWN, ID 00000');
+  assert.equal(west.street, '300 W CENTER ST');
+  assert.equal(east.street, '300 E CENTER ST');
+  assert.equal(west.city, 'SAMPLETOWN');
+  assert.equal(east.city, 'SAMPLETOWN');
+  assert.notEqual(streetKey('300 W CENTER ST SAMPLETOWN, ID 00000'), streetKey('300 E CENTER ST SAMPLETOWN, ID 00000'));
+  assert.equal(streetKey('300 W CENTER ST SAMPLETOWN, ID 00000'), 'w center st');
+  assert.equal(normalizeAddressForGeocode('12 OAK ST W SAMPLETOWN, ID 00000').street, '12 OAK ST W');
 });
 
 await check('comma-less neighboring towns share one street key and keep city for geocoding', async () => {
@@ -936,6 +997,55 @@ await check('partial geocode still repairs a close-at-3 window', () => {
   const idx = pending.findIndex((s) => s.id === 't33');
   const warned = !!(pending[idx].timeWindowWarning || (result.warnings || []).some((w) => /closing|after/i.test(w)));
   assert.equal(result.arrivals[idx] <= 15 * 60 || warned, true);
+});
+
+function mostlyUnlocatedRoute(total, located) {
+  const stops = [];
+  for (let i = 0; i < total; i++) {
+    const last = i === total - 1;
+    const stop = {
+      id: 'u' + i,
+      status: 'pending',
+      address: (10 + i) + ' ' + (last ? 'OAK ST' : ('RD' + i + ' RD')) + ' SAMPLETOWN, ZZ 00000',
+      notes: last ? 'CLOSES AT 3' : ''
+    };
+    if (i < located) {
+      stop.lat = 20 + i * 0.001;
+      stop.lng = -20;
+    }
+    stops.push(stop);
+  }
+  return stops;
+}
+
+function assertCloseStopCovered(result) {
+  const pending = result.stops;
+  const idx = pending.findIndex((s) => /CLOSES AT 3/.test(s.notes || ''));
+  assert.equal(idx >= 0, true);
+  const warned = !!(pending[idx].timeWindowWarning || (result.warnings || []).some((w) => /closing|after/i.test(w)));
+  assert.equal(result.arrivals[idx] < 15 * 60 || warned, true);
+}
+
+await check('3 of 10 located: close-at-3 lands before 15:00 or is warned', () => {
+  const result = planPendingRoute(mostlyUnlocatedRoute(10, 3), DEPOT, DEPOT, {
+    routeStartMinutes: 14 * 60,
+    weekday: 2
+  });
+  assert.equal(result.mode, 'street');
+  assert.equal(result.streetGrouping, true);
+  assert.equal(result.unlocatedCount, 7);
+  assertCloseStopCovered(result);
+});
+
+await check('3 of 27 located: close-at-3 lands before 15:00 or is warned', () => {
+  const result = planPendingRoute(mostlyUnlocatedRoute(27, 3), DEPOT, DEPOT, {
+    routeStartMinutes: 14 * 60,
+    weekday: 2
+  });
+  assert.equal(result.mode, 'street');
+  assert.equal(result.streetGrouping, true);
+  assert.equal(result.unlocatedCount, 24);
+  assertCloseStopCovered(result);
 });
 
 await check('street grouping status copy stays pending approval and names the locate counts', async () => {

@@ -33,6 +33,10 @@ function collapse(text) {
   return String(text || '').toUpperCase().replace(/[.,]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+function stripBracketNotes(text) {
+  return String(text || '').replace(/\[[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
 function trailingStateZip(text) {
   const m = String(text || '').trim().match(/^(.*?)(?:[,\s]+)?\b([A-Z]{2})\s+(\d{5}(?:-\d{4})?)\s*$/i);
   if (!m) return null;
@@ -43,13 +47,13 @@ function trailingStateZip(text) {
 }
 
 function extractCityStateZip(raw) {
-  const text = String(raw || '');
-  const bracket = text.match(/\[([^\]]+)\]/);
-  if (!bracket && !text.includes(',')) {
+  // Bracket spans are notes, not locality. Never treat them as city/state/ZIP.
+  const text = stripBracketNotes(raw);
+  if (!text.includes(',')) {
     const trailing = trailingStateZip(text);
     if (trailing) return { city: '', state: trailing.state, zip: trailing.zip };
   }
-  const tail = bracket ? bracket[1] : (text.includes(',') ? text.slice(text.indexOf(',') + 1) : '');
+  const tail = text.includes(',') ? text.slice(text.indexOf(',') + 1) : '';
   const zipMatch = (tail || text).match(/\b(\d{5})(?:-\d{4})?\b/);
   const zip = zipMatch ? zipMatch[1] : '';
   const stateMatch = (tail || text).match(/\b([A-Z]{2})\b(?:\s+\d{5})?/i);
@@ -67,7 +71,17 @@ function isSuffixToken(token) {
 }
 
 function isUnitWord(token) {
-  return /^(?:APT|APARTMENT|STE|SUITE|UNIT|BLDG|BUILDING|FL|FLOOR|#)$/.test(String(token || '').toUpperCase());
+  const upper = String(token || '').toUpperCase();
+  return /^(?:APT|APARTMENT|STE|SUITE|UNIT|BLDG|BUILDING|FL|FLOOR|#)$/.test(upper) || /^#[A-Z0-9-]+$/.test(upper);
+}
+
+function isUnitValue(token) {
+  const upper = String(token || '').toUpperCase();
+  if (!upper) return false;
+  if (/^#[A-Z0-9-]+$/.test(upper)) return true;
+  if (/^[A-Z]$/.test(upper)) return true;
+  if (/\d/.test(upper)) return true;
+  return false;
 }
 
 function isRouteNumber(token) {
@@ -108,10 +122,12 @@ function consumeHighwayTail(tokens, start) {
 function consumeUnits(tokens, start) {
   let i = start;
   while (i < tokens.length && isUnitWord(tokens[i])) {
+    const token = String(tokens[i] || '').toUpperCase();
     i += 1;
-    if (i < tokens.length && !isUnitWord(tokens[i]) && (!looksLikeCityToken(tokens[i]) || /\d/.test(tokens[i]))) {
-      i += 1;
-    }
+    // `#4` / `#B` already include the value. Other unit words take a following
+    // single letter, digit-bearing id, or `#`-prefixed token.
+    if (/^#[A-Z0-9-]+$/.test(token)) continue;
+    if (i < tokens.length && isUnitValue(tokens[i])) i += 1;
   }
   return i;
 }
@@ -187,7 +203,7 @@ function peelTownFromStreetLine(streetLine) {
 }
 
 function streetLineForParse(raw) {
-  const text = String(raw || '').replace(/\[[^\]]*\]/g, '').trim();
+  const text = stripBracketNotes(raw);
   if (text.includes(',')) return text.split(',')[0].trim();
   return text
     .replace(/\s+[A-Z]{2}\s+\d{5}(?:-\d{4})?\s*$/i, '')
@@ -206,13 +222,20 @@ function stripUnits(streetLine) {
 
 function splitHouseAndStreet(streetLine) {
   const cleaned = stripUnits(streetLine);
-  const m = cleaned.match(/^(\d+)\s*[A-Z]?\s+(.*)$/);
+  // Keep a spaced directional such as W in `300 W CENTER ST`. Only an attached
+  // house letter (`12A MAIN ST`) is consumed with the number.
+  const m = cleaned.match(/^(\d+)([A-Z])?\s+(.*)$/);
   const num = m ? parseInt(m[1], 10) : null;
-  let tokens = (m ? m[2] : cleaned).split(/\s+/).filter(Boolean);
+  let tokens = (m ? m[3] : cleaned).split(/\s+/).filter(Boolean);
   let direction = '';
+  let postDirection = '';
   if (tokens.length && DIRECTIONS.has(tokens[0])) {
     direction = tokens[0];
     tokens = tokens.slice(1);
+  }
+  if (tokens.length > 1 && /^(?:N|S|E|W|NE|NW|SE|SW)$/.test(tokens[tokens.length - 1])) {
+    postDirection = tokens[tokens.length - 1];
+    tokens = tokens.slice(0, -1);
   }
   let suffix = '';
   if (tokens.length && SUFFIX[tokens[tokens.length - 1].toLowerCase()]) {
@@ -223,7 +246,7 @@ function splitHouseAndStreet(streetLine) {
     tokens = tokens.slice(0, -1);
   }
   const name = tokens.join(' ');
-  return { num, direction, name, suffix, streetLine: cleaned };
+  return { num, direction, postDirection, name, suffix, streetLine: cleaned };
 }
 
 export function inferStreetSuffix(name, suffix, siblingStops = []) {
@@ -239,8 +262,9 @@ export function inferStreetSuffix(name, suffix, siblingStops = []) {
 
 export function parseAddressParts(address) {
   const raw = String(address || '');
-  let streetRaw = raw.split(',')[0].replace(/\[[^\]]*\]/g, '').trim();
-  const loc = extractCityStateZip(raw);
+  const cleaned = stripBracketNotes(raw);
+  let streetRaw = cleaned.split(',')[0].trim();
+  const loc = extractCityStateZip(cleaned);
   let peeledCity = '';
   let peeledStreet = '';
   // Comma-separated city stays on the existing path. Peel only when the city
@@ -252,7 +276,7 @@ export function parseAddressParts(address) {
       peeledCity = peeled.city;
       peeledStreet = peeled.street;
       streetRaw = peeled.street;
-    } else if (!raw.includes(',')) {
+    } else if (!cleaned.includes(',')) {
       streetRaw = line;
     }
   }
@@ -264,7 +288,7 @@ export function parseAddressParts(address) {
 export function normalizeAddressForGeocode(address, siblingStops = []) {
   const parsed = parseAddressParts(address);
   const suffix = inferStreetSuffix(parsed.name, parsed.suffix, siblingStops);
-  const street = [parsed.num, parsed.direction, parsed.name, suffix].filter((x) => x != null && x !== '').join(' ');
+  const street = [parsed.num, parsed.direction, parsed.name, suffix, parsed.postDirection].filter((x) => x != null && x !== '').join(' ');
   const query = [street, parsed.city, parsed.state, parsed.zip].filter(Boolean).join(', ');
   return {
     ...parsed,
@@ -278,7 +302,8 @@ export function normalizeAddressForGeocode(address, siblingStops = []) {
 export function streetKey(address) {
   const parsed = parseAddressParts(address);
   const suffix = parsed.suffix || KNOWN_SUFFIX[parsed.name] || '';
-  return [parsed.direction, parsed.name, suffix].filter(Boolean).join(' ').toLowerCase();
+  // Keep direction so W CENTER ST and E CENTER ST stay different streets.
+  return [parsed.direction, parsed.name, suffix, parsed.postDirection].filter(Boolean).join(' ').toLowerCase();
 }
 
 export function streetNameOnly(address) {
