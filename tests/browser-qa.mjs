@@ -68,7 +68,31 @@ page.on('response', (res) => {
 const results = [];
 function record(name, ok, detail = '') {
   results.push({ name, ok, detail });
-  console.log((ok ? 'ok  ' : 'FAIL  ') + name + (detail ? ' — ' + detail : ''));
+  const line = (ok ? 'ok  ' : 'FAIL  ') + name + (detail ? ' — ' + detail : '');
+  if (ok) console.log(line);
+  else {
+    console.error(line);
+    console.log(line);
+  }
+}
+
+async function pinBrowserClock(page, iso) {
+  const fixed = new Date(iso);
+  if (page.clock && typeof page.clock.install === 'function') {
+    await page.clock.install({ time: fixed });
+    return;
+  }
+  await page.addInitScript((ms) => {
+    const RealDate = Date;
+    class FakeDate extends RealDate {
+      constructor(...args) {
+        if (args.length === 0) super(ms);
+        else super(...args);
+      }
+      static now() { return ms; }
+    }
+    globalThis.Date = FakeDate;
+  }, fixed.getTime());
 }
 
 async function installLiveVoiceMock(p, { quotaExhausted = false } = {}) {
@@ -2541,6 +2565,7 @@ try {
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     const p = await ctx.newPage();
     attachPageGuards(p, errors, fails);
+    await pinBrowserClock(p, '2026-12-29T09:30:00');
     await p.goto(base, { waitUntil: 'networkidle' });
     await p.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
     await p.evaluate(async () => {
@@ -2596,6 +2621,7 @@ try {
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     const p = await ctx.newPage();
     attachPageGuards(p, errors, fails);
+    await pinBrowserClock(p, '2026-12-29T14:30:00');
     await p.goto(base, { waitUntil: 'networkidle' });
     await p.waitForSelector('[data-action="load-sample"]', { timeout: 15000 });
     await p.evaluate(async () => {

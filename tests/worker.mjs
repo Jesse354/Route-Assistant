@@ -26,7 +26,17 @@ function voiceReq(path, token, body = {}) {
 
 let passed = 0;
 async function check(name, fn) {
-  await fn();
+  try {
+    await fn();
+  } catch (err) {
+    const line = 'FAIL  ' + name;
+    console.error(line);
+    console.log(line);
+    if (err && typeof err === 'object') {
+      err.message = name + ': ' + (err.message || String(err));
+    }
+    throw err;
+  }
   passed++;
   console.log('ok  ' + name);
 }

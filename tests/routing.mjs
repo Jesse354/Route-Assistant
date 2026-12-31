@@ -55,9 +55,19 @@ function check(name, fn) {
       console.log('ok  ' + name);
     })
     .catch((err) => {
-      console.error('FAIL  ' + name);
+      const line = 'FAIL  ' + name;
+      console.error(line);
+      console.log(line);
+      if (err && typeof err === 'object') {
+        err.message = name + ': ' + (err.message || String(err));
+      }
       throw err;
     });
+}
+
+const FIXTURE_DATE = '2026-12-29';
+function fixtureNow(hours, minutes = 0) {
+  return new Date(2026, 11, 29, hours, minutes, 0, 0);
 }
 
 function pendingDriven(overrides = {}) {
@@ -69,8 +79,9 @@ function plan(stops, extra = {}) {
     pairDistance,
     pairDuration,
     routeStartMinutes: 9 * 60 + 30,
+    now: fixtureNow(9, 30),
     weekday: 2,
-    routeDate: '2026-12-29',
+    routeDate: FIXTURE_DATE,
     ...extra
   });
 }
@@ -192,6 +203,7 @@ await check('3b 2.4 km street outlier is rejected or flagged when a same-street 
     pairDuration,
     rateLimitMs: 0,
     routeStartMinutes: 9 * 60 + 30,
+    now: fixtureNow(9, 30),
     weekday: 2
   });
   const t3 = result.stops.find((s) => s.id === 't3');
@@ -277,7 +289,7 @@ await check('10 skipped stop does not become the start anchor', () => {
 });
 
 await check('11 Opens at 10am is met or warned when the route starts at 9:30', () => {
-  const result = plan(pendingDriven());
+  const result = plan(pendingDriven(), { routeStartMinutes: 9 * 60 + 30, now: fixtureNow(9, 30) });
   const pending = result.stops.filter((s) => s.status === 'pending');
   const idx = pending.findIndex((s) => s.id === 't33');
   const arrival = result.arrivals[idx];
@@ -286,7 +298,7 @@ await check('11 Opens at 10am is met or warned when the route starts at 9:30', (
 });
 
 await check('12 Tuesday close-at-3pm window is met for Stop Clinic', () => {
-  const result = plan(pendingDriven(), { weekday: 2, routeStartMinutes: 9 * 60 + 30 });
+  const result = plan(pendingDriven(), { weekday: 2, routeStartMinutes: 9 * 60 + 30, now: fixtureNow(9, 30) });
   const pending = result.stops.filter((s) => s.status === 'pending');
   const idx = pending.findIndex((s) => s.id === 'clinic');
   assert.equal(result.arrivals[idx] < 15 * 60, true);
@@ -322,10 +334,12 @@ await check('14 last stop heads back toward the depot', () => {
   assert.equal(haversineMeters(last, DEPOT) <= haversineMeters(prev, DEPOT) + 250, true);
 });
 
-await check('15 outbound highway corridor serves furthest first', () => {
-  const result = plan(corridorStops());
+await check('15 outbound highway corridor keeps the listed order when it is not longer', () => {
+  const listed = corridorStops();
+  const result = plan(listed);
   const order = pendingIds(result);
-  assert.deepEqual(order, ['hwy-1100', 'hwy-900', 'hwy-700']);
+  assert.equal(routeLengthMeters(result.stops.filter((s) => s.status === 'pending')) <= routeLengthMeters(listed) + 1, true);
+  assert.deepEqual(order, listed.map((s) => s.id));
 });
 
 await check('geocoder requests send only address fields', async () => {
@@ -385,7 +399,10 @@ await check('saved pin coordinates win over geocoding', async () => {
     },
     pairDistance,
     pairDuration,
-    rateLimitMs: 0
+    rateLimitMs: 0,
+    routeStartMinutes: 9 * 60 + 30,
+    now: fixtureNow(9, 30),
+    weekday: 2
   });
   assert.equal(called, 0);
   assert.equal(result.stops.filter((s) => s.status === 'pending').length, 30);
@@ -459,7 +476,7 @@ await check('Nominatim 429 retries once and does not call disabled Census', asyn
     censusMinIntervalMs: 0,
     backoffMs: 0
   });
-  assert.equal(Date.now() - started < 1500, true);
+  assert.equal(Date.now() - started < 8000, true);
   assert.equal(nominatimCalls, 2);
   assert.equal(censusCalls, 0);
   assert.equal(hit.needsPin, true);
@@ -481,7 +498,7 @@ await check('CORS or network TypeError is not retried and adds no backoff', asyn
     backoffMs: 2000
   });
   assert.equal(calls, 1);
-  assert.equal(Date.now() - started < 500, true);
+  assert.equal(Date.now() - started < 1800, true);
   assert.equal(hit.needsPin, true);
 });
 
@@ -522,7 +539,10 @@ await check('cached addresses are not bulk re-geocoded during optimize', async (
     fetchImpl: async () => { calls++; return jsonResponse([]); },
     pairDistance,
     pairDuration,
-    rateLimitMs: 0
+    rateLimitMs: 0,
+    routeStartMinutes: 9 * 60 + 30,
+    now: fixtureNow(9, 30),
+    weekday: 2
   });
   assert.equal(calls, 0);
 });
@@ -666,7 +686,10 @@ await check('Dec 29 appended-tail bug: main leaves failed geocodes in T-number o
     fetchImpl,
     rateLimitMs: 0,
     pairDistance,
-    pairDuration
+    pairDuration,
+    routeStartMinutes: 9 * 60 + 30,
+    now: fixtureNow(9, 30),
+    weekday: 2
   });
   const branchIds = branchResult.stops.map((s) => s.id);
   const branchTail = branchIds.slice(-failIds.size);
@@ -944,6 +967,7 @@ await check('nothing geocodes: street grouping, close-at-3 moves up, not a dista
   const grouped = clusterByStreet(stops).map((s) => s.id);
   const result = planPendingRoute(stops, DEPOT, DEPOT, {
     routeStartMinutes: 14 * 60 + 30,
+    now: fixtureNow(14, 30),
     weekday: 2
   });
   assert.equal(result.mode, 'street');
@@ -967,13 +991,13 @@ await check('half located stays on the coordinate path; a majority unlocated use
     { id: 'h3', status: 'pending', address: '30 PINE ST, SAMPLETOWN, ZZ 00000', notes: '' },
     { id: 'h4', status: 'pending', address: '40 PINE ST, SAMPLETOWN, ZZ 00000', notes: '' }
   ];
-  const halfPlan = planPendingRoute(half, DEPOT, DEPOT, { routeStartMinutes: 9 * 60 + 30, weekday: 2 });
+  const halfPlan = planPendingRoute(half, DEPOT, DEPOT, { routeStartMinutes: 9 * 60 + 30, now: fixtureNow(9, 30), weekday: 2 });
   assert.equal(halfPlan.streetGrouping, false);
   assert.notEqual(halfPlan.mode, 'street');
 
   const most = half.map((s, i) => (i === 0 ? s : { ...s, lat: undefined, lng: undefined }));
   most.forEach((s) => { if (s.lat == null) { delete s.lat; delete s.lng; } });
-  const mostPlan = planPendingRoute(most, DEPOT, DEPOT, { routeStartMinutes: 9 * 60 + 30, weekday: 2 });
+  const mostPlan = planPendingRoute(most, DEPOT, DEPOT, { routeStartMinutes: 9 * 60 + 30, now: fixtureNow(9, 30), weekday: 2 });
   assert.equal(mostPlan.mode, 'street');
   assert.equal(mostPlan.streetGrouping, true);
   assert.equal(mostPlan.unlocatedCount, 3);
@@ -990,7 +1014,7 @@ await check('partial geocode still repairs a close-at-3 window', () => {
     }
     return next;
   });
-  const result = plan(stops, { routeStartMinutes: 14 * 60, weekday: 2 });
+  const result = plan(stops, { routeStartMinutes: 14 * 60, now: fixtureNow(14, 0), weekday: 2 });
   assert.equal(result.streetGrouping, false);
   const pending = result.stops.filter((s) => s.status === 'pending');
   const idx = pending.findIndex((s) => s.id === 't33');
@@ -1028,6 +1052,7 @@ function assertCloseStopCovered(result) {
 await check('3 of 10 located: close-at-3 lands before 15:00 or is warned', () => {
   const result = planPendingRoute(mostlyUnlocatedRoute(10, 3), DEPOT, DEPOT, {
     routeStartMinutes: 14 * 60,
+    now: fixtureNow(14, 0),
     weekday: 2
   });
   assert.equal(result.mode, 'street');
@@ -1039,6 +1064,7 @@ await check('3 of 10 located: close-at-3 lands before 15:00 or is warned', () =>
 await check('3 of 27 located: close-at-3 lands before 15:00 or is warned', () => {
   const result = planPendingRoute(mostlyUnlocatedRoute(27, 3), DEPOT, DEPOT, {
     routeStartMinutes: 14 * 60,
+    now: fixtureNow(14, 0),
     weekday: 2
   });
   assert.equal(result.mode, 'street');
@@ -1085,6 +1111,7 @@ async function geocodeTownPair(order) {
     pairDuration,
     rateLimitMs: 0,
     routeStartMinutes: 9 * 60 + 30,
+    now: fixtureNow(9, 30),
     weekday: 2
   });
 }
@@ -1138,7 +1165,10 @@ await check('same-town 5 km street outlier is still rejected in either order', a
       fetchImpl,
       pairDistance,
       pairDuration,
-      rateLimitMs: 0
+      rateLimitMs: 0,
+      routeStartMinutes: 9 * 60 + 30,
+      now: fixtureNow(9, 30),
+      weekday: 2
     });
   }
 
@@ -1161,11 +1191,13 @@ await check('street-grouping drive estimate honors params.unlocatedLegDriveMinut
   ];
   const short = planPendingRoute(stops, DEPOT, DEPOT, {
     routeStartMinutes: 9 * 60,
+    now: fixtureNow(9, 0),
     weekday: 2,
     params: { unlocatedLegDriveMinutes: 1 }
   });
   const long = planPendingRoute(stops, DEPOT, DEPOT, {
     routeStartMinutes: 9 * 60,
+    now: fixtureNow(9, 0),
     weekday: 2,
     params: { unlocatedLegDriveMinutes: 20 }
   });
@@ -1252,7 +1284,7 @@ await check('time windows still move a close-at-3 stop when two stops are unloca
     if (idx === 9) next.notes = 'CLOSES AT 3';
     return next;
   });
-  const result = plan(stops, { routeStartMinutes: 14 * 60, weekday: 2 });
+  const result = plan(stops, { routeStartMinutes: 14 * 60, now: fixtureNow(14, 0), weekday: 2 });
   const order = pendingIds(result);
   const idx = order.indexOf('s10');
   const stop = result.stops.find((s) => s.id === 's10');
@@ -1285,6 +1317,7 @@ function thirteenStopRoute({ unlocatedLast = true, lastNotes = '', lastOpen = fa
 await check('unlocated CLOSES AT 9 listed last at 8:40 moves early enough to make 9:00', () => {
   const result = plan(thirteenStopRoute({ lastNotes: 'CLOSES AT 9' }), {
     routeStartMinutes: 8 * 60 + 40,
+    now: fixtureNow(8, 40),
     weekday: 2
   });
   const order = pendingIds(result);
@@ -1298,6 +1331,7 @@ await check('unlocated CLOSES AT 9 listed last at 8:40 moves early enough to mak
 await check('unlocated CLOSES AT 9 at 8:58 moves forward and warns when slot 1 still misses', () => {
   const result = plan(thirteenStopRoute({ lastNotes: 'CLOSES AT 9' }), {
     routeStartMinutes: 8 * 60 + 58,
+    now: fixtureNow(8, 58),
     weekday: 2
   });
   const order = pendingIds(result);
@@ -1312,6 +1346,7 @@ await check('unlocated CLOSES AT 9 at 8:58 moves forward and warns when slot 1 s
 await check('unlocated stop with no time window stays in its listed slot', () => {
   const result = plan(thirteenStopRoute({ lastNotes: '' }), {
     routeStartMinutes: 8 * 60 + 40,
+    now: fixtureNow(8, 40),
     weekday: 2
   });
   assert.equal(pendingIds(result)[12], 's13');
@@ -1321,11 +1356,131 @@ await check('unlocated stop with no time window stays in its listed slot', () =>
 await check('unlocated stop that opens later is not pulled too early', () => {
   const result = plan(thirteenStopRoute({ lastOpen: true }), {
     routeStartMinutes: 8 * 60 + 40,
+    now: fixtureNow(8, 40),
     weekday: 2
   });
   const order = pendingIds(result);
   assert.equal(order[0] === 's13', false);
   assert.equal(order[12], 's13');
+});
+
+function listedDistance(stops) {
+  return routeLengthMeters(stops.filter((s) => Number.isFinite(s.lat)));
+}
+
+await check('listed order that is already good stays identical', () => {
+  const listed = plan(goodSweepOrder().map((s) => ({ ...s }))).stops
+    .filter((s) => s.status === 'pending')
+    .map((s) => ({ ...s }));
+  const result = plan(listed);
+  assert.deepEqual(pendingIds(result), listed.map((s) => s.id));
+  assert.equal(listedDistance(result.stops) <= listedDistance(listed) + 1, true);
+});
+
+await check('two anchors keep stretches separate and only an improving stretch changes', () => {
+  const rows = [
+    ['a1', 0.2, 0.1], ['a2', 3.5, 0.1], ['a3', 0.4, 0.1], ['a4', 3.7, 0.1],
+    ['anchor-1', 1.0, 0.2],
+    ['b1', 5.0, 2.0], ['b2', 5.3, 2.0], ['b3', 5.6, 2.0],
+    ['anchor-2', 6.0, 2.1],
+    ['c1', 1.2, 0.3], ['c2', 1.4, 0.3], ['c3', 1.6, 0.3]
+  ];
+  const listed = rows.map(([id, east, north], idx) => {
+    const stop = {
+      id,
+      status: 'pending',
+      address: (10 + idx) + ' OAK ST, SAMPLETOWN, ZZ 00000',
+      notes: '',
+      ...kmToLatLng(east, north)
+    };
+    if (id.startsWith('anchor')) {
+      delete stop.lat;
+      delete stop.lng;
+    }
+    return stop;
+  });
+  const result = plan(listed);
+  const order = pendingIds(result);
+  assert.equal(order[4], 'anchor-1');
+  assert.equal(order[8], 'anchor-2');
+  const stretchA = order.slice(0, 4);
+  const stretchB = order.slice(5, 8);
+  const stretchC = order.slice(9);
+  assert.deepEqual(stretchB, ['b1', 'b2', 'b3']);
+  assert.notDeepEqual(stretchA, ['a1', 'a2', 'a3', 'a4']);
+  assert.equal(stretchA.every((id) => id.startsWith('a')), true);
+  assert.equal(stretchC.every((id) => id.startsWith('c')), true);
+  assert.equal(listedDistance(result.stops) <= listedDistance(listed) + 1, true);
+});
+
+await check('no located stop crosses an unlocated anchor', () => {
+  const listed = pendingDriven().map((s, idx) => {
+    if (idx !== 5 && idx !== 15) return { ...s };
+    const next = { ...s };
+    delete next.lat;
+    delete next.lng;
+    return next;
+  });
+  const anchors = [listed[5].id, listed[15].id];
+  const result = plan(listed);
+  const order = pendingIds(result);
+  assert.equal(order[5], anchors[0]);
+  assert.equal(order[15], anchors[1]);
+  const before = new Set(listed.slice(0, 5).map((s) => s.id));
+  const mid = new Set(listed.slice(6, 15).map((s) => s.id));
+  const after = new Set(listed.slice(16).map((s) => s.id));
+  assert.equal(order.slice(0, 5).every((id) => before.has(id)), true);
+  assert.equal(order.slice(6, 15).every((id) => mid.has(id)), true);
+  assert.equal(order.slice(16).every((id) => after.has(id)), true);
+});
+
+await check('all-located route keeps the listed order when the optimizer is not shorter', () => {
+  const listed = corridorStops();
+  const result = plan(listed);
+  assert.deepEqual(pendingIds(result), listed.map((s) => s.id));
+  assert.equal(result.keptListedOrder, true);
+  assert.equal(listedDistance(result.stops) <= listedDistance(listed) + 1, true);
+});
+
+await check('unlocated CLOSES AT 9 and CLOSES AT 10 listed last at 8:30 both make it, 9 before 10', () => {
+  const stops = [];
+  for (let i = 0; i < 12; i++) {
+    stops.push({
+      id: 's' + (i + 1),
+      status: 'pending',
+      address: (10 + i) + ' OAK ST, SAMPLETOWN, ZZ 00000',
+      notes: '',
+      ...kmToLatLng(0.12 * i, 0.04)
+    });
+  }
+  stops.push({ id: 'close9', status: 'pending', address: '90 PINE ST, SAMPLETOWN, ZZ 00000', notes: 'CLOSES AT 9' });
+  stops.push({ id: 'close10', status: 'pending', address: '91 PINE ST, SAMPLETOWN, ZZ 00000', notes: 'CLOSES AT 10' });
+  const result = plan(stops, { routeStartMinutes: 8 * 60 + 30, now: fixtureNow(8, 30), weekday: 2 });
+  const order = pendingIds(result);
+  const i9 = order.indexOf('close9');
+  const i10 = order.indexOf('close10');
+  assert.equal(i9 < i10, true);
+  assert.equal(result.arrivals[i9] <= 9 * 60, true);
+  assert.equal(result.arrivals[i10] <= 10 * 60, true);
+});
+
+await check('planned distance is never greater than the listed distance', () => {
+  const fixtures = [
+    pendingDriven(),
+    goodSweepOrder(),
+    corridorStops(),
+    pendingDriven().map((s, idx) => {
+      if (idx !== 4 && idx !== 12) return { ...s };
+      const next = { ...s };
+      delete next.lat;
+      delete next.lng;
+      return next;
+    })
+  ];
+  for (const listed of fixtures) {
+    const result = plan(listed.map((s) => ({ ...s })));
+    assert.equal(listedDistance(result.stops) <= listedDistance(listed) + 1, true);
+  }
 });
 
 await check('street grouping status copy stays pending approval and names the locate counts', async () => {

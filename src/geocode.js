@@ -459,8 +459,14 @@ export function geocodeThrottleStamps() {
 
 function enqueue(queue, intervalMs, signal, task) {
   const run = queue.chain.then(async () => {
-    const wait = Math.max(0, (queue.lastAt || 0) + Math.max(0, intervalMs) - Date.now());
-    if (wait) await sleep(wait, signal);
+    const minGap = Math.max(0, intervalMs);
+    // setTimeout can fire about 1 ms early relative to Date.now(). Re-check and
+    // wait out any shortfall so the minimum spacing always holds.
+    let wait = Math.max(0, (queue.lastAt || 0) + minGap - Date.now());
+    while (wait > 0) {
+      await sleep(wait, signal);
+      wait = Math.max(0, (queue.lastAt || 0) + minGap - Date.now());
+    }
     queue.lastAt = Date.now();
     queue.stamps.push(queue.lastAt);
     return task();
