@@ -138,7 +138,8 @@ import {
   routeFileReplaceText,
   routeFileReplaceBlockedText,
   routeFileDateAskText,
-  routeFileDateConfirmText
+  routeFileDateConfirmText,
+  streetGroupingStatusText
 } from './uiCopy.js';
 import {
   asAccountNumber,
@@ -168,6 +169,7 @@ let todaySearchScrollY = 0;
 let todaySearchHistoryPushed = false;
 let todaySearchAutoOpened = '';
 let optimizeStatus = '';
+let optimizeStatusWarn = false;
 let optimizeBusy = false;
 let pinBuffer = '';
 let pinError = '';
@@ -934,7 +936,7 @@ function renderRoute() {
     '<button class="btn accent" data-action="optimize"' + (t.pending < 2 || optimizeBusy ? ' disabled' : '') + '>' + (optimizeBusy ? 'Optimizing…' : 'Optimize Order') + '</button>' +
     '<button class="btn ghost" data-action="undo-optimize"' + (!Store.canUndoOptimize(selectedDate) ? ' disabled' : '') + '>Undo Optimize</button>' +
   '</div>';
-  if (optimizeStatus) html += '<div class="notice" role="status">' + esc(optimizeStatus) + '</div>';
+  if (optimizeStatus) html += '<div class="notice' + (optimizeStatusWarn ? ' warn' : '') + '" role="status">' + esc(optimizeStatus) + '</div>';
   if (routeFileUndo && routeFileUndo.date === selectedDate && !dayHasFinishedStops(stops)) {
     html += '<div class="notice" role="status">' + esc(routeFileUndo.notice || '') +
       ' <button class="btn ghost sm" data-action="undo-route-file">' + esc(ROUTE_FILE_UNDO) + '</button></div>';
@@ -1500,6 +1502,7 @@ function clearSessionBuffers() {
   bottleReturnsManual = false;
   completeStopId = '';
   optimizeStatus = '';
+  optimizeStatusWarn = false;
   optimizeBusy = false;
   pinBuffer = '';
   pinError = '';
@@ -2312,6 +2315,7 @@ async function optimizeRoute() {
   if (endPin) { end.lat = endPin.lat; end.lng = endPin.lng; }
   Store.saveOptimizeSnapshot(selectedDate);
   optimizeBusy = true;
+  optimizeStatusWarn = false;
   optimizeStatus = 'Looking up roads and driving times…';
   render();
   try {
@@ -2332,20 +2336,34 @@ async function optimizeRoute() {
       if (hasCoords(start)) st.settings.depotStart = { ...st.settings.depotStart, lat: start.lat, lng: start.lng };
       if (!st.settings.depotEnd.sameAsStart && hasCoords(end)) st.settings.depotEnd = { ...st.settings.depotEnd, lat: end.lat, lng: end.lng };
     });
-    if (result.mode === 'osrm') {
+    const pendingTotal = result.pendingCount != null
+      ? result.pendingCount
+      : result.stops.filter((s) => s.status === 'pending').length;
+    const unlocated = result.unlocatedCount != null
+      ? result.unlocatedCount
+      : result.stops.filter((s) => s.status === 'pending' && !hasCoords(s)).length;
+    if (result.mode === 'street' || result.streetGrouping) {
+      optimizeStatus = streetGroupingStatusText(unlocated, pendingTotal);
+      optimizeStatusWarn = true;
+    } else if (result.keptListedOrder || result.mode === 'unchanged') {
+      optimizeStatus = 'Route order is unchanged.';
+      optimizeStatusWarn = false;
+    } else if (result.mode === 'osrm') {
       const mins = result.durationSec ? Math.round(result.durationSec / 60) : null;
       optimizeStatus = 'Optimized by driving time' + (mins ? ' (about ' + mins + ' min)' : '') + '. Use Undo Optimize to restore the previous order.';
+      optimizeStatusWarn = false;
     } else if (result.mode === 'coords') {
       optimizeStatus = ROUTE_COPY.optimizedOnDevice;
-    } else if (result.mode === 'street') {
-      optimizeStatus = 'Grouped by street and house number. Add addresses or go online for road optimization.';
+      optimizeStatusWarn = false;
     } else {
       optimizeStatus = 'Route order is unchanged.';
+      optimizeStatusWarn = false;
     }
     const warnCounts = optimizeWarningCounts(result.stops);
     if (warnCounts) optimizeStatus += ' ' + warnCounts;
   } catch (_) {
     optimizeStatus = 'Could not optimize right now. The current order was kept.';
+    optimizeStatusWarn = false;
   }
   optimizeBusy = false;
   render();
@@ -3084,7 +3102,7 @@ document.addEventListener('click', async (e) => {
   }
 
   const nav = e.target.closest('.nav-btn');
-  if (nav) { hideAutoNavBanner(); currentTab = nav.dataset.tab; optimizeStatus = ''; render(); window.scrollTo(0, 0); return; }
+  if (nav) { hideAutoNavBanner(); currentTab = nav.dataset.tab; optimizeStatus = ''; optimizeStatusWarn = false; render(); window.scrollTo(0, 0); return; }
   if (e.target.closest('#reminder-banner')) { hideAutoNavBanner(); currentTab = 'reminders'; render(); return; }
 
   const el = e.target.closest('[data-action]');
@@ -3507,7 +3525,7 @@ document.addEventListener('click', async (e) => {
   if (a === 'more-route') { moreRouteSheet(); return; }
   if (a === 'optimize') { optimizeRoute(); return; }
   if (a === 'undo-optimize') {
-    if (Store.undoOptimize(selectedDate)) { optimizeStatus = 'Previous stop order restored.'; render(); }
+    if (Store.undoOptimize(selectedDate)) { optimizeStatus = 'Previous stop order restored.'; optimizeStatusWarn = false; render(); }
     return;
   }
   if (a === 'reverse-pending') {
@@ -3881,6 +3899,7 @@ document.addEventListener('change', (e) => {
     if (routeFileUndo && routeFileUndo.date !== el.value) clearRouteFileUndo();
     selectedDate = el.value;
     optimizeStatus = '';
+    optimizeStatusWarn = false;
     render();
     return;
   }

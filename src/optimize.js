@@ -8,6 +8,7 @@ import {
   parseAddressParts,
   streetKey,
   streetNameOnly,
+  sameStreetMates,
   geocodeAddress,
   rejectStreetOutlier,
   haversineMeters
@@ -26,10 +27,22 @@ export function hasCoords(p) {
   return geoHasCoords(p);
 }
 
+const APPROXIMATE_QUALITIES = new Set(['street', 'outlier', 'approximate', 'wrong-city', 'failed']);
+
+/** Exact means a saved/manual pin, a route-file pin, or an address-level geocode. */
+export function hasExactCoords(stop) {
+  if (!hasCoords(stop)) return false;
+  if (stop.pinSet === true || stop.hasCustomPin === true) return true;
+  if (stop.needsPin === true) return false;
+  const quality = String(stop.geocodeQuality || stop.quality || '').toLowerCase();
+  if (APPROXIMATE_QUALITIES.has(quality)) return false;
+  return true;
+}
+
 /** Split "123 N Oak St Apt 2" into { num, street }. Units such as D-1 are stripped. */
 export function parseAddress(address) {
   const parsed = parseAddressParts(address);
-  let street = [parsed.direction, parsed.name, parsed.suffix].filter(Boolean).join(' ').toLowerCase();
+  let street = [parsed.direction, parsed.name, parsed.suffix, parsed.postDirection].filter(Boolean).join(' ').toLowerCase();
   if (!street) {
     const raw = String(address || '').split(',')[0].trim().toLowerCase();
     street = raw
@@ -780,14 +793,18 @@ function minutesNow(opts) {
   return d.getHours() * 60 + d.getMinutes();
 }
 
-function estimateArrivals(stops, start, durationFn, startMinutes, serviceMinutes) {
+function estimateArrivals(stops, start, durationFn, startMinutes, serviceMinutes, unlocatedLegMinutes = 0) {
   let t = startMinutes;
   let prev = start;
   return stops.map((stop) => {
-    if (prev && hasCoords(prev) && hasCoords(stop)) t += durationFn(prev, stop) / 60;
+    if (prev && hasExactCoords(prev) && hasExactCoords(stop)) t += durationFn(prev, stop) / 60;
+    else if (prev && unlocatedLegMinutes > 0) {
+      const sec = durationFn(prev, stop);
+      t += Number.isFinite(sec) && sec > 0 ? sec / 60 : unlocatedLegMinutes;
+    }
     const arrival = t;
     t += serviceMinutes;
-    prev = hasCoords(stop) ? stop : prev;
+    prev = (hasExactCoords(stop) || unlocatedLegMinutes > 0) ? stop : prev;
     return arrival;
   });
 }
@@ -808,7 +825,10 @@ function repairTimeWindows(stops, start, durationFn, opts, params) {
   let order = stops.slice();
   const warnings = [];
 
-  const arrivalsOf = (list) => estimateArrivals(list, start, durationFn, startMinutes, params.serviceMinutesPerStop);
+  const unlocatedLegMinutes = opts && opts.estimateUnlocatedLegs
+    ? (Number(params.unlocatedLegDriveMinutes) || 0)
+    : 0;
+  const arrivalsOf = (list) => estimateArrivals(list, start, durationFn, startMinutes, params.serviceMinutesPerStop, unlocatedLegMinutes);
 
   const tryReorderWithin = (list, idx) => {
     const clusterId = list[idx].clusterId;
@@ -834,12 +854,97 @@ function repairTimeWindows(stops, start, durationFn, opts, params) {
     return next;
   };
 
-  for (let pass = 0; pass < 3; pass++) {
+  const insertLateStopAtLatestSlot = (list, idx, arrivalsFn, day) => {
+    const stop = list[idx];
+    const win = parseStopTimeWindows(stop, day);
+    if (win.closeMinutes == null || idx <= 0) return list;
+    const without = list.slice();
+    without.splice(idx, 1);
+    let chosen = 0;
+    let found = false;
+    for (let slot = idx - 1; slot >= 0; slot--) {
+      const cand = without.slice();
+      cand.splice(slot, 0, stop);
+      const arr = arrivalsFn(cand);
+      if (arr[slot] > win.closeMinutes) continue;
+      let pushesEarlierCloseLate = false;
+      for (let j = 0; j < cand.length; j++) {
+        if (j === slot) continue;
+        const other = parseStopTimeWindows(cand[j], day);
+        if (other.closeMinutes != null && other.closeMinutes < win.closeMinutes && arr[j] > other.closeMinutes) {
+          pushesEarlierCloseLate = true;
+          break;
+        }
+      }
+      if (!pushesEarlierCloseLate) {
+        chosen = slot;
+        found = true;
+        break;
+      }
+    }
+    if (!found) chosen = 0;
+    if (chosen === idx) return list;
+    const next = without.slice();
+    next.splice(chosen, 0, stop);
+    return next;
+  };
+
+  const unlocatedMayMove = (stop, violation) => {
+    if (hasExactCoords(stop)) return true;
+    if (!violation) return false;
+    // Unlocated and approximate stops stay in their listed slot unless a close
+    // or lunch window requires a move. An open-later stop is not pulled forward.
+    if (violation.type === 'late' || violation.type === 'avoid') return true;
+    return false;
+  };
+
+  const lateCloseMoves = () => {
     const arrivals = arrivalsOf(order);
+    return order
+      .map((stop, i) => {
+        const win = parseStopTimeWindows(stop, weekday);
+        const violation = windowViolation(stop, arrivals[i], weekday);
+        return { id: stop.id, close: win.closeMinutes, violation, stop };
+      })
+      .filter((item) => (
+        item.close != null
+        && item.violation
+        && item.violation.type === 'late'
+        && unlocatedMayMove(item.stop, item.violation)
+      ))
+      .sort((a, b) => a.close - b.close);
+  };
+
+  for (let pass = 0; pass < 3; pass++) {
     let changed = false;
+    // Several late close stops are placed earliest-close first, each at the
+    // latest slot that still makes its close without making an earlier close late.
+    for (const item of lateCloseMoves()) {
+      const idx = order.findIndex((stop) => stop.id === item.id);
+      if (idx < 0) continue;
+      const current = windowViolation(order[idx], arrivalsOf(order)[idx], weekday);
+      if (!current || current.type !== 'late') continue;
+      const inserted = insertLateStopAtLatestSlot(order, idx, arrivalsOf, weekday);
+      if (inserted !== order) {
+        order = inserted;
+        changed = true;
+        continue;
+      }
+      if (!hasExactCoords(order[idx])) continue;
+      const clusterId = order[idx].clusterId;
+      const clusterStops = order.filter((s) => s.clusterId === clusterId);
+      const rest = order.filter((s) => s.clusterId !== clusterId);
+      const moved = clusterStops.concat(rest);
+      if (clustersIntact(moved) && !(clusterStops[0] && clusterStops[0].clusterId === 'plant' && rest.length)) {
+        order = moved;
+        changed = true;
+      }
+    }
+    const arrivals = arrivalsOf(order);
     for (let i = 0; i < order.length; i++) {
       const v = windowViolation(order[i], arrivals[i], weekday);
       if (!v) continue;
+      if (!unlocatedMayMove(order[i], v)) continue;
       const repaired = tryReorderWithin(order, i);
       if (repaired !== order && clustersIntact(repaired)) {
         const nextArr = arrivalsOf(repaired);
@@ -856,16 +961,6 @@ function repairTimeWindows(stops, start, durationFn, opts, params) {
         const rest = order.filter((s) => s.clusterId !== clusterId);
         const moved = rest.concat(clusterStops);
         if (clustersIntact(moved)) {
-          order = moved;
-          changed = true;
-          break;
-        }
-      } else if (v.type === 'late') {
-        const clusterId = order[i].clusterId;
-        const clusterStops = order.filter((s) => s.clusterId === clusterId);
-        const rest = order.filter((s) => s.clusterId !== clusterId);
-        const moved = clusterStops.concat(rest);
-        if (clustersIntact(moved) && !(clusterStops[0] && clusterStops[0].clusterId === 'plant' && rest.length)) {
           order = moved;
           changed = true;
           break;
@@ -898,72 +993,92 @@ function repairTimeWindows(stops, start, durationFn, opts, params) {
   return { stops: order, warnings, arrivals: arrivalsOf(order) };
 }
 
-function zipOf(address) {
-  return parseAddressParts(address).zip || '';
+function flagTimeWindowWarnings(stops, start, durationFn, opts, params) {
+  const weekday = weekdayFromDate(opts.weekday != null ? opts.weekday : opts.routeDate);
+  const startMinutes = minutesNow(opts);
+  const unlocatedLegMinutes = opts && opts.estimateUnlocatedLegs
+    ? (Number(params.unlocatedLegDriveMinutes) || 0)
+    : 0;
+  const arrivals = estimateArrivals(stops, start, durationFn, startMinutes, params.serviceMinutesPerStop, unlocatedLegMinutes);
+  const warnings = [];
+  let waitBudget = 0;
+  stops.forEach((stop, i) => {
+    const v = windowViolation(stop, arrivals[i] + waitBudget, weekday);
+    if (!v) {
+      stop.timeWindowWarning = '';
+      stop.timeWindowKind = '';
+      return;
+    }
+    if ((v.type === 'early' || v.type === 'avoid') && v.wait <= params.maxWaitMinutes) {
+      waitBudget += v.wait;
+      stop.timeWindowWarning = '';
+      stop.timeWindowKind = '';
+      return;
+    }
+    const label = timeWindowWarningText(v.type);
+    stop.timeWindowWarning = label;
+    stop.timeWindowKind = v.type;
+    warnings.push(label);
+  });
+  return { stops, warnings, arrivals };
 }
 
-function placeUnmappedStops(mappedOrdered, unmapped, clusters, originalPending = []) {
-  const placed = mappedOrdered.slice();
+function sameSiteOrAccount(a, b) {
+  if (!a || !b) return false;
+  if (sameHouseAndStreet(a, b) || linkedTogether(a, b)) return true;
+  const acctA = String(a.accountNumber || a.account || '').trim();
+  const acctB = String(b.accountNumber || b.account || '').trim();
+  return !!(acctA && acctB && acctA === acctB && sameStreet(a, b));
+}
+
+function locatedSequenceDistance(stops, start, end, distanceMatrix, indexOf, pairDistance) {
+  let total = 0;
+  let prev = start;
+  for (const stop of stops || []) {
+    if (hasCoords(prev) && hasCoords(stop)) total += metersBetween(prev, stop, distanceMatrix, indexOf, pairDistance);
+    if (hasCoords(stop)) prev = stop;
+  }
+  if (hasCoords(prev) && hasCoords(end)) total += metersBetween(prev, end, distanceMatrix, indexOf, pairDistance);
+  return total;
+}
+
+function fillUnlocatedListedSlots(pending, optimizedLocated) {
+  const slots = new Array(pending.length).fill(null);
   const flagged = [];
-  for (const stop of unmapped) {
+  const pinnedLocated = new Set();
+  pending.forEach((stop, idx) => {
+    if (hasCoords(stop)) return;
     stop.needsPin = true;
     stop.geocodeQuality = stop.geocodeQuality || 'failed';
+    slots[idx] = stop;
     flagged.push(stop);
-    const key = streetKey(stop.address);
-    const name = streetNameOnly(stop.address);
-    const zip = zipOf(stop.address);
-    let insertAt = -1;
-    for (let i = 0; i < placed.length; i++) {
-      if (streetKey(placed[i].address) === key || (name && streetNameOnly(placed[i].address) === name)) {
-        insertAt = i + 1;
-        const num = houseNum(stop);
-        const other = houseNum(placed[i]);
-        if (num != null && other != null && num < other) insertAt = i;
+  });
+
+  // Keep same-site / same-account mates beside a pinned unlocated stop.
+  pending.forEach((stop, idx) => {
+    if (hasCoords(stop)) return;
+    const mates = optimizedLocated.filter((located) => sameSiteOrAccount(stop, located) && !pinnedLocated.has(located.id));
+    let cursor = idx;
+    for (const mate of mates) {
+      let placed = false;
+      for (const delta of [1, -1, 2, -2]) {
+        const at = cursor + delta;
+        if (at < 0 || at >= slots.length || slots[at]) continue;
+        slots[at] = mate;
+        pinnedLocated.add(mate.id);
+        placed = true;
+        break;
       }
+      if (!placed) break;
     }
-    if (insertAt < 0) {
-      let bestCluster = null;
-      let bestScore = 0;
-      for (const cluster of clusters) {
-        let score = 0;
-        for (const member of cluster.members) {
-          if (streetKey(member.address) === key || (name && streetNameOnly(member.address) === name)) score += 3;
-          else if (name && streetNameOnly(member.address).split(' ')[0] === name.split(' ')[0]) score += 1;
-          else if (zip && zipOf(member.address) === zip) score += 0.25;
-        }
-        if (score > bestScore) { bestScore = score; bestCluster = cluster; }
-      }
-      if (!bestCluster && originalPending.length) {
-        const idx = originalPending.findIndex((s) => s.id === stop.id);
-        const neighbor = [originalPending[idx - 1], originalPending[idx + 1]].find((s) => s && hasCoords(s));
-        if (neighbor) {
-          const placedNeighbor = placed.find((s) => s.id === neighbor.id);
-          if (placedNeighbor) bestCluster = clusters.find((c) => c.id === placedNeighbor.clusterId) || { id: placedNeighbor.clusterId };
-        }
-      }
-      if (bestCluster) {
-        const lastIdx = placed.map((s) => s.clusterId).lastIndexOf(bestCluster.id);
-        insertAt = lastIdx >= 0 ? lastIdx + 1 : placed.length;
-        stop.clusterId = bestCluster.id;
-      }
-    } else {
-      stop.clusterId = placed[Math.max(0, insertAt - 1)] && placed[Math.max(0, insertAt - 1)].clusterId;
-    }
-    if (insertAt < 0 || (insertAt === placed.length && placed.length)) {
-      // Never append after the sweep: park the stop inside the nearest non-plant cluster run.
-      const fallback = clusters.find((c) => !c.plant) || clusters[0];
-      if (fallback) {
-        const lastIdx = placed.map((s) => s.clusterId).lastIndexOf(fallback.id);
-        insertAt = lastIdx >= 0 ? lastIdx + 1 : 0;
-        if (insertAt === placed.length && lastIdx >= 0) insertAt = lastIdx;
-        stop.clusterId = fallback.id;
-      } else {
-        insertAt = 0;
-      }
-    }
-    placed.splice(insertAt, 0, stop);
+  });
+
+  const remaining = optimizedLocated.filter((stop) => !pinnedLocated.has(stop.id));
+  let ri = 0;
+  for (let i = 0; i < slots.length; i++) {
+    if (!slots[i]) slots[i] = remaining[ri++];
   }
-  return { stops: placed, flagged };
+  return { stops: slots.filter(Boolean), flagged };
 }
 
 function buildIndex(points) {
@@ -980,46 +1095,145 @@ function durationFromDistance(distanceMatrix) {
   return distanceMatrix.map((row) => row.map((m) => (Number.isFinite(m) ? m / 12 : 1e7)));
 }
 
-export function planPendingRoute(pendingStops, start, end, opts = {}) {
-  const params = routeParams(opts.params);
-  const pending = dedupeStops(pendingStops.map(cloneStop));
-  pending.forEach((s) => {
-    s.needsPin = s.needsPin === true;
-    s.timeWindowWarning = s.timeWindowWarning || '';
-    s.timeWindowKind = s.timeWindowKind || '';
-  });
+/**
+ * "Most" unlocated: unlocated pending stops are a strict majority
+ * (unlocated * 2 > pending). Half located is not most. Fewer than 2 located
+ * stops also cannot run distance ordering, so that case uses street grouping too.
+ */
+export function isMostStopsUnlocated(unlocatedCount, pendingCount) {
+  const total = Number(pendingCount) || 0;
+  const missing = Number(unlocatedCount) || 0;
+  if (total <= 0) return false;
+  return missing * 2 > total;
+}
 
+export function shouldUseStreetGrouping(mappedCount, pendingCount) {
+  const mapped = Number(mappedCount) || 0;
+  const total = Number(pendingCount) || 0;
+  const unlocated = Math.max(0, total - mapped);
+  return mapped < 2 || isMostStopsUnlocated(unlocated, total);
+}
+
+function assignStreetFallbackIds(stops) {
+  stops.forEach((stop, idx) => {
+    const key = streetKey(stop.address) || streetNameOnly(stop.address) || ('stop-' + idx);
+    stop.clusterId = 'street-' + key;
+    stop.siteId = 'site-' + (stop.id || idx);
+  });
+  return stops;
+}
+
+function moveCloseWindowStopsEarlier(stops, weekday) {
+  const withClose = [];
+  const rest = [];
+  for (const stop of stops) {
+    const win = parseStopTimeWindows(stop, weekday);
+    if (win.closeMinutes != null) withClose.push(stop);
+    else rest.push(stop);
+  }
+  withClose.sort((a, b) => {
+    const ca = parseStopTimeWindows(a, weekday).closeMinutes;
+    const cb = parseStopTimeWindows(b, weekday).closeMinutes;
+    return ca - cb;
+  });
+  return withClose.concat(rest);
+}
+
+function fallbackDurationFn(params = ROUTE_PARAMS) {
+  return (a, b) => {
+    if (hasCoords(a) && hasCoords(b)) return haversineMeters(a, b) / 12;
+    return (Number(params.unlocatedLegDriveMinutes) || 0) * 60;
+  };
+}
+
+function planStreetGroupingFallback(pending, start, opts, params) {
   const mapped = pending.filter(hasCoords);
   const unmapped = pending.filter((s) => !hasCoords(s));
-  if (mapped.length < 2) {
-    const ordered = clusterByStreet(pending);
-    ordered.forEach((s) => { if (!hasCoords(s)) s.needsPin = true; });
-    return {
-      stops: ordered,
-      mode: mapped.length ? 'coords' : 'street',
-      warnings: unmapped.length ? ['pin'] : [],
-      clusters: [],
-      distanceMeters: null
-    };
-  }
+  let ordered = clusterByStreet(pending);
+  ordered.forEach((s) => { if (!hasCoords(s)) s.needsPin = true; });
+  assignStreetFallbackIds(ordered);
+  const weekday = weekdayFromDate(opts.weekday != null ? opts.weekday : opts.routeDate);
+  ordered = moveCloseWindowStopsEarlier(ordered, weekday);
+  const repaired = repairTimeWindows(ordered, start, fallbackDurationFn(params), { ...opts, estimateUnlocatedLegs: true }, params);
+  return {
+    stops: repaired.stops,
+    mode: 'street',
+    streetGrouping: true,
+    mappedCount: mapped.length,
+    unmappedCount: unmapped.length,
+    unlocatedCount: unmapped.length,
+    pendingCount: pending.length,
+    warnings: repaired.warnings.concat(unmapped.length ? ['pin'] : []),
+    clusters: [],
+    distanceMeters: null,
+    arrivals: repaired.arrivals
+  };
+}
 
+function stretchRanges(pending) {
+  const anchors = [];
+  pending.forEach((stop, idx) => { if (!hasExactCoords(stop)) anchors.push(idx); });
+  const bounds = [-1].concat(anchors, [pending.length]);
+  const stretches = [];
+  for (let i = 0; i < bounds.length - 1; i++) stretches.push({ from: bounds[i], to: bounds[i + 1] });
+  return stretches;
+}
+
+function nearestLocatedProxy(pending, anchorIdx) {
+  let best = null;
+  let bestD = Infinity;
+  pending.forEach((stop, idx) => {
+    if (!hasExactCoords(stop)) return;
+    const d = Math.abs(idx - anchorIdx);
+    if (d < bestD) { bestD = d; best = stop; }
+  });
+  return best;
+}
+
+function stretchEndpoint(pending, bound, depot, isStart) {
+  if (isStart && bound < 0) return depot;
+  if (!isStart && bound >= pending.length) return depot;
+  const anchor = pending[bound];
+  if (anchor && hasExactCoords(anchor)) return anchor;
+  return nearestLocatedProxy(pending, bound) || depot;
+}
+
+function stretchDistance(order, listed, stretch, start, end, pairDistance) {
+  const ids = new Set();
+  for (let i = stretch.from + 1; i < stretch.to; i++) ids.add(listed[i].id);
+  const members = order.filter((stop) => ids.has(stop.id) && hasExactCoords(stop));
+  const startPt = stretchEndpoint(listed, stretch.from, start, true);
+  const endPt = stretchEndpoint(listed, stretch.to, end || start, false);
+  let total = 0;
+  let prev = startPt;
+  for (const stop of members) {
+    if (hasExactCoords(prev) && hasExactCoords(stop)) total += pairDistance(prev, stop);
+    if (hasExactCoords(stop)) prev = stop;
+  }
+  if (hasExactCoords(prev) && hasExactCoords(endPt)) total += pairDistance(prev, endPt);
+  return total;
+}
+
+function routeDistanceWithAnchors(order, listed, start, end, pairDistance) {
+  return stretchRanges(listed).reduce((sum, stretch) => (
+    sum + stretchDistance(order, listed, stretch, start, end, pairDistance)
+  ), 0);
+}
+
+function optimizeMappedStops(mapped, start, end, opts, params) {
+  if (mapped.length < 2) return { stops: mapped.slice(), clusters: [] };
   const points = [];
   if (hasCoords(start)) points.push(start);
   mapped.forEach((s) => points.push(s));
   if (hasCoords(end) && end !== start) points.push(end);
   const indexOf = buildIndex(points);
-  const distanceMatrix = opts.distanceMatrix && opts.distanceMatrix.length === points.length
-    ? opts.distanceMatrix
-    : haversineMatrix(points);
-  const durationMatrix = opts.durationMatrix && opts.durationMatrix.length === points.length
-    ? opts.durationMatrix
-    : durationFromDistance(distanceMatrix);
+  const distanceMatrix = haversineMatrix(points);
+  const durationMatrix = durationFromDistance(distanceMatrix);
   const pairDistance = opts.pairDistance || pairLookupFromMatrix(points, distanceMatrix);
   const pairDuration = opts.pairDuration || ((a, b) => {
     const meters = pairDistance(a, b);
     return Number.isFinite(meters) ? meters / 12 : 1e7;
   });
-
   const siteCost = (a, b) => clusterDistance(a, b, distanceMatrix, indexOf, pairDistance);
   const sites = groupSameSiteStops(mapped, { distanceMatrix, indexOf, pairDistance, params });
   const clusters = clusterSuperStops(sites, start, { distanceMatrix, indexOf, pairDistance, params });
@@ -1042,29 +1256,109 @@ export function planPendingRoute(pendingStops, start, end, opts = {}) {
       + leftArrivalPenaltyMeters(stopB, null, params)
       + unprotectedLeftPenaltyMeters(stopA, stopB, params);
   }, params);
-
   ordered = constrainedImprove(ordered, start, end, (a, b) => durationBetween(a, b, durationMatrix, distanceMatrix, indexOf, pairDuration, pairDistance));
+  return { stops: ordered, clusters: clusterOrder };
+}
 
-  const placed = placeUnmappedStops(ordered, unmapped, clusters, pending);
-  const repaired = repairTimeWindows(placed.stops, start, (a, b) => durationBetween(a, b, durationMatrix, distanceMatrix, indexOf, pairDuration, pairDistance), opts, params);
-
-  let distanceMeters = 0;
-  let prev = start;
-  for (const stop of repaired.stops) {
-    if (hasCoords(prev) && hasCoords(stop)) distanceMeters += metersBetween(prev, stop, distanceMatrix, indexOf, pairDistance);
-    if (hasCoords(stop)) prev = stop;
+function revertStretchesNotShorter(current, listed, stretches, closeMovedIds, start, end, pairDistance) {
+  let order = current.slice();
+  for (const stretch of stretches) {
+    const now = stretchDistance(order, listed, stretch, start, end, pairDistance);
+    const was = stretchDistance(listed, listed, stretch, start, end, pairDistance);
+    if (now < was) continue;
+    const memberIds = [];
+    for (let i = stretch.from + 1; i < stretch.to; i++) memberIds.push(listed[i].id);
+    const listedFree = memberIds
+      .filter((id) => !closeMovedIds.has(id))
+      .map((id) => listed.find((s) => s.id === id));
+    const slots = [];
+    order.forEach((stop, idx) => {
+      if (memberIds.includes(stop.id) && !closeMovedIds.has(stop.id)) slots.push(idx);
+    });
+    slots.forEach((idx, n) => { order[idx] = listedFree[n]; });
   }
-  if (hasCoords(prev) && hasCoords(end)) distanceMeters += metersBetween(prev, end, distanceMatrix, indexOf, pairDistance);
+  return order;
+}
 
-  const warnings = repaired.warnings.concat(placed.flagged.length ? ['pin'] : []);
+export function planPendingRoute(pendingStops, start, end, opts = {}) {
+  const params = routeParams(opts.params);
+  const pending = dedupeStops(pendingStops.map(cloneStop));
+  pending.forEach((s) => {
+    s.needsPin = s.needsPin === true;
+    s.timeWindowWarning = s.timeWindowWarning || '';
+    s.timeWindowKind = s.timeWindowKind || '';
+  });
+
+  const mapped = pending.filter(hasCoords);
+  const unmapped = pending.filter((s) => !hasCoords(s));
+  if (shouldUseStreetGrouping(mapped.length, pending.length)) {
+    return planStreetGroupingFallback(pending, start, opts, params);
+  }
+
+  pending.forEach((s) => {
+    if (!hasCoords(s)) {
+      s.needsPin = true;
+      s.geocodeQuality = s.geocodeQuality || 'failed';
+    }
+  });
+
+  const pairDistance = opts.pairDistance || ((a, b) => (
+    hasExactCoords(a) && hasExactCoords(b) ? haversineMeters(a, b) : Infinity
+  ));
+  const stretches = stretchRanges(pending);
+  let candidate = pending.slice();
+  let clusterOrder = [];
+  for (const stretch of stretches) {
+    const members = [];
+    for (let i = stretch.from + 1; i < stretch.to; i++) members.push(candidate[i]);
+    if (members.length < 2) continue;
+    const startPt = stretchEndpoint(pending, stretch.from, start, true);
+    const endPt = stretchEndpoint(pending, stretch.to, end || start, false);
+    const optimized = optimizeMappedStops(members, startPt, endPt, opts, params);
+    clusterOrder = optimized.clusters || clusterOrder;
+    let k = 0;
+    for (let i = stretch.from + 1; i < stretch.to; i++) candidate[i] = optimized.stops[k++];
+  }
+
+  const durationFn = (a, b) => {
+    if (hasExactCoords(a) && hasExactCoords(b)) {
+      const meters = pairDistance(a, b);
+      return Number.isFinite(meters) ? meters / 12 : 1e7;
+    }
+    return (Number(params.unlocatedLegDriveMinutes) || 0) * 60;
+  };
+  // Repair runs after stretch ordering. The distance guard is last, so a
+  // close-time move cannot be undone by an earlier check.
+  const repaired = repairTimeWindows(candidate, start, durationFn, { ...opts, estimateUnlocatedLegs: true }, params);
+  const closeMovedIds = new Set();
+  repaired.stops.forEach((stop) => {
+    const listedIdx = pending.findIndex((s) => s.id === stop.id);
+    const nowIdx = repaired.stops.findIndex((s) => s.id === stop.id);
+    const win = parseStopTimeWindows(stop, weekdayFromDate(opts.weekday != null ? opts.weekday : opts.routeDate));
+    if (win.closeMinutes != null && nowIdx < listedIdx) closeMovedIds.add(stop.id);
+  });
+  const guarded = revertStretchesNotShorter(repaired.stops, pending, stretches, closeMovedIds, start, end, pairDistance);
+  const flagged = flagTimeWindowWarnings(guarded, start, durationFn, { ...opts, estimateUnlocatedLegs: true }, params);
+  const keptListedOrder = guarded.every((stop, i) => stop.id === pending[i].id);
+  const distanceMeters = routeDistanceWithAnchors(guarded, pending, start, end, pairDistance);
+  const warnings = flagged.warnings.concat(unmapped.length ? ['pin'] : []);
+  const mode = keptListedOrder
+    ? 'unchanged'
+    : ((opts.distanceMatrix || opts.pairDistance) ? 'osrm' : 'coords');
   return {
-    stops: repaired.stops,
-    mode: (opts.distanceMatrix || opts.pairDistance) ? 'osrm' : 'coords',
+    stops: flagged.stops,
+    mode,
+    keptListedOrder,
+    streetGrouping: false,
+    mappedCount: mapped.length,
+    unmappedCount: unmapped.length,
+    unlocatedCount: unmapped.length,
+    pendingCount: pending.length,
     warnings,
     clusters: clusterOrder,
-    clusterRuns: clusterRuns(repaired.stops),
+    clusterRuns: clusterRuns(flagged.stops),
     distanceMeters: Math.round(distanceMeters),
-    arrivals: repaired.arrivals
+    arrivals: flagged.arrivals
   };
 }
 
@@ -1115,7 +1409,7 @@ export function optimizePendingStops(stops, start = null, end = null, opts = {})
   const finished = stops.filter((s) => s.status !== 'pending');
   const pending = stops.filter((s) => s.status === 'pending');
   if (pending.length <= 1) {
-    return { stops: stops.slice(), mode: 'unchanged', mappedCount: pending.filter(hasCoords).length, unmappedCount: pending.filter((s) => !hasCoords(s)).length, warnings: [] };
+    return { stops: stops.slice(), mode: 'unchanged', mappedCount: pending.filter(hasCoords).length, unmappedCount: pending.filter((s) => !hasCoords(s)).length, unlocatedCount: pending.filter((s) => !hasCoords(s)).length, pendingCount: pending.length, streetGrouping: false, warnings: [] };
   }
   const effectiveStart = resolveStart(finished, start, opts.currentGps);
   const effectiveEnd = hasCoords(end) ? end : (end || start);
@@ -1125,8 +1419,12 @@ export function optimizePendingStops(stops, start = null, end = null, opts = {})
   return {
     stops: finished.concat(planned.stops),
     mode: planned.mode,
+    streetGrouping: !!planned.streetGrouping,
+    keptListedOrder: !!planned.keptListedOrder,
     mappedCount,
     unmappedCount,
+    unlocatedCount: planned.unlocatedCount != null ? planned.unlocatedCount : unmappedCount,
+    pendingCount: planned.pendingCount != null ? planned.pendingCount : pending.length,
     warnings: planned.warnings,
     distanceMeters: planned.distanceMeters,
     clusters: planned.clusters,
@@ -1254,6 +1552,7 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
   pairDuration = null,
   routeDate = null,
   routeStartMinutes = null,
+  now = null,
   weekday = null,
   currentGps = null,
   rateLimitMs = ROUTE_PARAMS.nominatimMinIntervalMs,
@@ -1266,7 +1565,7 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
   }
 
   const online = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
-  const planOpts = { routeDate, routeStartMinutes, weekday, currentGps, params };
+  const planOpts = { routeDate, routeStartMinutes, now, weekday, currentGps, params };
   if (!online && !distanceMatrix) {
     const fb = optimizePendingStops(stops, start, end, planOpts);
     return { ...fb, durationSec: null, distanceMeters: fb.distanceMeters || null, geocodedCount: 0 };
@@ -1294,7 +1593,7 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
       backoffMs: rateLimitMs > 0 ? ROUTE_PARAMS.geocodeBackoffMs : 0
     });
     if (hit && hasCoords(hit) && !hit.rejected) {
-      const streetMates = siblings.filter((s) => s !== obj && hasCoords(s) && streetNameOnly(s.address) === streetNameOnly(obj.address));
+      const streetMates = siblings.filter((s) => s !== obj && hasCoords(s) && sameStreetMates(s.address, obj.address));
       const checked = rejectStreetOutlier(hit, streetMates);
       if (checked.rejected) {
         applyHitToStop(obj, checked);
@@ -1326,7 +1625,7 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
   }
 
   const mapped = pending.filter(hasCoords);
-  if (mapped.length >= 2 && mapped.length <= 95) {
+  if (!shouldUseStreetGrouping(mapped.length, pending.length) && mapped.length <= 95) {
     if (onProgress) onProgress({ stage: 'routing', current: mapped.length, total: mapped.length });
     let table = null;
     if (pairDistance) {
@@ -1337,11 +1636,15 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
       });
       return {
         stops: finished.concat(planned.stops),
-        mode: 'osrm',
+        mode: planned.streetGrouping ? 'street' : planned.mode,
+        streetGrouping: !!planned.streetGrouping,
+        keptListedOrder: !!planned.keptListedOrder,
         durationSec: null,
         distanceMeters: planned.distanceMeters,
         geocodedCount,
         unmappedCount: planned.stops.filter((s) => !hasCoords(s) || s.needsPin).length,
+        unlocatedCount: planned.unlocatedCount,
+        pendingCount: planned.pendingCount,
         warnings: planned.warnings,
         arrivals: planned.arrivals
       };
@@ -1376,11 +1679,15 @@ export async function optimizeRoadRoute(stops, start = null, end = null, {
       });
       return {
         stops: finished.concat(planned.stops),
-        mode: 'osrm',
+        mode: planned.streetGrouping ? 'street' : planned.mode,
+        streetGrouping: !!planned.streetGrouping,
+        keptListedOrder: !!planned.keptListedOrder,
         durationSec: null,
         distanceMeters: planned.distanceMeters,
         geocodedCount,
         unmappedCount: planned.stops.filter((s) => !hasCoords(s) || s.needsPin).length,
+        unlocatedCount: planned.unlocatedCount,
+        pendingCount: planned.pendingCount,
         warnings: planned.warnings,
         arrivals: planned.arrivals
       };
@@ -1408,4 +1715,4 @@ export function orderedRouteDistanceMeters(stops, start = null, end = null, dist
 }
 
 export { ROUTE_PARAMS, routeParams };
-export { geocodeAddress, normalizeAddressForGeocode, addressOnlyPayload, geocodePointAddressProvider } from './geocode.js';
+export { geocodeAddress, normalizeAddressForGeocode, addressOnlyPayload, geocodePointAddressProvider, streetIdentity, sameStreetMates } from './geocode.js';

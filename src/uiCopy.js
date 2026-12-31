@@ -50,6 +50,16 @@ export const ROUTE_COPY = {
   lunchMany: '{n} may arrive during lunch.'
 };
 
+// Placeholder pending Jesse's approval. Street-grouping fallback when most or
+// all pending stops could not be located. One-line swap after approval.
+export const STREET_GROUPING_STATUS = 'Couldn\'t locate {n} of {total} stops, so this order is only grouped by street, not by distance. Try again with a signal, or pin those stops. Undo Optimize restores your previous order.';
+
+export function streetGroupingStatusText(unlocated, total) {
+  return STREET_GROUPING_STATUS
+    .replace('{n}', String(unlocated == null ? 0 : unlocated))
+    .replace('{total}', String(total == null ? 0 : total));
+}
+
 function countLine(n, one, many) {
   if (!n) return '';
   if (n === 1) return one;

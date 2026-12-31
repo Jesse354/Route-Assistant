@@ -143,7 +143,12 @@ function check(name, fn) {
       console.log('ok  ' + name);
     })
     .catch((err) => {
-      console.error('FAIL  ' + name);
+      const line = 'FAIL  ' + name;
+      console.error(line);
+      console.log(line);
+      if (err && typeof err === 'object') {
+        err.message = name + ': ' + (err.message || String(err));
+      }
       throw err;
     });
 }
