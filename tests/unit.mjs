@@ -2305,7 +2305,8 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.12\.4/);
+  assert.match(sw, /route-assistant-app-v2\.12\.6/);
+  assert.match(sw, /src\/routeFile\.js/);
   assert.match(sw, /src\/locationPin\.js/);
   assert.match(sw, /src\/manifestScan\.js/);
   assert.match(sw, /src\/stopNotes\.js/);
@@ -4302,6 +4303,212 @@ await check('Live Voice keeps merged notes longer than 500 characters', async ()
   assert.equal(saved.notes.length > 500, true);
   assert.equal(saved.notes.includes('Gate 12'), true);
   assert.equal(saved.notes.includes('BBBB'), true);
+});
+
+await check('route file validator accepts a valid synthetic file and rejects bad kind, version, size, and types', async () => {
+  const {
+    validateRouteFileText,
+    ROUTE_FILE_MAX_BYTES,
+    ROUTE_FILE_MAX_STOPS,
+    mapRouteFileStopToScan
+  } = await import('../src/routeFile.js');
+  const { sampleRouteFile, sampleStop, FIXTURE_DATE } = await import('./fixtures/syntheticRouteFile.mjs');
+  const valid = validateRouteFileText('\uFEFF' + JSON.stringify(sampleRouteFile()));
+  assert.equal(valid.ok, true);
+  assert.equal(valid.date, FIXTURE_DATE);
+  assert.equal(valid.stops[0].account, '99001001');
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ kind: 'other' }))).ok, false);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ version: 2 }))).ok, false);
+  assert.equal(validateRouteFileText(JSON.stringify([sampleStop()])).ok, false);
+  assert.equal(validateRouteFileText('{', { byteLength: 1 }).error, 'bad-file');
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile()), { byteLength: ROUTE_FILE_MAX_BYTES + 1 }).error, 'too-large');
+  const tooMany = sampleRouteFile({
+    stops: Array.from({ length: ROUTE_FILE_MAX_STOPS + 1 }, (_, i) => sampleStop({ t: 'T' + ((i % 27) + 1), account: '99002' + String(i).padStart(3, '0') }))
+  });
+  assert.equal(validateRouteFileText(JSON.stringify(tooMany)).error, 'too-large');
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [sampleStop({ notes: 'N'.repeat(501) })] }))).ok, false);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [sampleStop({ name: 'N'.repeat(161) })] }))).ok, false);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [sampleStop({ account: 99001001 })] }))).ok, false);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [sampleStop({ t: 1 })] }))).ok, false);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [sampleStop({ zip: 0 })] }))).ok, false);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [sampleStop({ products: [{ code: 1234, qty: 1 }] })] }))).ok, false);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [sampleStop({ t: 'TO' })] }))).ok, false);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [sampleStop({ t: 'T0' })] }))).ok, true);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [sampleStop({ t: 'T' })] }))).ok, true);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ date: '2026-02-31' }))).ok, false);
+  assert.equal(validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [] }))).error, 'no-stops');
+  const proto = JSON.parse(JSON.stringify(sampleRouteFile()));
+  proto.__proto__ = { polluted: true };
+  proto.stops[0].__proto__ = { hacked: true };
+  proto.stops[0].constructor = { prototype: { x: 1 } };
+  const protoResult = validateRouteFileText(JSON.stringify(proto));
+  assert.equal(protoResult.ok, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(protoResult.stops[0], 'polluted'), false);
+  const mapped = mapRouteFileStopToScan(protoResult.stops[0]);
+  assert.equal(mapped.accountNumber, '99001001');
+  assert.equal(mapped.stopNumber, 'T1');
+});
+
+await check('route file bad pins drop without failing, duplicate T stays, and HTML stays escaped', async () => {
+  const { validateRouteFileText, mapRouteFileStopToScan } = await import('../src/routeFile.js');
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { structuredStopNotesHtml } = await import('../src/stopNotes.js');
+  const { formatStopDisplay } = await import('../src/profile.js');
+  const { sampleRouteFile, sampleStop } = await import('./fixtures/syntheticRouteFile.mjs');
+  const esc = (v) => String(v == null ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  const lone = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ lat: 20.1 })]
+  })));
+  assert.equal(lone.ok, true);
+  assert.equal(lone.stops[0].hasPin, false);
+  assert.equal(lone.summary.badPinsDropped, 1);
+  const zero = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ lat: 0, lng: 0 })]
+  })));
+  assert.equal(zero.ok, true);
+  assert.equal(zero.stops[0].hasPin, false);
+  const ranged = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ lat: 120, lng: -20 })]
+  })));
+  assert.equal(ranged.ok, true);
+  assert.equal(ranged.summary.badPinsDropped, 1);
+  const dupT = validateRouteFileText(JSON.stringify(sampleRouteFile({
+    stops: [
+      sampleStop({ t: 'T3', account: '99001003', name: 'Sample Cafe' }),
+      sampleStop({ t: 'T3', account: '99001004', name: 'Sample Gym', street: '9 PINE ST' })
+    ]
+  })));
+  assert.equal(dupT.ok, true);
+  const kept = finalizeClientManifestStops(dupT.stops.map(mapRouteFileStopToScan), { clientPreset: 'culligan' });
+  assert.equal(kept.length, 2);
+  const xssStop = sampleStop({
+    name: 'Sample <script>alert(1)</script>',
+    notes: 'Access: "><img onerror=alert(1)>'
+  });
+  const xss = validateRouteFileText(JSON.stringify(sampleRouteFile({ stops: [xssStop] })));
+  const imported = finalizeClientManifestStops(xss.stops.map(mapRouteFileStopToScan), { clientPreset: 'culligan' })[0];
+  const html = '<div>' + esc(formatStopDisplay(imported)) + structuredStopNotesHtml(imported, { esc }) + '</div>';
+  assert.equal(html.includes('<script>'), false);
+  assert.equal(html.includes('<img'), false);
+  assert.equal(html.includes('&lt;img'), true);
+});
+
+await check('route file import uses the scan path, merges, pins, and never calls fetch', async () => {
+  const { validateRouteFileText, mapRouteFileStopToScan } = await import('../src/routeFile.js');
+  const { finalizeClientManifestStops } = await import('../src/scanMapping.js');
+  const { applySavedPinToStop, applyPinToTarget, hasCustomPin } = await import('../src/locationPin.js');
+  const { optimizeRoadRoute } = await import('../src/optimize.js');
+  const {
+    sampleRouteFile,
+    sampleStop,
+    scanShapeFromSample,
+    twentySevenStopRoute,
+    FIXTURE_DATE
+  } = await import('./fixtures/syntheticRouteFile.mjs');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = () => { throw new Error('network disabled during route-file import'); };
+  try {
+    const culligan = { clientPreset: 'culligan', clientName: 'Sample Client' };
+    const pair = [
+      sampleStop({ t: 'T3', account: '99001003', name: 'Sample Market', street: '10 SAMPLE RD', notes: 'Products: 01234', products: [{ code: '01234', qty: 1 }] }),
+      sampleStop({ t: 'T7', account: '99001003', name: 'Sample Market', street: '10 SAMPLE RD', notes: 'Products: 04567', products: [{ code: '04567', qty: 1 }], per: 2 })
+    ];
+    const fromJson = finalizeClientManifestStops(
+      validateRouteFileText(JSON.stringify(sampleRouteFile({ date: FIXTURE_DATE, stops: pair }))).stops.map(mapRouteFileStopToScan),
+      culligan
+    );
+    const fromScan = finalizeClientManifestStops(pair.map(scanShapeFromSample), culligan);
+    assert.equal(fromJson.length, 1);
+    assert.equal(fromScan.length, 1);
+    assert.equal(fromJson[0].stopNumber, fromScan[0].stopNumber);
+    assert.equal(fromJson[0].accountNumber, fromScan[0].accountNumber);
+    assert.equal(fromJson[0].address, fromScan[0].address);
+    assert.equal(fromJson[0].notes, fromScan[0].notes);
+    assert.deepEqual(fromJson[0].mergedStopNumbers, fromScan[0].mergedStopNumbers);
+    const dropped = finalizeClientManifestStops(
+      validateRouteFileText(JSON.stringify(sampleRouteFile({
+        stops: [
+          sampleStop({ t: 'T0', account: '99001009', name: 'Skip Stop' }),
+          sampleStop({ t: 'T', account: '99001008', name: 'Bare Stop' }),
+          sampleStop({ t: 'T4', account: '99001004', per: 2 })
+        ]
+      }))).stops.map(mapRouteFileStopToScan),
+      culligan
+    );
+    assert.equal(dropped.some((s) => s.stopNumber === 'T0' || s.stopNumber === 'T'), false);
+    assert.equal(dropped.some((s) => s.customerName === 'Skip Stop' || s.customerName === 'Bare Stop'), false);
+    const generic = finalizeClientManifestStops(pair.map(mapRouteFileStopToScan), { clientName: 'Culligan', isTestProfile: true });
+    assert.equal(generic.length, 2);
+
+    const pinned = mapRouteFileStopToScan(validateRouteFileText(JSON.stringify(sampleRouteFile({
+      stops: [sampleStop({ lat: 20.25, lng: -20.25 })]
+    }))).stops[0]);
+    const dayStop = applySavedPinToStop({ ...pinned, pinSet: false, hasCustomPin: false }, {});
+    if (!hasCustomPin(dayStop)) applyPinToTarget(dayStop, { lat: pinned.lat, lng: pinned.lng });
+    assert.equal(hasCustomPin(dayStop), true);
+    assert.equal(dayStop.lat, 20.25);
+    const savedWins = applySavedPinToStop(
+      { ...pinned, stopNumber: 'T1', code: 'T1', pinSet: false, hasCustomPin: false },
+      { 'acct:t1': { lat: 21.5, lng: -21.5 } }
+    );
+    assert.equal(savedWins.lat, 21.5);
+    assert.equal(savedWins.lng, -21.5);
+
+    const twentySeven = validateRouteFileText(JSON.stringify(twentySevenStopRoute()));
+    assert.equal(twentySeven.ok, true);
+    assert.equal(twentySeven.stops.length, 27);
+    const imported27 = finalizeClientManifestStops(twentySeven.stops.map(mapRouteFileStopToScan), culligan);
+    assert.equal(imported27.length, 25);
+    assert.equal(imported27.every((s) => !s.status || s.status === 'pending'), true);
+
+    const located = imported27.filter((s) => s.lat != null && s.lng != null).map((s, i) => ({
+      ...s,
+      id: 'st_' + i,
+      status: 'pending',
+      pinSet: true,
+      hasCustomPin: true
+    }));
+    if (located.length >= 2) {
+      const result = await optimizeRoadRoute(located, { lat: 20, lng: -20 }, { lat: 20, lng: -20 }, {
+        fetchImpl: () => { throw new Error('network disabled during route-file import'); }
+      });
+      assert.equal(Array.isArray(result.stops), true);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+await check('route file CLI prints counts only and uses exit codes', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { sampleRouteFile, twentySevenStopRoute } = await import('./fixtures/syntheticRouteFile.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ra-route-'));
+  const good = path.join(dir, 'good.json');
+  const bad = path.join(dir, 'bad.json');
+  fs.writeFileSync(good, JSON.stringify(twentySevenStopRoute()));
+  fs.writeFileSync(bad, JSON.stringify(sampleRouteFile({ kind: 'nope' })));
+  const ok = spawnSync(process.execPath, ['tools/validate-route-file.mjs', good], { encoding: 'utf8' });
+  const fail = spawnSync(process.execPath, ['tools/validate-route-file.mjs', bad], { encoding: 'utf8' });
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal(ok.status, 0);
+  assert.equal(fail.status === 0, false);
+  assert.match(ok.stdout, /stops: 27/);
+  assert.match(ok.stdout, /mergesExpected: 2/);
+  assert.match(ok.stdout, /tNumbers: /);
+  assert.equal(/Sample Stop|SAMPLETOWN|MAIN ST|Side door|Dock /.test(ok.stdout), false);
+  assert.equal(/Sample Stop|SAMPLETOWN|MAIN ST/.test(fail.stdout), false);
+  assert.match(fail.stdout, /valid: no/);
+  const { routeFileReplaceBlockedText, ROUTE_FILE_FINISHED_HINT } = await import('../src/uiCopy.js');
+  assert.equal(
+    routeFileReplaceBlockedText(1),
+    'This day already has 1 finished stops, so the route can\'t replace it. Import it to another day, or finish today\'s route as is.'
+  );
+  assert.equal(ROUTE_FILE_FINISHED_HINT, 'This day\'s finished stops can\'t be replaced.');
 });
 
 console.log('\n' + passed + ' unit checks passed');

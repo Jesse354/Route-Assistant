@@ -2267,6 +2267,7 @@ try {
   ].join('\n');
 
   async function importCsv(p, csv, { replace = true } = {}) {
+    await p.click('[data-action="more-route"]');
     await p.click('[data-action="import"]');
     await p.waitForSelector('#import-text');
     await p.fill('#import-text', csv);
@@ -2496,6 +2497,7 @@ try {
     await p.fill('#past-due-threshold', '2');
     await p.click('[data-action="save-past-due-review"]');
     await p.click('[data-tab="route"]');
+    await p.click('[data-action="more-route"]');
     await p.click('[data-action="import"]');
     await p.waitForSelector('#import-file', { state: 'attached' });
     await p.setInputFiles('#import-file', csvPath);
@@ -2684,6 +2686,129 @@ try {
       editedCard.slice(0, 280)
     );
     record('merge QA has zero console errors', errors.length === 0, errors.join(' | '));
+    await ctx.close();
+  }
+
+  {
+    const errors = [];
+    const fails = [];
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const p = await ctx.newPage();
+    attachPageGuards(p, errors, fails);
+    await p.addInitScript(() => {
+      const original = window.fetch.bind(window);
+      window.fetch = (...args) => {
+        window.__routeFileFetchCalls = (window.__routeFileFetchCalls || 0) + 1;
+        return original(...args);
+      };
+    });
+    await p.goto(base, { waitUntil: 'networkidle' });
+    await p.waitForSelector('label[for="route-file-input"]', { timeout: 15000 });
+    const importButtons = await p.locator('label[for="route-file-input"]').count();
+    record('Import route button is visible on the empty Route screen', importButtons >= 1);
+    const importBox = await p.locator('label[for="route-file-input"]').first().boundingBox();
+    record('Import route control is at least 44 px tall', !!(importBox && importBox.height >= 44), importBox ? String(importBox.height) : 'missing');
+
+    const { twentySevenStopRoute, FIXTURE_DATE } = await import('./fixtures/syntheticRouteFile.mjs');
+    await p.fill('#route-date', FIXTURE_DATE);
+    await p.waitForTimeout(100);
+    const fetchBefore = await p.evaluate(() => window.__routeFileFetchCalls || 0);
+    const goodPath = path.join('/tmp', 'synthetic-route-file.json');
+    fs.writeFileSync(goodPath, JSON.stringify(twentySevenStopRoute()));
+    await p.setInputFiles('#route-file-input', goodPath);
+    await p.waitForSelector('.stop', { timeout: 10000 });
+    if (await p.locator('#past-due-review-modal').count()) {
+      await p.click('[data-action="past-due-done"]');
+    }
+    const importedCount = await p.locator('.stop').count();
+    record('27-stop route file renders 27 minus same-account merges', importedCount === 25, String(importedCount));
+    const fetchAfter = await p.evaluate(() => window.__routeFileFetchCalls || 0);
+    record('route file import makes no fetch calls', fetchAfter === fetchBefore, String(fetchAfter - fetchBefore));
+    const pageText = await p.locator('#app-view').innerText();
+    record('imported XSS name is escaped in the route list', pageText.includes('<script>') === false && pageText.includes('Sample <script>') === false);
+
+    const beforeReplace = await p.evaluate(async () => {
+      const { Store } = await import('./src/store.js');
+      return JSON.stringify((Store.getDay(document.querySelector('#route-date').value) || {}).stops || []);
+    });
+    await p.setInputFiles('#route-file-input', goodPath);
+    await p.waitForSelector('[data-action="route-file-replace"]');
+    const replaceCopy = await p.locator('#sheet-root').innerText();
+    record(
+      'replace sheet appears when the day already has stops',
+      replaceCopy.includes("Replace this day's 25 stops with 25 from the route file?") && replaceCopy.includes('Replace stops'),
+      replaceCopy.slice(0, 180)
+    );
+    await p.click('[data-action="route-file-cancel"]');
+    const afterCancel = await p.evaluate(async () => {
+      const { Store } = await import('./src/store.js');
+      return JSON.stringify((Store.getDay(document.querySelector('#route-date').value) || {}).stops || []);
+    });
+    record('cancel on the replace sheet leaves the day unchanged', afterCancel === beforeReplace);
+
+    await completeNextStop(p);
+    const finishedHint = await p.locator('#app-view').innerText();
+    record(
+      'finished-stop hint appears under Import route and the button stays enabled',
+      finishedHint.includes("This day's finished stops can't be replaced.") &&
+        (await p.locator('label[for="route-file-input"]').count()) >= 1
+    );
+    const beforeBlocked = await p.evaluate(async () => {
+      const { Store } = await import('./src/store.js');
+      return JSON.stringify((Store.getDay(document.querySelector('#route-date').value) || {}).stops || []);
+    });
+    await p.setInputFiles('#route-file-input', goodPath);
+    await p.waitForSelector('[data-action="route-file-cancel"]');
+    const blockedCopy = await p.locator('#sheet-root').innerText();
+    record(
+      'finished target day shows the blocked-replace sheet',
+      blockedCopy.includes('This day already has 1 finished stops, so the route can\'t replace it.') &&
+        blockedCopy.includes('OK') &&
+        (await p.locator('[data-action="route-file-replace"]').count()) === 0,
+      blockedCopy.slice(0, 220)
+    );
+    await p.click('[data-action="route-file-cancel"]');
+    const afterBlocked = await p.evaluate(async () => {
+      const { Store } = await import('./src/store.js');
+      return JSON.stringify((Store.getDay(document.querySelector('#route-date').value) || {}).stops || []);
+    });
+    record('OK on the blocked-replace sheet leaves the day unchanged', afterBlocked === beforeBlocked);
+
+    const { OTHER_DATE } = await import('./fixtures/syntheticRouteFile.mjs');
+    const otherDay = twentySevenStopRoute();
+    otherDay.date = OTHER_DATE;
+    const otherPath = path.join('/tmp', 'synthetic-route-other-day.json');
+    fs.writeFileSync(otherPath, JSON.stringify(otherDay));
+    await p.setInputFiles('#route-file-input', otherPath);
+    await p.waitForSelector('[data-action="route-file-use-date"]');
+    const dateCopy = await p.locator('#sheet-root').innerText();
+    record(
+      'date mismatch asks before writing to another day',
+      dateCopy.includes('This route is for ' + OTHER_DATE + '. Import it to that day?') &&
+        dateCopy.includes('Import to ' + OTHER_DATE),
+      dateCopy.slice(0, 180)
+    );
+    await p.click('[data-action="route-file-use-date"]');
+    await p.waitForSelector('.stop', { timeout: 10000 });
+    if (await p.locator('#past-due-review-modal').count()) {
+      await p.click('[data-action="past-due-done"]');
+    }
+    record(
+      'import to another date is allowed even when the viewed day had finished stops',
+      (await p.inputValue('#route-date')) === OTHER_DATE && (await p.locator('.stop').count()) === 25
+    );
+    fs.unlinkSync(otherPath);
+
+    const badPath = path.join('/tmp', 'synthetic-route-bad.json');
+    fs.writeFileSync(badPath, '{not json');
+    await p.setInputFiles('#route-file-input', badPath);
+    await p.waitForSelector('#toast:not([hidden])');
+    const badToast = await p.locator('#toast').innerText();
+    record('malformed route file shows the fixed error', badToast.includes("This file isn't a Route Assistant route."), badToast);
+    record('route file QA has zero console errors', errors.length === 0, errors.join(' | '));
+    record('route file QA has zero broken relative paths', fails.length === 0, fails.join(' | '));
+    fs.unlinkSync(goodPath);
+    fs.unlinkSync(badPath);
     await ctx.close();
   }
 } catch (err) {

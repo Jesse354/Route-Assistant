@@ -63,6 +63,49 @@ export function timeWindowWarningText(kind) {
   return '';
 }
 
+// Route-file import copy. Placeholder pending Jesse's approval.
+export const ROUTE_FILE_IMPORT = 'Import route';
+export const ROUTE_FILE_BAD = 'This file isn\'t a Route Assistant route.';
+export const ROUTE_FILE_TOO_LARGE = 'This route file is too large to import.';
+export const ROUTE_FILE_NO_STOPS = 'This route has no stops.';
+export const ROUTE_FILE_IMPORTED = 'Imported {n} stops.';
+export const ROUTE_FILE_MERGED = ' {k} same-account stops combined.';
+export const ROUTE_FILE_REPLACE = 'Replace this day\'s {n} stops with {m} from the route file?';
+export const ROUTE_FILE_REPLACE_CONFIRM = 'Replace stops';
+export const ROUTE_FILE_REPLACE_CANCEL = 'Cancel';
+export const ROUTE_FILE_REPLACE_BLOCKED = 'This day already has {k} finished stops, so the route can\'t replace it. Import it to another day, or finish today\'s route as is.';
+export const ROUTE_FILE_REPLACE_BLOCKED_OK = 'OK';
+export const ROUTE_FILE_FINISHED_HINT = 'This day\'s finished stops can\'t be replaced.';
+export const ROUTE_FILE_DATE_ASK = 'This route is for {date}. Import it to that day?';
+export const ROUTE_FILE_DATE_CONFIRM = 'Import to {date}';
+export const ROUTE_FILE_UNDO = 'Undo';
+
+export function routeFileImportedText(n, merged) {
+  const count = Math.max(0, Math.floor(Number(n) || 0));
+  let text = ROUTE_FILE_IMPORTED.replace('{n}', String(count));
+  const k = Math.max(0, Math.floor(Number(merged) || 0));
+  if (k) text += ROUTE_FILE_MERGED.replace('{k}', String(k));
+  return text;
+}
+
+export function routeFileReplaceText(n, m) {
+  return ROUTE_FILE_REPLACE
+    .replace('{n}', String(Math.max(0, Math.floor(Number(n) || 0))))
+    .replace('{m}', String(Math.max(0, Math.floor(Number(m) || 0))));
+}
+
+export function routeFileReplaceBlockedText(k) {
+  return ROUTE_FILE_REPLACE_BLOCKED.replace('{k}', String(Math.max(0, Math.floor(Number(k) || 0))));
+}
+
+export function routeFileDateAskText(date) {
+  return ROUTE_FILE_DATE_ASK.replace('{date}', String(date == null ? '' : date));
+}
+
+export function routeFileDateConfirmText(date) {
+  return ROUTE_FILE_DATE_CONFIRM.replace('{date}', String(date == null ? '' : date));
+}
+
 export function optimizeWarningCounts(stops) {
   const pending = (stops || []).filter((s) => !s.status || s.status === 'pending');
   let pin = 0;

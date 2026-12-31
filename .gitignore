@@ -21,3 +21,7 @@ android/app/release/
 *.aab
 *.ap_
 *.dex
+
+# Real delivery route files stay off this repo.
+routes/
+*.route.json
