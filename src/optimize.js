@@ -27,6 +27,18 @@ export function hasCoords(p) {
   return geoHasCoords(p);
 }
 
+const APPROXIMATE_QUALITIES = new Set(['street', 'outlier', 'approximate', 'wrong-city', 'failed']);
+
+/** Exact means a saved/manual pin, a route-file pin, or an address-level geocode. */
+export function hasExactCoords(stop) {
+  if (!hasCoords(stop)) return false;
+  if (stop.pinSet === true || stop.hasCustomPin === true) return true;
+  if (stop.needsPin === true) return false;
+  const quality = String(stop.geocodeQuality || stop.quality || '').toLowerCase();
+  if (APPROXIMATE_QUALITIES.has(quality)) return false;
+  return true;
+}
+
 /** Split "123 N Oak St Apt 2" into { num, street }. Units such as D-1 are stripped. */
 export function parseAddress(address) {
   const parsed = parseAddressParts(address);
@@ -785,14 +797,14 @@ function estimateArrivals(stops, start, durationFn, startMinutes, serviceMinutes
   let t = startMinutes;
   let prev = start;
   return stops.map((stop) => {
-    if (prev && hasCoords(prev) && hasCoords(stop)) t += durationFn(prev, stop) / 60;
+    if (prev && hasExactCoords(prev) && hasExactCoords(stop)) t += durationFn(prev, stop) / 60;
     else if (prev && unlocatedLegMinutes > 0) {
       const sec = durationFn(prev, stop);
       t += Number.isFinite(sec) && sec > 0 ? sec / 60 : unlocatedLegMinutes;
     }
     const arrival = t;
     t += serviceMinutes;
-    prev = (hasCoords(stop) || unlocatedLegMinutes > 0) ? stop : prev;
+    prev = (hasExactCoords(stop) || unlocatedLegMinutes > 0) ? stop : prev;
     return arrival;
   });
 }
@@ -878,17 +890,57 @@ function repairTimeWindows(stops, start, durationFn, opts, params) {
   };
 
   const unlocatedMayMove = (stop, violation) => {
-    if (hasCoords(stop)) return true;
+    if (hasExactCoords(stop)) return true;
     if (!violation) return false;
-    // Unlocated stops stay in their listed slot unless a close or lunch window
-    // requires a move. An open-later stop is not pulled forward.
+    // Unlocated and approximate stops stay in their listed slot unless a close
+    // or lunch window requires a move. An open-later stop is not pulled forward.
     if (violation.type === 'late' || violation.type === 'avoid') return true;
     return false;
   };
 
-  for (let pass = 0; pass < 3; pass++) {
+  const lateCloseMoves = () => {
     const arrivals = arrivalsOf(order);
+    return order
+      .map((stop, i) => {
+        const win = parseStopTimeWindows(stop, weekday);
+        const violation = windowViolation(stop, arrivals[i], weekday);
+        return { id: stop.id, close: win.closeMinutes, violation, stop };
+      })
+      .filter((item) => (
+        item.close != null
+        && item.violation
+        && item.violation.type === 'late'
+        && unlocatedMayMove(item.stop, item.violation)
+      ))
+      .sort((a, b) => a.close - b.close);
+  };
+
+  for (let pass = 0; pass < 3; pass++) {
     let changed = false;
+    // Several late close stops are placed earliest-close first, each at the
+    // latest slot that still makes its close without making an earlier close late.
+    for (const item of lateCloseMoves()) {
+      const idx = order.findIndex((stop) => stop.id === item.id);
+      if (idx < 0) continue;
+      const current = windowViolation(order[idx], arrivalsOf(order)[idx], weekday);
+      if (!current || current.type !== 'late') continue;
+      const inserted = insertLateStopAtLatestSlot(order, idx, arrivalsOf, weekday);
+      if (inserted !== order) {
+        order = inserted;
+        changed = true;
+        continue;
+      }
+      if (!hasExactCoords(order[idx])) continue;
+      const clusterId = order[idx].clusterId;
+      const clusterStops = order.filter((s) => s.clusterId === clusterId);
+      const rest = order.filter((s) => s.clusterId !== clusterId);
+      const moved = clusterStops.concat(rest);
+      if (clustersIntact(moved) && !(clusterStops[0] && clusterStops[0].clusterId === 'plant' && rest.length)) {
+        order = moved;
+        changed = true;
+      }
+    }
+    const arrivals = arrivalsOf(order);
     for (let i = 0; i < order.length; i++) {
       const v = windowViolation(order[i], arrivals[i], weekday);
       if (!v) continue;
@@ -909,23 +961,6 @@ function repairTimeWindows(stops, start, durationFn, opts, params) {
         const rest = order.filter((s) => s.clusterId !== clusterId);
         const moved = rest.concat(clusterStops);
         if (clustersIntact(moved)) {
-          order = moved;
-          changed = true;
-          break;
-        }
-      } else if (v.type === 'late') {
-        const inserted = insertLateStopAtLatestSlot(order, i, arrivalsOf, weekday);
-        if (inserted !== order) {
-          order = inserted;
-          changed = true;
-          break;
-        }
-        if (!hasCoords(order[i])) continue;
-        const clusterId = order[i].clusterId;
-        const clusterStops = order.filter((s) => s.clusterId === clusterId);
-        const rest = order.filter((s) => s.clusterId !== clusterId);
-        const moved = clusterStops.concat(rest);
-        if (clustersIntact(moved) && !(clusterStops[0] && clusterStops[0].clusterId === 'plant' && rest.length)) {
           order = moved;
           changed = true;
           break;
@@ -1137,7 +1172,7 @@ function planStreetGroupingFallback(pending, start, opts, params) {
 
 function stretchRanges(pending) {
   const anchors = [];
-  pending.forEach((stop, idx) => { if (!hasCoords(stop)) anchors.push(idx); });
+  pending.forEach((stop, idx) => { if (!hasExactCoords(stop)) anchors.push(idx); });
   const bounds = [-1].concat(anchors, [pending.length]);
   const stretches = [];
   for (let i = 0; i < bounds.length - 1; i++) stretches.push({ from: bounds[i], to: bounds[i + 1] });
@@ -1148,7 +1183,7 @@ function nearestLocatedProxy(pending, anchorIdx) {
   let best = null;
   let bestD = Infinity;
   pending.forEach((stop, idx) => {
-    if (!hasCoords(stop)) return;
+    if (!hasExactCoords(stop)) return;
     const d = Math.abs(idx - anchorIdx);
     if (d < bestD) { bestD = d; best = stop; }
   });
@@ -1159,23 +1194,23 @@ function stretchEndpoint(pending, bound, depot, isStart) {
   if (isStart && bound < 0) return depot;
   if (!isStart && bound >= pending.length) return depot;
   const anchor = pending[bound];
-  if (anchor && hasCoords(anchor)) return anchor;
+  if (anchor && hasExactCoords(anchor)) return anchor;
   return nearestLocatedProxy(pending, bound) || depot;
 }
 
 function stretchDistance(order, listed, stretch, start, end, pairDistance) {
   const ids = new Set();
   for (let i = stretch.from + 1; i < stretch.to; i++) ids.add(listed[i].id);
-  const members = order.filter((stop) => ids.has(stop.id) && hasCoords(stop));
+  const members = order.filter((stop) => ids.has(stop.id) && hasExactCoords(stop));
   const startPt = stretchEndpoint(listed, stretch.from, start, true);
   const endPt = stretchEndpoint(listed, stretch.to, end || start, false);
   let total = 0;
   let prev = startPt;
   for (const stop of members) {
-    if (hasCoords(prev) && hasCoords(stop)) total += pairDistance(prev, stop);
-    if (hasCoords(stop)) prev = stop;
+    if (hasExactCoords(prev) && hasExactCoords(stop)) total += pairDistance(prev, stop);
+    if (hasExactCoords(stop)) prev = stop;
   }
-  if (hasCoords(prev) && hasCoords(endPt)) total += pairDistance(prev, endPt);
+  if (hasExactCoords(prev) && hasExactCoords(endPt)) total += pairDistance(prev, endPt);
   return total;
 }
 
@@ -1268,7 +1303,7 @@ export function planPendingRoute(pendingStops, start, end, opts = {}) {
   });
 
   const pairDistance = opts.pairDistance || ((a, b) => (
-    hasCoords(a) && hasCoords(b) ? haversineMeters(a, b) : Infinity
+    hasExactCoords(a) && hasExactCoords(b) ? haversineMeters(a, b) : Infinity
   ));
   const stretches = stretchRanges(pending);
   let candidate = pending.slice();
@@ -1286,7 +1321,7 @@ export function planPendingRoute(pendingStops, start, end, opts = {}) {
   }
 
   const durationFn = (a, b) => {
-    if (hasCoords(a) && hasCoords(b)) {
+    if (hasExactCoords(a) && hasExactCoords(b)) {
       const meters = pairDistance(a, b);
       return Number.isFinite(meters) ? meters / 12 : 1e7;
     }

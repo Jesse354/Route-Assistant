@@ -1464,6 +1464,144 @@ await check('unlocated CLOSES AT 9 and CLOSES AT 10 listed last at 8:30 both mak
   assert.equal(result.arrivals[i10] <= 10 * 60, true);
 });
 
+function spreadLocatedStops(count, spreadKm = 3) {
+  const stops = [];
+  for (let i = 0; i < count; i++) {
+    stops.push({
+      id: 's' + i,
+      status: 'pending',
+      address: (10 + i) + ' OAK ST, SAMPLETOWN, ZZ 00000',
+      notes: '',
+      ...kmToLatLng(spreadKm * i, 0.2 * ((i % 2) ? 1 : -1))
+    });
+  }
+  return stops;
+}
+
+function planFixedNow(stops, hours, minutes) {
+  return planPendingRoute(stops, DEPOT, DEPOT, {
+    now: fixtureNow(hours, minutes),
+    routeStartMinutes: hours * 60 + minutes,
+    weekday: 2,
+    routeDate: FIXTURE_DATE
+  });
+}
+
+function assertCloseMoveSurvived(listed, result, id, closeMinutes) {
+  const listedIdx = listed.findIndex((s) => s.id === id);
+  const order = pendingIds(result);
+  const idx = order.indexOf(id);
+  const stop = result.stops.find((s) => s.id === id);
+  assert.equal(listedIdx >= 0 && idx >= 0, true);
+  assert.equal(idx < listedIdx, true);
+  const warned = stop.timeWindowWarning === 'May arrive after closing.';
+  assert.equal(result.arrivals[idx] <= closeMinutes || warned, true);
+  return { idx, stop, warned };
+}
+
+await check('13 stops at 8:40: unlocated CLOSES AT 9 listed last makes 9:00 or warns', () => {
+  const listed = spreadLocatedStops(12);
+  listed.push({ id: 'U9', status: 'pending', address: '90 PINE ST, SAMPLETOWN, ZZ 00000', notes: 'CLOSES AT 9' });
+  const result = planFixedNow(listed, 8, 40);
+  assert.equal(result.streetGrouping, false);
+  assert.equal(listed.length, 13);
+  assertCloseMoveSurvived(listed, result, 'U9', 9 * 60);
+});
+
+await check('U9 listed after U10 at 8:30 is placed before U10 and both make close or warn', () => {
+  const listed = spreadLocatedStops(10);
+  listed.push({ id: 'U10', status: 'pending', address: '90 PINE ST, SAMPLETOWN, ZZ 00000', notes: 'CLOSES AT 10' });
+  listed.push({ id: 'U9', status: 'pending', address: '91 PINE ST, SAMPLETOWN, ZZ 00000', notes: 'CLOSES AT 9' });
+  const result = planFixedNow(listed, 8, 30);
+  assert.equal(result.streetGrouping, false);
+  const u9 = assertCloseMoveSurvived(listed, result, 'U9', 9 * 60);
+  const u10 = assertCloseMoveSurvived(listed, result, 'U10', 10 * 60);
+  assert.equal(u9.idx < u10.idx, true);
+});
+
+await check('unlocated CLOSES AT 8 at 8:30 moves to slot 1 and warns', () => {
+  const listed = spreadLocatedStops(10);
+  listed.push({ id: 'U8', status: 'pending', address: '90 PINE ST, SAMPLETOWN, ZZ 00000', notes: 'CLOSES AT 8' });
+  const result = planFixedNow(listed, 8, 30);
+  assert.equal(result.streetGrouping, false);
+  const moved = assertCloseMoveSurvived(listed, result, 'U8', 8 * 60);
+  assert.equal(moved.idx, 0);
+  assert.equal(moved.stop.timeWindowWarning, 'May arrive after closing.');
+});
+
+function exactStop(id, eastKm, northKm, extra = {}) {
+  return {
+    id,
+    status: 'pending',
+    address: extra.address || (id + ' OAK ST, SAMPLETOWN, ZZ 00000'),
+    notes: extra.notes || '',
+    geocodeQuality: 'point',
+    needsPin: false,
+    ...kmToLatLng(eastKm, northKm)
+  };
+}
+
+function streetLevelStop(id, eastKm, northKm, extra = {}) {
+  return {
+    id,
+    status: 'pending',
+    address: extra.address || (id + ' PINE ST, SAMPLETOWN, ZZ 00000'),
+    notes: extra.notes || '',
+    geocodeQuality: 'street',
+    needsPin: true,
+    ...kmToLatLng(eastKm, northKm)
+  };
+}
+
+await check('street-level match keeps its listed slot even when its approximate point looks shorter elsewhere', () => {
+  const listed = [
+    exactStop('s0', 0.2, 0.05),
+    exactStop('s1', 0.6, 0.05),
+    streetLevelStop('street-a', 8.0, 0.05),
+    exactStop('s2', 1.0, 0.05),
+    exactStop('s3', 1.4, 0.05),
+    exactStop('s4', 1.8, 0.05)
+  ];
+  const result = planPendingRoute(listed, DEPOT, DEPOT, {
+    now: fixtureNow(9, 30),
+    routeStartMinutes: 9 * 60 + 30,
+    weekday: 2,
+    routeDate: FIXTURE_DATE
+  });
+  assert.equal(result.streetGrouping, false);
+  assert.equal(pendingIds(result)[2], 'street-a');
+  assert.equal(result.stops.find((s) => s.id === 'street-a').needsPin, true);
+});
+
+await check('two street-level matches in one route both keep their listed slots', () => {
+  const listed = [
+    exactStop('s0', 0.2, 0.05),
+    streetLevelStop('street-a', 7.5, 0.4),
+    exactStop('s1', 0.7, 0.05),
+    exactStop('s2', 1.1, 0.05),
+    streetLevelStop('street-b', 8.2, -0.3),
+    exactStop('s3', 1.5, 0.05)
+  ];
+  const result = planPendingRoute(listed, DEPOT, DEPOT, {
+    now: fixtureNow(9, 30),
+    routeStartMinutes: 9 * 60 + 30,
+    weekday: 2,
+    routeDate: FIXTURE_DATE
+  });
+  const order = pendingIds(result);
+  assert.equal(result.streetGrouping, false);
+  assert.equal(order[1], 'street-a');
+  assert.equal(order[4], 'street-b');
+});
+
+await check('street-level CLOSES AT 9 still moves to make the close', () => {
+  const listed = spreadLocatedStops(10).map((stop) => ({ ...stop, geocodeQuality: 'point', needsPin: false }));
+  listed.push(streetLevelStop('street-close', 9.0, 0.2, { notes: 'CLOSES AT 9' }));
+  const result = planFixedNow(listed, 8, 40);
+  assert.equal(result.streetGrouping, false);
+  assertCloseMoveSurvived(listed, result, 'street-close', 9 * 60);
+});
+
 await check('planned distance is never greater than the listed distance', () => {
   const fixtures = [
     pendingDriven(),
