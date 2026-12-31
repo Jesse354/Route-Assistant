@@ -103,6 +103,10 @@ import {
   normalizeRoutePushSettings,
   pairingCodeDisplayGroups,
   rememberImportedMsgId,
+  rememberDismissedPushId,
+  pruneDismissedPushIds,
+  dismissedPushHasMsgId,
+  pushOpenFailureNeedsBanner,
   zeroBytes
 } from './routePush.js';
 import {
@@ -180,6 +184,7 @@ import {
   ROUTE_PUSH_VIEW,
   ROUTE_PUSH_DISMISS,
   ROUTE_PUSH_REVIEW,
+  ROUTE_PUSH_WAITING,
   ROUTE_PUSH_OPEN_FAILED,
   routePushPairedSinceText,
   routePushImportedTodayText,
@@ -262,6 +267,7 @@ let routePushBackoffMs = 0;
 let routePushBusy = false;
 let routePushNotices = [];
 let routePushBanners = [];
+let routePushWaiting = [];
 let pendingRoutePush = null;
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -983,6 +989,7 @@ function renderRoute() {
     '<button class="btn ghost" data-action="paste-route">' + esc(ROUTE_FILE_PASTE) + '</button>' +
   '</div>' +
   (dayHasFinishedStops(stops) ? '<p class="muted small mb-8">' + esc(ROUTE_FILE_FINISHED_HINT) + '</p>' : '') +
+  routePushWaitingHtml() +
   '<div class="grid-2 mb-8">' +
     '<button class="btn ghost" data-action="scan-manifest">Scan Manifest</button>' +
     '<button class="btn ghost" data-action="more-route">More&hellip;</button>' +
@@ -1225,7 +1232,7 @@ function currentRoutePushSettings() {
   try {
     return normalizeRoutePushSettings(state().settings && state().settings.routePush);
   } catch (_) {
-    return { secret: '', pairedAt: '', importedMsgIds: [] };
+    return { secret: '', pairedAt: '', importedMsgIds: [], dismissed: [] };
   }
 }
 
@@ -1235,6 +1242,7 @@ function dropRoutePushMemory() {
   routePushKeys = null;
   routePushNotices = [];
   routePushBanners = [];
+  routePushWaiting = [];
   pendingRoutePush = null;
   routePushBusy = false;
   if (routePushPollTimer) {
@@ -1264,7 +1272,7 @@ function routePushNoticeHtml() {
   let html = '';
   for (const notice of routePushNotices) {
     html += '<div class="notice" role="status" data-route-push-notice="' + esc(notice.id) + '">' + esc(notice.text);
-    if (notice.kind === 'imported-today') {
+    if (notice.kind === 'imported-today' && !dayHasFinishedStops(((Store.getDay(notice.date, false) || {}).stops) || [])) {
       html += ' <button class="btn ghost sm" data-action="route-push-undo" data-id="' + esc(notice.id) + '">' + esc(ROUTE_FILE_UNDO) + '</button>';
     } else if (notice.kind === 'imported-other') {
       html += ' <button class="btn ghost sm" data-action="route-push-view" data-id="' + esc(notice.id) + '" data-date="' + esc(notice.date) + '">' + esc(ROUTE_PUSH_VIEW) + '</button>';
@@ -1279,6 +1287,29 @@ function routePushNoticeHtml() {
     html += ' <button class="btn ghost sm" data-action="route-push-dismiss-banner" data-id="' + esc(banner.id) + '">' + esc(ROUTE_PUSH_DISMISS) + '</button></div>';
   }
   return html;
+}
+
+function routePushWaitingHtml() {
+  if (!routePushWaiting.length) return '';
+  let html = '';
+  for (const item of routePushWaiting) {
+    html += '<p class="muted small mb-8" data-route-push-waiting="' + esc(item.msgId) + '">' + esc(ROUTE_PUSH_WAITING) +
+      ' <button class="btn ghost sm" data-action="route-push-waiting-review" data-id="' + esc(item.msgId) + '">' + esc(ROUTE_PUSH_REVIEW) + '</button></p>';
+  }
+  return html;
+}
+
+function currentDismissedPushIds() {
+  return pruneDismissedPushIds(currentRoutePushSettings().dismissed);
+}
+
+function rememberDismissedBanner(banner) {
+  if (!banner || !banner.msgId || !banner.date) return;
+  Store.update((st) => {
+    const current = normalizeRoutePushSettings(st.settings.routePush);
+    current.dismissed = rememberDismissedPushId(current.dismissed, banner.msgId, banner.date);
+    st.settings.routePush = current;
+  });
 }
 
 function upsertRoutePushBanner(banner) {
@@ -1303,28 +1334,14 @@ async function ackPushSlot(dateTag) {
   } catch (_) {}
 }
 
-function writeImportedStopsToDate(date, result, replace) {
+function importPushRouteToDate(date, result, replace) {
   const mapped = result.stops.map(mapRouteFileStopToScan);
   const prepared = prepareClientManifestStops(mapped, profile());
   const stops = finalizeClientManifestStops(mapped, profile());
+  const merged = Math.max(0, prepared.length - stops.length);
   const previous = cloneDayStops(((Store.getDay(date, false) || {}).stops) || []);
-  Store.update((st) => {
-    if (!st.days[date]) st.days[date] = { date, stops: [], phase: 'before', phaseTimes: {}, lunchMinutes: null, palletCount: null, createdAt: new Date().toISOString() };
-    const dayStops = replace ? [] : (st.days[date].stops || []);
-    if (replace) st.days[date].stops = [];
-    for (const p of stops) {
-      const stop = applySavedPinToStop(makeStop(p), st.settings.locationPins || {});
-      if (hasCustomPin(stop) && stop.pinSource !== 'route-file') delete stop.pinSource;
-      if (!hasCustomPin(stop) && p && p.lat != null && p.lng != null) {
-        applyPinToTarget(stop, { lat: p.lat, lng: p.lng });
-        stop.pinSource = 'route-file';
-      }
-      st.days[date].stops.push(stop);
-    }
-    void dayStops;
-    void prepared;
-  });
-  return { count: stops.length, previous, added: stops };
+  const added = addStops(stops, replace, { filePins: true, date });
+  return { count: stops.length, merged, previous, added };
 }
 
 async function applyOpenedPushSlot(opened) {
@@ -1336,11 +1353,24 @@ async function applyOpenedPushSlot(opened) {
       kind: 'finished',
       date,
       dateTag: opened.dateTag,
+      msgId: opened.msgId,
       text: routePushNewRouteFinishedText(fmtDate(date))
     });
+    if (dismissedPushHasMsgId(currentDismissedPushIds(), opened.msgId)) {
+      routePushBanners = routePushBanners.filter((item) => item.msgId !== opened.msgId);
+      routePushWaiting = routePushWaiting.filter((item) => item.msgId !== opened.msgId);
+      routePushWaiting.push({ msgId: opened.msgId, date, dateTag: opened.dateTag, kind: 'finished' });
+    }
     return;
   }
   if (existing.length) {
+    if (dismissedPushHasMsgId(currentDismissedPushIds(), opened.msgId)) {
+      routePushBanners = routePushBanners.filter((item) => item.date !== date);
+      routePushWaiting = routePushWaiting.filter((item) => item.msgId !== opened.msgId && item.date !== date);
+      routePushWaiting.push({ msgId: opened.msgId, date, dateTag: opened.dateTag, kind: 'review' });
+      return;
+    }
+    routePushWaiting = routePushWaiting.filter((item) => item.date !== date);
     upsertRoutePushBanner({
       id: 'review-' + date,
       kind: 'review',
@@ -1351,7 +1381,7 @@ async function applyOpenedPushSlot(opened) {
     });
     return;
   }
-  const imported = writeImportedStopsToDate(date, opened.result, false);
+  const imported = importPushRouteToDate(date, opened.result, false);
   rememberPushMsgId(opened.msgId);
   await ackPushSlot(opened.dateTag);
   const notice = {
@@ -1362,10 +1392,10 @@ async function applyOpenedPushSlot(opened) {
   };
   if (date === selectedDate) {
     notice.kind = 'imported-today';
-    notice.text = routePushImportedTodayText(imported.count);
+    notice.text = routePushImportedTodayText(imported.count, imported.merged);
   } else {
     notice.kind = 'imported-other';
-    notice.text = routePushImportedOtherText(imported.count, fmtDate(date));
+    notice.text = routePushImportedOtherText(imported.count, fmtDate(date), imported.merged);
   }
   routePushNotices = routePushNotices.filter((item) => item.date !== date);
   routePushNotices.push(notice);
@@ -1401,6 +1431,7 @@ async function pollRoutePush({ force = false } = {}) {
     if (!Array.isArray(slots)) return;
     const extraDates = Object.keys(state().days || {});
     const importedMsgIds = currentRoutePushSettings().importedMsgIds;
+    routePushWaiting = [];
     let changed = false;
     for (const slot of slots) {
       if (!canUseRoutePush()) return;
@@ -1413,6 +1444,11 @@ async function pollRoutePush({ force = false } = {}) {
         profile: profile()
       });
       if (!opened.ok) {
+        if (!pushOpenFailureNeedsBanner(opened.reason)) {
+          routePushBanners = routePushBanners.filter((item) => item.dateTag !== opened.dateTag);
+          if (opened.definite) await ackPushSlot(opened.dateTag);
+          continue;
+        }
         upsertRoutePushBanner({
           id: 'failed-' + (opened.dateTag || 'slot'),
           kind: 'failed',
@@ -1471,9 +1507,13 @@ async function setupRouteDelivery() {
   if (!canUseRoutePush()) return;
   const previous = currentRoutePushSettings();
   try {
+    let deletedOldMailbox = false;
     if (previous.secret) {
       const oldKeys = await deriveRoutePushKeys(previous.secret);
-      try { await deleteRoutePushMailbox(oldKeys); } catch (_) {}
+      try {
+        const deleted = await deleteRoutePushMailbox(oldKeys);
+        deletedOldMailbox = !!(deleted && deleted.ok);
+      } catch (_) {}
       dropDerivedRoutePushKeys(oldKeys);
     }
     const secret = generateRoutePushSecret();
@@ -1482,6 +1522,13 @@ async function setupRouteDelivery() {
     if (!resp || !resp.ok) {
       zeroBytes(secret);
       dropDerivedRoutePushKeys(keys);
+      if (deletedOldMailbox) {
+        Store.update((st) => {
+          st.settings.routePush = { secret: '', pairedAt: '', importedMsgIds: [], dismissed: [] };
+        });
+        dropRoutePushMemory();
+        render();
+      }
       toast(ROUTE_PUSH_SETUP_FAILED);
       return;
     }
@@ -1490,7 +1537,8 @@ async function setupRouteDelivery() {
       st.settings.routePush = {
         secret: bytesToBase64Url(secret),
         pairedAt: todayKey(),
-        importedMsgIds: []
+        importedMsgIds: [],
+        dismissed: []
       };
     });
     zeroBytes(secret);
@@ -1514,15 +1562,16 @@ async function stopRouteDelivery() {
     }
   } catch (_) {}
   Store.update((st) => {
-    st.settings.routePush = { secret: '', pairedAt: '', importedMsgIds: [] };
+    st.settings.routePush = { secret: '', pairedAt: '', importedMsgIds: [], dismissed: [] };
   });
   dropRoutePushMemory();
   render();
 }
 
 async function reviewRoutePushBanner(bannerId) {
-  const banner = routePushBanners.find((item) => item.id === bannerId);
-  if (!banner || banner.kind !== 'review') return;
+  const banner = routePushBanners.find((item) => item.id === bannerId) ||
+    routePushWaiting.find((item) => item.msgId === bannerId);
+  if (!banner) return;
   if (!canUseRoutePush()) return;
   try {
     const keys = await ensureRoutePushKeys();
@@ -1606,7 +1655,7 @@ function renderSettings() {
   const navApp = preferredNavApp();
   const pushSettings = currentRoutePushSettings();
   html += '<div class="card" id="route-delivery-settings"><h2>' + esc(ROUTE_PUSH_SECTION) + '</h2>' +
-    '<p class="muted small" id="route-delivery-status">' + esc(pushSettings.secret ? routePushPairedSinceText(pushSettings.pairedAt || '') : ROUTE_PUSH_NOT_SET_UP) + '</p>' +
+    '<p class="muted small" id="route-delivery-status">' + esc(pushSettings.secret ? routePushPairedSinceText(fmtDate(pushSettings.pairedAt || '')) : ROUTE_PUSH_NOT_SET_UP) + '</p>' +
     '<button class="btn block mt-8" data-action="route-push-setup">' + esc(ROUTE_PUSH_SETUP) + '</button>' +
     (pushSettings.secret ? '<button class="btn danger block mt-8" data-action="route-push-stop">' + esc(ROUTE_PUSH_STOP) + '</button>' : '') +
   '</div>';
@@ -2511,11 +2560,12 @@ function historyCsv() {
   return rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
 }
 
-function addStops(list, replace, { filePins = false } = {}) {
+function addStops(list, replace, { filePins = false, date = selectedDate } = {}) {
+  const targetDate = date || selectedDate;
+  Store.getDay(targetDate, true);
   const added = [];
   Store.update((st) => {
-    if (!st.days[selectedDate]) Store.getDay(selectedDate, true);
-    const d = st.days[selectedDate];
+    const d = st.days[targetDate];
     if (replace) d.stops = [];
     for (const p of list) {
       const stop = applySavedPinToStop(makeStop(p), st.settings.locationPins || {});
@@ -3804,7 +3854,7 @@ document.addEventListener('click', async (e) => {
     if (pendingRoutePush) {
       const opened = pendingRoutePush;
       pendingRoutePush = null;
-      const imported = writeImportedStopsToDate(opened.date, opened.result, true);
+      const imported = importPushRouteToDate(opened.date, opened.result, true);
       rememberPushMsgId(opened.msgId);
       routePushBanners = routePushBanners.filter((item) => item.date !== opened.date);
       dropPendingRouteFile();
@@ -3839,12 +3889,18 @@ document.addEventListener('click', async (e) => {
   }
   if (a === 'route-push-undo') {
     const notice = routePushNotices.find((item) => item.id === el.dataset.id);
-    if (notice && notice.date === selectedDate) {
-      Store.update((st) => {
-        if (!st.days[notice.date]) return;
-        st.days[notice.date].stops = cloneDayStops(notice.previous || []);
-      });
+    const dayStops = notice ? (((Store.getDay(notice.date, false) || {}).stops) || []) : [];
+    if (!notice || notice.date !== selectedDate || dayHasFinishedStops(dayStops)) {
+      if (notice && dayHasFinishedStops(dayStops)) {
+        routePushNotices = routePushNotices.filter((item) => item.id !== notice.id);
+        render();
+      }
+      return;
     }
+    Store.update((st) => {
+      if (!st.days[notice.date]) return;
+      st.days[notice.date].stops = cloneDayStops(notice.previous || []);
+    });
     routePushNotices = routePushNotices.filter((item) => item.id !== el.dataset.id);
     render();
     return;
@@ -3858,11 +3914,24 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (a === 'route-push-dismiss-banner') {
+    const banner = routePushBanners.find((item) => item.id === el.dataset.id);
+    if (banner) {
+      rememberDismissedBanner(banner);
+      if (banner.msgId && banner.dateTag) {
+        routePushWaiting = routePushWaiting.filter((item) => item.msgId !== banner.msgId);
+        routePushWaiting.push({
+          msgId: banner.msgId,
+          date: banner.date,
+          dateTag: banner.dateTag,
+          kind: banner.kind
+        });
+      }
+    }
     routePushBanners = routePushBanners.filter((item) => item.id !== el.dataset.id);
     render();
     return;
   }
-  if (a === 'route-push-review') {
+  if (a === 'route-push-review' || a === 'route-push-waiting-review') {
     reviewRoutePushBanner(el.dataset.id);
     return;
   }

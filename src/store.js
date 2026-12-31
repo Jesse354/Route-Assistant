@@ -219,7 +219,7 @@ export function createDefaultState(profile = {}) {
       security: { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, privacyBlur: true },
       locationPins: {},
       pastDueReview: defaultPastDueReviewSettings(profile),
-      routePush: { secret: '', pairedAt: '', importedMsgIds: [] }
+      routePush: { secret: '', pairedAt: '', importedMsgIds: [], dismissed: [] }
     },
     days: {},
     history: [],

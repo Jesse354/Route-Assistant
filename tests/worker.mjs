@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import worker, { resetMemoryGeocodeRate, resetMemoryRoutePush, resetMemoryPushRate } from '../workers/ai-proxy/src/index.js';
 import { createMemoryVoiceQuotaNamespace } from '../workers/ai-proxy/src/voiceQuota.js';
 import { GEOCODE_RATE_LIMIT, GEOCODE_RATE_WINDOW_MS, GeocodeRateDO } from '../workers/ai-proxy/src/geocodeRate.js';
-import { RoutePushMailbox, ROUTE_PUSH_MAX_BODY_BYTES, ROUTE_PUSH_SLOT_TTL_MS } from '../workers/ai-proxy/src/routePushMailbox.js';
+import { RoutePushMailbox, ROUTE_PUSH_MAX_BODY_BYTES, ROUTE_PUSH_REGISTER_MAX_BODY_BYTES, ROUTE_PUSH_SLOT_MAX_MS } from '../workers/ai-proxy/src/routePushMailbox.js';
 import { PUSH_RATE_LIMIT } from '../workers/ai-proxy/src/pushRate.js';
 
 const ORIGIN = 'https://jesse354.github.io';
@@ -1241,7 +1241,7 @@ await check('route push register, put, get, ack, and unpair honor token separati
     method: 'PUT',
     token: keys.writeToken,
     origin: '',
-    body: encrypted.body
+    body: { ...encrypted.body, expiresAt: Date.now() + 36 * 60 * 60 * 1000 }
   }), {});
   assert.equal(put.status, 200);
 
@@ -1255,7 +1255,7 @@ await check('route push register, put, get, ack, and unpair honor token separati
   const readWrite = await worker.fetch(pushReq('/push/' + keys.mailboxId + '/' + encrypted.dateTag, {
     method: 'PUT',
     token: keys.readToken,
-    body: encrypted.body
+    body: { ...encrypted.body, expiresAt: Date.now() + 36 * 60 * 60 * 1000 }
   }), {});
   assert.equal(readWrite.status, 404);
 
@@ -1271,7 +1271,7 @@ await check('route push register, put, get, ack, and unpair honor token separati
     method: 'PUT',
     token: keys.writeToken,
     origin: '',
-    body: { v: 1, iv: encrypted.body.iv, ct: encrypted.body.ct }
+    body: { v: 1, iv: encrypted.body.iv, ct: encrypted.body.ct, expiresAt: Date.now() + 36 * 60 * 60 * 1000 }
   }), {});
   assert.equal(replaced.status, 200);
   const afterReplace = await worker.fetch(pushReq('/push/' + keys.mailboxId, { token: keys.readToken }), {});
@@ -1321,7 +1321,7 @@ await check('route push rejects oversized bodies from Content-Length and stream 
   assert.equal((await declared.json()).error, 'Bad request.');
 });
 
-await check('route push mailbox alarm drops slots after 24h and idle mailboxes after 30 days', async () => {
+await check('route push mailbox alarm drops expired slots and idle mailboxes after 30 days', async () => {
   const map = new Map();
   const storage = {
     async get(key) { return map.has(key) ? map.get(key) : undefined; },
@@ -1341,10 +1341,10 @@ await check('route push mailbox alarm drops slots after 24h and idle mailboxes a
   await dob.fetch(new Request('https://route-push/slot/AAAAAAAAAAAAAAAAAAAAAA', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + keys.writeToken },
-    body: JSON.stringify({ v: 1, iv: 'AAAAAAAAAAAAAAAA', ct: 'BBBBBBBBBBBBBBBBBBBBBB' })
+    body: JSON.stringify({ v: 1, iv: 'AAAAAAAAAAAAAAAA', ct: 'BBBBBBBBBBBBBBBBBBBBBB', expiresAt: Date.now() + 36 * 60 * 60 * 1000 })
   }));
   const stored = map.get('mailbox');
-  stored.slots.AAAAAAAAAAAAAAAAAAAAAA.storedAt = Date.now() - ROUTE_PUSH_SLOT_TTL_MS - 5;
+  stored.slots.AAAAAAAAAAAAAAAAAAAAAA.expiresAt = Date.now() - 5;
   stored.lastTrafficAt = Date.now();
   map.set('mailbox', stored);
   await dob.alarm();
@@ -1380,14 +1380,14 @@ await check('route push mailbox keeps at most 7 slots', async () => {
     const put = await worker.fetch(pushReq('/push/' + keys.mailboxId + '/' + tags[i], {
       method: 'PUT',
       token: keys.writeToken,
-      body: { v: 1, iv: 'AAAAAAAAAAAAAAAA', ct: 'BBBBBBBBBBBBBBBBBBBBBB' }
+      body: { v: 1, iv: 'AAAAAAAAAAAAAAAA', ct: 'BBBBBBBBBBBBBBBBBBBBBB', expiresAt: Date.now() + 36 * 60 * 60 * 1000 }
     }), {});
     assert.equal(put.status, 200);
   }
   const eighth = await worker.fetch(pushReq('/push/' + keys.mailboxId + '/' + tags[7], {
     method: 'PUT',
     token: keys.writeToken,
-    body: { v: 1, iv: 'AAAAAAAAAAAAAAAA', ct: 'BBBBBBBBBBBBBBBBBBBBBB' }
+    body: { v: 1, iv: 'AAAAAAAAAAAAAAAA', ct: 'BBBBBBBBBBBBBBBBBBBBBB', expiresAt: Date.now() + 36 * 60 * 60 * 1000 }
   }), {});
   assert.equal(eighth.status, 400);
   const listed = await worker.fetch(pushReq('/push/' + keys.mailboxId, { token: keys.readToken }), {});
@@ -1417,6 +1417,68 @@ await check('route push rate limit returns 429 after the per-key cap', async () 
   assert.equal(limited.status, 429);
   assert.equal((await limited.json()).error, 'Too many requests.');
   assert.equal(last.status === 200 || last.status === 429, true);
+});
+
+await check('route push clamps expiresAt to 72h and rejects a past or non-numeric expiry', async () => {
+  resetMemoryRoutePush();
+  resetMemoryPushRate();
+  const { deriveRoutePushKeys } = await import('../src/routePush.js');
+  const keys = await deriveRoutePushKeys(Uint8Array.from({ length: 32 }, (_, i) => i + 7));
+  await worker.fetch(pushReq('/push/register', {
+    method: 'POST',
+    body: { mailboxId: keys.mailboxId, readHash: keys.readHash, writeHash: keys.writeHash }
+  }), {});
+  const past = await worker.fetch(pushReq('/push/' + keys.mailboxId + '/AAAAAAAAAAAAAAAAAAAAAA', {
+    method: 'PUT',
+    token: keys.writeToken,
+    body: { v: 1, iv: 'AAAAAAAAAAAAAAAA', ct: 'BBBBBBBBBBBBBBBBBBBBBB', expiresAt: Date.now() - 1000 }
+  }), {});
+  assert.equal(past.status, 400);
+  const bad = await worker.fetch(pushReq('/push/' + keys.mailboxId + '/AAAAAAAAAAAAAAAAAAAAAA', {
+    method: 'PUT',
+    token: keys.writeToken,
+    body: { v: 1, iv: 'AAAAAAAAAAAAAAAA', ct: 'BBBBBBBBBBBBBBBBBBBBBB', expiresAt: 'soon' }
+  }), {});
+  assert.equal(bad.status, 400);
+  const before = Date.now();
+  const far = await worker.fetch(pushReq('/push/' + keys.mailboxId + '/AAAAAAAAAAAAAAAAAAAAAA', {
+    method: 'PUT',
+    token: keys.writeToken,
+    body: { v: 1, iv: 'AAAAAAAAAAAAAAAA', ct: 'BBBBBBBBBBBBBBBBBBBBBB', expiresAt: before + 100 * 60 * 60 * 1000 }
+  }), {});
+  assert.equal(far.status, 200);
+  const { getMemoryRoutePushMailbox } = await import('../workers/ai-proxy/src/routePushMailbox.js');
+  const box = getMemoryRoutePushMailbox(keys.mailboxId);
+  const stored = await box.storage.get('mailbox');
+  const slot = stored.slots.AAAAAAAAAAAAAAAAAAAAAA;
+  assert.equal(slot.expiresAt <= slot.storedAt + ROUTE_PUSH_SLOT_MAX_MS, true);
+  assert.equal(slot.expiresAt >= before + ROUTE_PUSH_SLOT_MAX_MS - 50, true);
+});
+
+await check('route push register rate-limits before reading and caps the body at 1 KB', async () => {
+  resetMemoryRoutePush();
+  resetMemoryPushRate();
+  const oversized = 'x'.repeat(ROUTE_PUSH_REGISTER_MAX_BODY_BYTES + 20);
+  const declared = await worker.fetch(pushReq('/push/register', {
+    method: 'POST',
+    headers: { 'Content-Length': String(ROUTE_PUSH_REGISTER_MAX_BODY_BYTES + 20), 'CF-Connecting-IP': '203.0.113.91' },
+    rawBody: oversized
+  }), {});
+  assert.equal(declared.status, 400);
+  const { PUSH_RATE_LIMIT } = await import('../workers/ai-proxy/src/pushRate.js');
+  for (let i = 0; i < PUSH_RATE_LIMIT; i++) {
+    await worker.fetch(pushReq('/push/register', {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': '203.0.113.92' },
+      body: { mailboxId: 'AAAAAAAAAAAAAAAAAAAAAA', readHash: 'A'.repeat(43), writeHash: 'B'.repeat(43) }
+    }), {});
+  }
+  const limited = await worker.fetch(pushReq('/push/register', {
+    method: 'POST',
+    headers: { 'CF-Connecting-IP': '203.0.113.92', 'Content-Length': String(ROUTE_PUSH_REGISTER_MAX_BODY_BYTES + 50) },
+    rawBody: 'x'.repeat(ROUTE_PUSH_REGISTER_MAX_BODY_BYTES + 50)
+  }), {});
+  assert.equal(limited.status, 429);
 });
 
 console.log('\n' + passed + ' worker checks passed');

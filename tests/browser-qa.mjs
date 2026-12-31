@@ -3234,14 +3234,20 @@ try {
         sheet.includes('Copy code') &&
         sheet.includes('Done') &&
         sheet.includes('Only send this to Adam. Anyone with this code can see your routes.') &&
-        sheet.includes('Delete the message after Adam confirms he saved it.')
+        sheet.includes('After Adam confirms he has it, delete the message.')
     );
     const grouped = await p.locator('#route-push-code').innerText();
     record('pairing code is grouped in fours', grouped.split(/\s+/).every((part) => part.length <= 4) && grouped.includes('RA1-'));
     await p.click('[data-action="route-push-done"]');
     record('pairing code is gone after Done', (await p.locator('#route-push-code').count()) === 0);
     const statusAfter = await p.locator('#route-delivery-status').innerText();
-    record('route delivery status shows the paired date', /Getting routes from Adam since \d{4}-\d{2}-\d{2}/.test(statusAfter), statusAfter);
+    const pairedLabel = await p.evaluate(async () => {
+      const { Store } = await import('./src/store.js');
+      const key = Store.get().settings.routePush.pairedAt;
+      const [y, m, d] = String(key).split('-').map(Number);
+      return new Date(y, m - 1, d).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+    });
+    record('route delivery status shows the paired date', statusAfter.includes('Getting routes from Adam since ' + pairedLabel), statusAfter);
 
     const { sampleRouteFile, sampleStop, FIXTURE_DATE, OTHER_DATE } = await import('./fixtures/syntheticRouteFile.mjs');
     await p.evaluate(async ({ route, date }) => {
@@ -3269,7 +3275,7 @@ try {
     }, OTHER_DATE);
     record(
       'empty other-day push auto-imports without touching today',
-      otherNotice.includes('Imported 1 stops for') && todayCount === 0 && otherCount === 1,
+      otherNotice.includes('Imported 1 stop for') && todayCount === 0 && otherCount === 1,
       'today=' + todayCount + ' other=' + otherCount
     );
     const slotAfterImport = await p.evaluate(() => Object.keys(window.__pushSlots).length);
@@ -3300,7 +3306,55 @@ try {
     }
     const slotAfterReplace = await p.evaluate(() => Object.keys(window.__pushSlots).length);
     record('confirmed Replace acks the slot', slotAfterReplace === 0);
+    const remembered = await p.evaluate(async () => {
+      const { Store } = await import('./src/store.js');
+      return (Store.get().settings.routePush.importedMsgIds || []).length;
+    });
+    record('confirmed Replace remembers the imported msgId', remembered >= 1, String(remembered));
 
+    await p.evaluate(async ({ route, date }) => {
+      const { Store } = await import('./src/store.js');
+      const rp = await import('./src/routePush.js');
+      const secret = rp.base64UrlToBytes(Store.get().settings.routePush.secret);
+      const keys = await rp.deriveRoutePushKeys(secret);
+      const enc = await rp.encryptRoutePushMessage({ keys, date, route, createdAt: Date.now() });
+      window.__pushSlots[enc.dateTag] = { dateTag: enc.dateTag, iv: enc.body.iv, ct: enc.body.ct, storedAt: Date.now() };
+    }, { route: sampleRouteFile({ date: FIXTURE_DATE, stops: [sampleStop({ name: 'Sample Diner', street: '6 PINE ST' })] }), date: FIXTURE_DATE });
+    await p.fill('#route-date', FIXTURE_DATE);
+    await p.evaluate(async ({ route, date }) => {
+      const { Store } = await import('./src/store.js');
+      if (!((Store.getDay(date, false) || {}).stops || []).length) {
+        Store.update((st) => {
+          if (!st.days[date]) st.days[date] = { date, stops: [{ id: 'seed', stopNumber: 'T9', code: 'T9', customerName: 'Sample Seed', name: 'Sample Seed', address: '1 SAMPLE ST', status: 'pending' }], phase: 'before', phaseTimes: {} };
+        });
+      }
+    }, { route: sampleRouteFile({ date: FIXTURE_DATE }), date: FIXTURE_DATE });
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await p.waitForSelector('[data-action="route-push-review"]', { timeout: 8000 });
+    await p.click('[data-action="route-push-dismiss-banner"]');
+    record('dismiss leaves the waiting slot', (await p.evaluate(() => Object.keys(window.__pushSlots).length)) === 1);
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await p.waitForTimeout(400);
+    record(
+      'dismissed banner does not return on the next poll',
+      (await p.locator('[data-route-push-banner]').count()) === 0 &&
+        (await p.locator('[data-route-push-waiting]').count()) === 1 &&
+        (await p.locator('#app-view').innerText()).includes('Route from Adam waiting')
+    );
+    await p.evaluate(async ({ route, date }) => {
+      const { Store } = await import('./src/store.js');
+      const rp = await import('./src/routePush.js');
+      const secret = rp.base64UrlToBytes(Store.get().settings.routePush.secret);
+      const keys = await rp.deriveRoutePushKeys(secret);
+      const enc = await rp.encryptRoutePushMessage({ keys, date, route, createdAt: Date.now(), msgId: 'BBBBBBBBBBBBBBBBBBBBBB' });
+      window.__pushSlots[enc.dateTag] = { dateTag: enc.dateTag, iv: enc.body.iv, ct: enc.body.ct, storedAt: Date.now() };
+    }, { route: sampleRouteFile({ date: FIXTURE_DATE, stops: [sampleStop({ name: 'Sample Grill', street: '5 PINE ST' })] }), date: FIXTURE_DATE });
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await p.waitForSelector('[data-action="route-push-review"]', { timeout: 8000 });
+    record('a newer msgId brings the full banner back', (await p.locator('[data-route-push-banner]').count()) === 1);
+    await p.click('[data-action="route-push-dismiss-banner"]');
+
+    await p.fill('#route-date', FIXTURE_DATE);
     await completeNextStop(p);
     await p.evaluate(async ({ route, date }) => {
       const { Store } = await import('./src/store.js');
@@ -3309,7 +3363,7 @@ try {
       const keys = await rp.deriveRoutePushKeys(secret);
       const enc = await rp.encryptRoutePushMessage({ keys, date, route, createdAt: Date.now() });
       window.__pushSlots[enc.dateTag] = { dateTag: enc.dateTag, iv: enc.body.iv, ct: enc.body.ct, storedAt: Date.now() };
-    }, { route: sampleRouteFile({ date: OTHER_DATE, stops: [sampleStop({ name: 'Sample Market', street: '7 PINE ST' })] }), date: OTHER_DATE });
+    }, { route: sampleRouteFile({ date: FIXTURE_DATE, stops: [sampleStop({ name: 'Sample Market', street: '7 PINE ST' })] }), date: FIXTURE_DATE });
     await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await p.waitForSelector('[data-route-push-banner]', { timeout: 8000 });
     const finishedBanner = await p.locator('#app-view').innerText();
@@ -3321,6 +3375,65 @@ try {
     const slotAfterFinished = await p.evaluate(() => Object.keys(window.__pushSlots).length);
     record('finished-stops block keeps the slot', slotAfterFinished === 1);
     await p.click('[data-action="route-push-dismiss-banner"]');
+    record(
+      'finished-day dismiss keeps the waiting link',
+      (await p.locator('[data-route-push-waiting]').count()) >= 1
+    );
+
+    await p.click('[data-tab="route"]');
+    await p.evaluate(async ({ date }) => {
+      const { Store } = await import('./src/store.js');
+      Store.update((st) => {
+        if (st.days[date]) st.days[date].stops = [];
+      });
+    }, { date: FIXTURE_DATE });
+
+    await p.evaluate(() => { window.__failNextAck = true; });
+    await p.evaluate(async ({ route, date }) => {
+      const original = window.fetch;
+      window.fetch = async (input, init = {}) => {
+        const url = String(input && input.url ? input.url : input);
+        const method = String((init && init.method) || 'GET').toUpperCase();
+        if (window.__failNextAck && url.includes('/push/') && method === 'DELETE' && /\/push\/[^/]+\/[^/]+$/.test(url)) {
+          window.__failNextAck = false;
+          window.__pushFetches.push({ url, method });
+          return new Response(JSON.stringify({ error: 'Not found.' }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+        return original(input, init);
+      };
+      const { Store } = await import('./src/store.js');
+      const rp = await import('./src/routePush.js');
+      const secret = rp.base64UrlToBytes(Store.get().settings.routePush.secret);
+      const keys = await rp.deriveRoutePushKeys(secret);
+      const enc = await rp.encryptRoutePushMessage({ keys, date, route, createdAt: Date.now() });
+      window.__pushSlots = {};
+      window.__pushSlots[enc.dateTag] = { dateTag: enc.dateTag, iv: enc.body.iv, ct: enc.body.ct, storedAt: Date.now() };
+    }, { route: sampleRouteFile({ date: FIXTURE_DATE, stops: [sampleStop({ name: 'Sample Inn', street: '4 PINE ST' })] }), date: FIXTURE_DATE });
+    await p.fill('#route-date', FIXTURE_DATE);
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await p.waitForSelector('[data-route-push-notice]', { timeout: 8000 });
+    const importedOnce = await p.evaluate(async (date) => {
+      const { Store } = await import('./src/store.js');
+      return ((Store.getDay(date, false) || {}).stops || []).length;
+    }, FIXTURE_DATE);
+    record('auto-import still lands when ack fails', importedOnce === 1 && (await p.evaluate(() => Object.keys(window.__pushSlots).length)) === 1);
+    await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await p.waitForTimeout(400);
+    const afterReplay = await p.locator('#app-view').innerText();
+    const replayCount = await p.evaluate(async (date) => {
+      const { Store } = await import('./src/store.js');
+      return ((Store.getDay(date, false) || {}).stops || []).length;
+    }, FIXTURE_DATE);
+    record(
+      'replay after a failed ack stays quiet and leaves the day unchanged',
+      afterReplay.includes('couldn\'t be opened') === false &&
+        replayCount === 1 &&
+        (await p.evaluate(() => Object.keys(window.__pushSlots).length)) === 0,
+      afterReplay.slice(0, 180)
+    );
+
+    await completeNextStop(p);
+    record('push Undo hides after a stop is finished', (await p.locator('[data-action="route-push-undo"]').count()) === 0);
 
     const storageBlob = await p.evaluate(() => {
       const rows = [];
@@ -3338,6 +3451,51 @@ try {
     const consoleBlob = await p.evaluate(() => (window.__pushConsole || []).join('\n'));
     record('console does not contain the pairing secret or sample stop name', consoleBlob.includes(secretNow) === false && consoleBlob.includes('Sample Depot') === false);
 
+    await p.click('[data-tab="settings"]');
+    const oldPair = await p.evaluate(async () => {
+      const { Store } = await import('./src/store.js');
+      const rp = await import('./src/routePush.js');
+      const secret = rp.base64UrlToBytes(Store.get().settings.routePush.secret);
+      const keys = await rp.deriveRoutePushKeys(secret);
+      window.__oldReadToken = keys.readToken;
+      window.__oldMailbox = keys.mailboxId;
+      window.__repairDeletes = [];
+      window.__failNextRegister = true;
+      const original = window.fetch;
+      window.fetch = async (input, init = {}) => {
+        const url = String(input && input.url ? input.url : input);
+        const method = String((init && init.method) || 'GET').toUpperCase();
+        const headers = init.headers || {};
+        const auth = headers.Authorization || headers.authorization || '';
+        if (url.includes('/push/') && method === 'DELETE' && !/\/push\/[^/]+\/[^/]+$/.test(url)) {
+          window.__repairDeletes.push({ url, auth });
+        }
+        if (window.__failNextRegister && url.endsWith('/push/register') && method === 'POST') {
+          window.__failNextRegister = false;
+          return new Response(JSON.stringify({ error: 'Bad request.' }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+        return original(input, init);
+      };
+      return { secret: Store.get().settings.routePush.secret };
+    });
+    await p.click('[data-action="route-push-setup"]');
+    await p.waitForTimeout(400);
+    const afterRepairFail = await p.evaluate(async () => {
+      const { Store } = await import('./src/store.js');
+      return {
+        secret: Store.get().settings.routePush.secret,
+        deletes: window.__repairDeletes || [],
+        oldToken: window.__oldReadToken,
+        oldMailbox: window.__oldMailbox
+      };
+    });
+    record(
+      're-pair deletes the old mailbox with the old read token before switching keys',
+      afterRepairFail.deletes.some((item) => item.url.includes(afterRepairFail.oldMailbox) && String(item.auth).includes(afterRepairFail.oldToken))
+    );
+    record('failed re-pair does not leave the old secret in settings', afterRepairFail.secret === '', oldPair.secret ? 'cleared' : 'missing');
+
+    await p.click('[data-tab="route"]');
     await p.click('[data-action="lock-now"]');
     const fetchesBeforeLockWait = await p.evaluate(() => window.__pushFetches.length);
     await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));

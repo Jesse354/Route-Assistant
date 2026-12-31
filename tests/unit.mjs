@@ -4948,13 +4948,19 @@ await check('route push tool encrypt round-trips through app decrypt and rejects
     iv: encrypted.body.iv,
     ct: encrypted.body.ct
   }));
-  const stale = inspectPushPlaintext({ ...plain, createdAt: Date.now() - 25 * 60 * 60 * 1000 }, { expectedDate: route.date });
+  const stillFresh = inspectPushPlaintext({ ...plain, createdAt: Date.now() - 25 * 60 * 60 * 1000 }, { expectedDate: route.date });
+  assert.equal(stillFresh.ok, true);
+  const stale = inspectPushPlaintext({ ...plain, createdAt: Date.now() - 73 * 60 * 60 * 1000 }, { expectedDate: route.date });
   assert.equal(stale.ok, false);
   const future = inspectPushPlaintext({ ...plain, createdAt: Date.now() + 10 * 60 * 1000 }, { expectedDate: route.date });
   assert.equal(future.ok, false);
   const replay = inspectPushPlaintext(plain, { expectedDate: route.date, importedMsgIds: [plain.msgId] });
   assert.equal(replay.ok, false);
   assert.equal(replay.reason, 'replay');
+  const { pushOpenFailureNeedsBanner } = await import('../src/routePush.js');
+  assert.equal(pushOpenFailureNeedsBanner('replay'), false);
+  assert.equal(pushOpenFailureNeedsBanner('stale'), true);
+  assert.equal(pushOpenFailureNeedsBanner('validation'), true);
 });
 
 await check('route push secret stays in the encrypted store and out of exports', async () => {
@@ -5020,11 +5026,72 @@ await check('route push copy and cache shell include the new modules', async () 
   const fs = await import('node:fs');
   const sw = fs.readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
   const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  const tool = fs.readFileSync(new URL('../tools/push-route.mjs', import.meta.url), 'utf8');
+  const docs = fs.readFileSync(new URL('../docs/route-push.md', import.meta.url), 'utf8');
   assert.match(sw, /route-assistant-app-v2\.12\.9/);
   assert.match(sw, /src\/routePush\.js/);
   assert.match(sw, /src\/routePushApp\.js/);
   assert.match(app, /function clearSessionBuffers\(\) \{[\s\S]*dropRoutePushMemory\(\)/);
   assert.match(app, /Not set up|ROUTE_PUSH_NOT_SET_UP/);
+  assert.match(app, /function addStops\(list, replace, \{ filePins = false, date = selectedDate \} = \{\}\)/);
+  assert.match(app, /Store\.getDay\(targetDate, true\)/);
+  assert.equal(app.includes('writeImportedStopsToDate'), false);
+  assert.match(app, /dayHasFinishedStops\(dayStops\)/);
+  assert.match(tool, /\/workspace\/route-push\/pairing\.key/);
+  assert.match(docs, /\/workspace\/route-push\/pairing\.key/);
+  assert.match(docs, /wipe-culligan/);
+  assert.match(docs, /7-day routes sweep/);
+});
+
+await check('route push Denver expiry helpers and dismissed prune stay consistent', async () => {
+  const {
+    denverEndOfDateMs,
+    routeDateIsOverInDenver,
+    routeDateEndsMoreThan72h,
+    pruneDismissedPushIds,
+    rememberDismissedPushId,
+    clampRoutePushExpiresAt
+  } = await import('../src/routePush.js');
+  const end = denverEndOfDateMs('2026-12-31');
+  assert.equal(new Date(end).toISOString(), '2027-01-01T07:00:00.000Z');
+  assert.equal(routeDateIsOverInDenver('2026-12-30', Date.parse('2026-12-31T12:00:00Z')), true);
+  assert.equal(routeDateIsOverInDenver('2026-12-31', Date.parse('2026-12-31T12:00:00Z')), false);
+  assert.equal(routeDateEndsMoreThan72h('2027-01-10', Date.parse('2026-12-31T12:00:00Z')), true);
+  assert.equal(clampRoutePushExpiresAt(end + 100000, 1000), 1000 + 72 * 60 * 60 * 1000);
+  const kept = rememberDismissedPushId([], 'AAAAAAAAAAAAAAAAAAAAAA', '2026-12-31', Date.parse('2026-12-31T12:00:00Z'));
+  assert.equal(kept.length, 1);
+  assert.equal(pruneDismissedPushIds(kept, end + 1).length, 0);
+});
+
+await check('route push tool refuses past and far route dates with fixed messages', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { sampleRouteFile } = await import('./fixtures/syntheticRouteFile.mjs');
+  const { formatPairingCode, ROUTE_PUSH_DATE_OVER, ROUTE_PUSH_DATE_TOO_FAR } = await import('../src/routePush.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ra-push-date-'));
+  const pairingPath = path.join(dir, 'pairing.key');
+  fs.writeFileSync(pairingPath, await formatPairingCode(Uint8Array.from({ length: 32 }, (_, i) => i + 1)), { mode: 0o600 });
+  const pastPath = path.join(dir, 'past.json');
+  fs.writeFileSync(pastPath, JSON.stringify(sampleRouteFile({ date: '2020-01-01' })));
+  const past = spawnSync(process.execPath, ['tools/push-route.mjs', pastPath, '--pairing', pairingPath], { encoding: 'utf8' });
+  assert.equal(past.status === 0, false);
+  assert.equal(past.stdout.trim(), ROUTE_PUSH_DATE_OVER);
+  const farPath = path.join(dir, 'far.json');
+  fs.writeFileSync(farPath, JSON.stringify(sampleRouteFile({ date: '2027-06-01' })));
+  const far = spawnSync(process.execPath, ['tools/push-route.mjs', farPath, '--pairing', pairingPath], { encoding: 'utf8' });
+  assert.equal(far.status === 0, false);
+  assert.equal(far.stdout.trim(), ROUTE_PUSH_DATE_TOO_FAR);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await check('route push imported copy uses singular forms and merge suffix', async () => {
+  const { routePushImportedTodayText, routePushImportedOtherText, ROUTE_PUSH_DELETE_MSG } = await import('../src/uiCopy.js');
+  assert.equal(routePushImportedTodayText(1), 'Imported 1 stop from Adam.');
+  assert.equal(routePushImportedOtherText(1, 'Wed, Dec 30'), 'Imported 1 stop for Wed, Dec 30.');
+  assert.equal(routePushImportedTodayText(2, 1), 'Imported 2 stops from Adam. 1 same-account stop combined.');
+  assert.equal(ROUTE_PUSH_DELETE_MSG, 'After Adam confirms he has it, delete the message.');
 });
 
 console.log('\n' + passed + ' unit checks passed');

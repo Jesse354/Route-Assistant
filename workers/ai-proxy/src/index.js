@@ -17,6 +17,7 @@ import {
 import {
   RoutePushMailbox,
   ROUTE_PUSH_MAX_BODY_BYTES,
+  ROUTE_PUSH_REGISTER_MAX_BODY_BYTES,
   getMemoryRoutePushNamespace,
   resetMemoryRoutePush
 } from './routePushMailbox.js';
@@ -185,11 +186,11 @@ async function allowPushRequest(request, env, mailboxId) {
   return true;
 }
 
-async function readPushBody(request) {
+async function readPushBody(request, maxBytes = ROUTE_PUSH_MAX_BODY_BYTES) {
   const declaredLength = request.headers.get('Content-Length');
   if (declaredLength != null && declaredLength !== '') {
     const length = Number(declaredLength);
-    if (!Number.isFinite(length) || length < 0 || length > ROUTE_PUSH_MAX_BODY_BYTES) {
+    if (!Number.isFinite(length) || length < 0 || length > maxBytes) {
       return { ok: false };
     }
   }
@@ -200,7 +201,7 @@ async function readPushBody(request) {
     } catch (_) {
       return { ok: false };
     }
-    if (raw.length > ROUTE_PUSH_MAX_BODY_BYTES) return { ok: false };
+    if (raw.length > maxBytes) return { ok: false };
     return { ok: true, raw };
   }
   const reader = request.body.getReader();
@@ -212,7 +213,7 @@ async function readPushBody(request) {
       if (done) break;
       const chunk = value instanceof Uint8Array ? value : new Uint8Array(value || []);
       total += chunk.byteLength;
-      if (total > ROUTE_PUSH_MAX_BODY_BYTES) {
+      if (total > maxBytes) {
         try { await reader.cancel(); } catch (_) {}
         return { ok: false };
       }
@@ -238,7 +239,9 @@ async function handleRoutePush(request, env, path) {
 
   if (path === '/push/register') {
     if (request.method !== 'POST') return jsonResponse({ error: PUSH_BAD_REQUEST }, 405);
-    const read = await readPushBody(request);
+    const allowedIp = await allowPushRequest(request, env, '');
+    if (!allowedIp) return jsonResponse({ error: PUSH_RATE_LIMITED }, 429);
+    const read = await readPushBody(request, ROUTE_PUSH_REGISTER_MAX_BODY_BYTES);
     if (!read.ok) return jsonResponse({ error: PUSH_BAD_REQUEST }, 400);
     let body;
     try {

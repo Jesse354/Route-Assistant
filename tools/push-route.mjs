@@ -9,18 +9,24 @@ import {
 } from '../src/routeFile.js';
 import {
   ROUTE_PUSH_BAD_CHECKSUM,
+  ROUTE_PUSH_DATE_OVER,
+  ROUTE_PUSH_DATE_TOO_FAR,
+  ROUTE_PUSH_PAIRING_PATH,
+  denverEndOfDateMs,
   deriveRoutePushKeys,
   dropDerivedRoutePushKeys,
   encryptRoutePushMessage,
   parsePairingCode,
+  routeDateEndsMoreThan72h,
+  routeDateIsOverInDenver,
   zeroBytes
 } from '../src/routePush.js';
 
 const WORKER_HOST = 'https://route-assistant.curtis-jesse22.workers.dev';
-const DEFAULT_PAIRING = '/workspace/routes/.push-pairing';
+const DEFAULT_PAIRING = ROUTE_PUSH_PAIRING_PATH;
 
 function usage() {
-  process.stderr.write('Usage: node tools/push-route.mjs <route.json> [--pairing /workspace/routes/.push-pairing]\n');
+  process.stderr.write('Usage: node tools/push-route.mjs <route.json> [--pairing /workspace/route-push/pairing.key]\n');
 }
 
 function parseArgs(argv) {
@@ -94,6 +100,19 @@ if (!result.ok) {
   process.exit(1);
 }
 
+if (routeDateIsOverInDenver(result.date)) {
+  text = '';
+  zeroBytes(parsedCode.secret);
+  process.stdout.write(ROUTE_PUSH_DATE_OVER + '\n');
+  process.exit(1);
+}
+if (routeDateEndsMoreThan72h(result.date)) {
+  text = '';
+  zeroBytes(parsedCode.secret);
+  process.stdout.write(ROUTE_PUSH_DATE_TOO_FAR + '\n');
+  process.exit(1);
+}
+
 let route;
 try {
   route = JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text);
@@ -122,6 +141,7 @@ try {
 }
 route = null;
 
+const expiresAt = denverEndOfDateMs(result.date);
 let status = 0;
 try {
   const resp = await fetch(WORKER_HOST + '/push/' + encrypted.mailboxId + '/' + encrypted.dateTag, {
@@ -130,7 +150,7 @@ try {
       'Content-Type': 'application/json',
       Authorization: 'Bearer ' + keys.writeToken
     },
-    body: JSON.stringify(encrypted.body)
+    body: JSON.stringify({ ...encrypted.body, expiresAt })
   });
   status = resp.status;
 } catch (_) {

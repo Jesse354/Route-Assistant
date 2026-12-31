@@ -4,8 +4,13 @@
 export const ROUTE_PUSH_SECRET_BYTES = 32;
 export const ROUTE_PUSH_PLAINTEXT_MAX_BYTES = 256 * 1024;
 export const ROUTE_PUSH_MSG_ID_KEEP = 50;
-export const ROUTE_PUSH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const ROUTE_PUSH_MAX_AGE_MS = 72 * 60 * 60 * 1000;
+export const ROUTE_PUSH_SLOT_MAX_MS = 72 * 60 * 60 * 1000;
 export const ROUTE_PUSH_MAX_FUTURE_MS = 5 * 60 * 1000;
+export const ROUTE_PUSH_TIME_ZONE = 'America/Denver';
+export const ROUTE_PUSH_DATE_OVER = 'This route date is already over.';
+export const ROUTE_PUSH_DATE_TOO_FAR = 'This route date is more than 72 hours away.';
+export const ROUTE_PUSH_PAIRING_PATH = '/workspace/route-push/pairing.key';
 export const ROUTE_PUSH_PAIRING_PREFIX = 'RA1-';
 export const ROUTE_PUSH_BAD_CHECKSUM = 'Pairing code checksum is invalid.';
 export const ROUTE_PUSH_INFO_MAILBOX = 'ra-push v1 mailbox';
@@ -68,6 +73,69 @@ export function isRoutePushDate(value) {
   const day = Number(value.slice(8, 10));
   const dt = new Date(Date.UTC(year, month - 1, day));
   return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
+}
+
+function denverParts(ms) {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: ROUTE_PUSH_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23'
+  });
+  const parts = {};
+  for (const part of fmt.formatToParts(new Date(ms))) {
+    if (part.type !== 'literal') parts[part.type] = part.value;
+  }
+  return parts;
+}
+
+function denverLocalToUtcMs(date, hour = 0, minute = 0, second = 0) {
+  const year = Number(date.slice(0, 4));
+  const month = Number(date.slice(5, 7));
+  const day = Number(date.slice(8, 10));
+  let guess = Date.UTC(year, month - 1, day, hour + 7, minute, second);
+  for (let i = 0; i < 4; i++) {
+    const parts = denverParts(guess);
+    const asUtc = Date.UTC(
+      Number(parts.year),
+      Number(parts.month) - 1,
+      Number(parts.day),
+      Number(parts.hour),
+      Number(parts.minute),
+      Number(parts.second)
+    );
+    const wanted = Date.UTC(year, month - 1, day, hour, minute, second);
+    const delta = wanted - asUtc;
+    if (!delta) break;
+    guess += delta;
+  }
+  return guess;
+}
+
+export function denverEndOfDateMs(date) {
+  if (!isRoutePushDate(date)) return 0;
+  return denverLocalToUtcMs(shiftDate(date, 1), 0, 0, 0);
+}
+
+export function routeDateIsOverInDenver(date, now = Date.now()) {
+  const end = denverEndOfDateMs(date);
+  return !end || now >= end;
+}
+
+export function routeDateEndsMoreThan72h(date, now = Date.now()) {
+  const end = denverEndOfDateMs(date);
+  return !!end && end - now > ROUTE_PUSH_SLOT_MAX_MS;
+}
+
+export function clampRoutePushExpiresAt(expiresAt, storedAt) {
+  const exp = Number(expiresAt);
+  const stored = Number(storedAt);
+  if (!Number.isFinite(exp) || !Number.isFinite(stored)) return 0;
+  return Math.min(exp, stored + ROUTE_PUSH_SLOT_MAX_MS);
 }
 
 export function generateRoutePushSecret() {
@@ -324,6 +392,10 @@ export function inspectPushPlaintext(plain, { expectedDate, now = Date.now(), im
   return { ok: true, msgId: plain.msgId, date: plain.date, createdAt, route: plain.route };
 }
 
+export function pushOpenFailureNeedsBanner(reason) {
+  return String(reason || '') !== 'replay';
+}
+
 export function rememberImportedMsgId(list, msgId) {
   const next = Array.isArray(list) ? list.filter((id) => id && id !== msgId) : [];
   next.push(String(msgId || ''));
@@ -348,10 +420,40 @@ export function normalizeRoutePushSettings(input) {
   const importedMsgIds = Array.isArray(src.importedMsgIds)
     ? src.importedMsgIds.filter((id) => typeof id === 'string' && B64URL_RE.test(id)).slice(-ROUTE_PUSH_MSG_ID_KEEP)
     : [];
+  const dismissed = pruneDismissedPushIds(src.dismissed);
   if (!secretOk) {
-    return { secret: '', pairedAt: '', importedMsgIds: [] };
+    return { secret: '', pairedAt: '', importedMsgIds: [], dismissed: [] };
   }
-  return { secret, pairedAt, importedMsgIds };
+  return { secret, pairedAt, importedMsgIds, dismissed };
+}
+
+export function pruneDismissedPushIds(list, now = Date.now()) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const msgId = typeof item.msgId === 'string' ? item.msgId : '';
+    const date = typeof item.date === 'string' ? item.date : '';
+    if (!msgId || !B64URL_RE.test(msgId) || !isRoutePushDate(date)) continue;
+    if (denverEndOfDateMs(date) <= now) continue;
+    if (seen.has(msgId)) continue;
+    seen.add(msgId);
+    out.push({ msgId, date });
+  }
+  return out;
+}
+
+export function dismissedPushHasMsgId(list, msgId, now = Date.now()) {
+  return pruneDismissedPushIds(list, now).some((item) => item.msgId === msgId);
+}
+
+export function rememberDismissedPushId(list, msgId, date, now = Date.now()) {
+  const next = pruneDismissedPushIds(list, now).filter((item) => item.msgId !== msgId);
+  if (msgId && isRoutePushDate(date) && denverEndOfDateMs(date) > now) {
+    next.push({ msgId, date });
+  }
+  return next;
 }
 
 export function stripRoutePushFromState(state) {

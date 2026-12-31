@@ -2,9 +2,10 @@
 // Never stores plaintext dates, tokens, or route bodies. Never logs request data.
 
 export const ROUTE_PUSH_MAX_SLOTS = 7;
-export const ROUTE_PUSH_SLOT_TTL_MS = 24 * 60 * 60 * 1000;
+export const ROUTE_PUSH_SLOT_MAX_MS = 72 * 60 * 60 * 1000;
 export const ROUTE_PUSH_MAILBOX_IDLE_MS = 30 * 24 * 60 * 60 * 1000;
 export const ROUTE_PUSH_MAX_BODY_BYTES = 400 * 1024;
+export const ROUTE_PUSH_REGISTER_MAX_BODY_BYTES = 1024;
 
 const NOT_FOUND = 'Not found.';
 const BAD_REQUEST = 'Bad request.';
@@ -110,9 +111,8 @@ export class RoutePushMailbox {
     let next = (Number(data.lastTrafficAt) || now) + ROUTE_PUSH_MAILBOX_IDLE_MS;
     const slots = data.slots || {};
     for (const slot of Object.values(slots)) {
-      const storedAt = Number(slot && slot.storedAt) || 0;
-      if (!storedAt) continue;
-      const exp = storedAt + ROUTE_PUSH_SLOT_TTL_MS;
+      const exp = Number(slot && slot.expiresAt) || 0;
+      if (!exp) continue;
       if (exp < next) next = exp;
     }
     return next;
@@ -128,8 +128,8 @@ export class RoutePushMailbox {
     const slots = data.slots || {};
     let changed = false;
     for (const [tag, slot] of Object.entries(slots)) {
-      const storedAt = Number(slot && slot.storedAt) || 0;
-      if (!storedAt || now - storedAt >= ROUTE_PUSH_SLOT_TTL_MS) {
+      const expiresAt = Number(slot && slot.expiresAt) || 0;
+      if (!expiresAt || now >= expiresAt) {
         delete slots[tag];
         changed = true;
       }
@@ -244,10 +244,17 @@ export class RoutePushMailbox {
         }
         if (!body || typeof body !== 'object' || Array.isArray(body)) return badRequest();
         if (body.v !== 1 || !isB64Url(body.iv) || !isB64Url(body.ct)) return badRequest();
+        const expiresAt = Number(body.expiresAt);
+        if (!Number.isFinite(expiresAt) || expiresAt <= now) return badRequest();
         this.pruneSlots(data, now);
         const tags = Object.keys(data.slots || {});
         if (!data.slots[dateTag] && tags.length >= ROUTE_PUSH_MAX_SLOTS) return badRequest();
-        data.slots[dateTag] = { iv: body.iv, ct: body.ct, storedAt: now };
+        data.slots[dateTag] = {
+          iv: body.iv,
+          ct: body.ct,
+          storedAt: now,
+          expiresAt: Math.min(expiresAt, now + ROUTE_PUSH_SLOT_MAX_MS)
+        };
         await this.touch(data, now);
         return json({ ok: true }, 200);
       }
