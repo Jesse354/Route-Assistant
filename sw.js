@@ -1,4 +1,4 @@
-const CACHE_NAME = 'route-assistant-app-v2.12.8';
+const CACHE_NAME = 'route-assistant-app-v2.12.9';
 const APP_SHELL = [
   './',
   './index.html',
@@ -35,7 +35,9 @@ const APP_SHELL = [
   './src/scanMapping.js',
   './src/search.js',
   './src/accountMerge.js',
-  './src/routeFile.js'
+  './src/routeFile.js',
+  './src/routePush.js',
+  './src/routePushApp.js'
 ];
 
 self.addEventListener('install', (event) => {

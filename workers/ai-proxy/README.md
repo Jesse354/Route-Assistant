@@ -12,6 +12,11 @@ Live Voice metering uses Durable Object `VoiceQuotaDO`. Entitlement tokens are v
 - `POST /voice/session` — mint an ephemeral xAI client secret after verifying a signed Live Voice entitlement (`clientId`, `accountId`/`sub`, `tierId`, `exp`) and reserving an upfront quota lease
 - `POST /voice/session/end` — voluntarily release the active lease so another call can start
 - `POST /geocode/census` — `{ street, city, state, zip }` proxied to the US Census address geocoder. Exact matches return `{ lat, lng, matchedAddress, quality: 'exact' }`. Non-exact matches return `quality: 'approximate'`. No match returns `{ match: false }`. This route needs no secret.
+- `POST /push/register` — register a mailbox with hashed read/write tokens
+- `PUT /push/<mailboxId>/<dateTag>` — store one encrypted slot (write token)
+- `GET /push/<mailboxId>` — list encrypted slots (read token)
+- `DELETE /push/<mailboxId>/<dateTag>` — ack a slot (read token)
+- `DELETE /push/<mailboxId>` — delete a mailbox (read token)
 
 ## Deploy
 

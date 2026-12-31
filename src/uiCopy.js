@@ -171,6 +171,50 @@ export function routePasteUserError(result) {
   return line ? base + ' ' + line : base;
 }
 
+// Encrypted route-push copy. Placeholder pending Jesse's approval.
+export const ROUTE_PUSH_SECTION = 'Route delivery';
+export const ROUTE_PUSH_NOT_SET_UP = 'Not set up';
+export const ROUTE_PUSH_PAIRED_SINCE = 'Getting routes from Adam since {date}';
+export const ROUTE_PUSH_SETUP = 'Set up route delivery';
+export const ROUTE_PUSH_STOP = 'Stop route delivery';
+export const ROUTE_PUSH_STOP_CONFIRM = 'Stop route delivery? Routes will no longer appear on this phone.';
+export const ROUTE_PUSH_SHEET_HINT = 'Send this code to Adam once. After that, routes show up here on their own.';
+export const ROUTE_PUSH_COPY = 'Copy code';
+export const ROUTE_PUSH_DONE = 'Done';
+export const ROUTE_PUSH_ONLY_ADAM = 'Only send this to Adam. Anyone with this code can see your routes.';
+export const ROUTE_PUSH_DELETE_MSG = 'Delete the message after Adam confirms he saved it.';
+export const ROUTE_PUSH_SETUP_FAILED = 'Could not set up route delivery. Try again when you have a signal.';
+export const ROUTE_PUSH_IMPORTED_TODAY = 'Imported {n} stops from Adam.';
+export const ROUTE_PUSH_IMPORTED_OTHER = 'Imported {n} stops for {date}.';
+export const ROUTE_PUSH_VIEW = 'View';
+export const ROUTE_PUSH_DISMISS = 'Dismiss';
+export const ROUTE_PUSH_NEW_ROUTE = 'Adam sent a new route for {date}.';
+export const ROUTE_PUSH_NEW_ROUTE_FINISHED = 'Adam sent a new route for {date}, but this day has finished stops.';
+export const ROUTE_PUSH_REVIEW = 'Review';
+export const ROUTE_PUSH_OPEN_FAILED = 'A route from Adam couldn\'t be opened. Ask Adam to send it again.';
+
+export function routePushPairedSinceText(date) {
+  return ROUTE_PUSH_PAIRED_SINCE.replace('{date}', String(date == null ? '' : date));
+}
+
+export function routePushImportedTodayText(n) {
+  return ROUTE_PUSH_IMPORTED_TODAY.replace('{n}', String(Math.max(0, Math.floor(Number(n) || 0))));
+}
+
+export function routePushImportedOtherText(n, date) {
+  return ROUTE_PUSH_IMPORTED_OTHER
+    .replace('{n}', String(Math.max(0, Math.floor(Number(n) || 0))))
+    .replace('{date}', String(date == null ? '' : date));
+}
+
+export function routePushNewRouteText(date) {
+  return ROUTE_PUSH_NEW_ROUTE.replace('{date}', String(date == null ? '' : date));
+}
+
+export function routePushNewRouteFinishedText(date) {
+  return ROUTE_PUSH_NEW_ROUTE_FINISHED.replace('{date}', String(date == null ? '' : date));
+}
+
 export function optimizeWarningCounts(stops) {
   const pending = (stops || []).filter((s) => !s.status || s.status === 'pending');
   let pin = 0;

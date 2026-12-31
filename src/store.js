@@ -93,6 +93,7 @@ import {
   defaultPastDueReviewSettings,
   normalizePastDueReviewSettings
 } from './stopNotes.js';
+import { normalizeRoutePushSettings, stripRoutePushFromState } from './routePush.js';
 import {
   applyPinToTarget,
   applySavedPinToStop,
@@ -217,7 +218,8 @@ export function createDefaultState(profile = {}) {
       autoNavigateNextStop: true,
       security: { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, privacyBlur: true },
       locationPins: {},
-      pastDueReview: defaultPastDueReviewSettings(profile)
+      pastDueReview: defaultPastDueReviewSettings(profile),
+      routePush: { secret: '', pairedAt: '', importedMsgIds: [] }
     },
     days: {},
     history: [],
@@ -489,6 +491,7 @@ export function normalizeState(st, profileHint = {}) {
   s.preferredNavApp = normalizeNavApp(s.preferredNavApp);
   s.autoNavigateNextStop = s.autoNavigateNextStop !== false;
   s.pastDueReview = normalizePastDueReviewSettings(s.pastDueReview, st.profile);
+  s.routePush = normalizeRoutePushSettings(s.routePush);
 
   if (!st.days || typeof st.days !== 'object' || Array.isArray(st.days)) st.days = {};
   for (const [k, day] of Object.entries(st.days)) {
@@ -1636,14 +1639,18 @@ export const Store = {
   flush() { return persistQueue; },
 
   exportJson() {
-    return JSON.stringify({ app: 'Route Assistant', exportedAt: new Date().toISOString(), state }, null, 2);
+    return JSON.stringify({
+      app: 'Route Assistant',
+      exportedAt: new Date().toISOString(),
+      state: stripRoutePushFromState(state)
+    }, null, 2);
   },
 
   async exportEncryptedBackup(passphrase) {
     if (!passphrase || String(passphrase).length < 6) {
       throw new Error('Password must be at least 6 characters');
     }
-    const env = await encryptBackup({ app: 'Route Assistant', state }, passphrase);
+    const env = await encryptBackup({ app: 'Route Assistant', state: stripRoutePushFromState(state) }, passphrase);
     return JSON.stringify(env, null, 2);
   },
 
