@@ -7,7 +7,7 @@ This document uses synthetic examples only.
 ## Producer rules
 
 - Account #, ZIP, T number, and product codes must be JSON strings. A number is rejected and never coerced, so leading zeros stay.
-- Include `lat`/`lng` only when the geocoder matched the exact house number, for example a Census `Exact` match or a Nominatim house-level result. Street-level, interpolated, range, or approximate results must omit the coordinates. The app then treats the stop as needing a pin and the router anchors it. An approximate point treated as exact reorders the route badly.
+- Include `lat`/`lng` only when the geocoder's matched address has the same house number, street name, and city as the stop. The ZIP may differ, because TIGER and USPS ZIPs often disagree. The live Census address API returns no `matchType` field, so `Census Exact` cannot be read from the response; the producer must compare the matched address itself. Nominatim counts only when the result has a house number equal to ours on the same street and city. Anything else omits `lat`/`lng`. The app then treats the stop as needing a pin and the router anchors it. An approximate point treated as exact reorders the route badly.
 - Real route files travel only on the shared computer and the driver's private 1:1 chat. They never go into this repo, other chats, or tests.
 - Delete real route files from `/workspace/routes/` after 7 days.
 - Do not transcribe `starred`. The manifest star marks Per >= 2. The field stays accepted if present and is not stored.
