@@ -73,6 +73,57 @@ export function timeWindowWarningText(kind) {
   return '';
 }
 
+// Route-file import copy. Placeholder pending Jesse's approval.
+export const ROUTE_FILE_IMPORT = 'Import route';
+export const ROUTE_FILE_BAD = 'This file isn\'t a Route Assistant route.';
+export const ROUTE_FILE_TOO_LARGE = 'This route file is too large to import.';
+export const ROUTE_FILE_NO_STOPS = 'This route has no stops.';
+export const ROUTE_FILE_IMPORTED_ONE = 'Imported 1 stop.';
+export const ROUTE_FILE_IMPORTED_MANY = 'Imported {n} stops.';
+export const ROUTE_FILE_MERGED_ONE = ' 1 same-account stop combined.';
+export const ROUTE_FILE_MERGED_MANY = ' {k} same-account stops combined.';
+export const ROUTE_FILE_REPLACE = 'Replace this day\'s {n} stops with {m} from the route file?';
+export const ROUTE_FILE_REPLACE_CONFIRM = 'Replace stops';
+export const ROUTE_FILE_REPLACE_CANCEL = 'Cancel';
+export const ROUTE_FILE_REPLACE_BLOCKED_ONE = '{date} already has 1 finished stop, so this route can\'t replace it. Import it to another day, or keep this day\'s stops.';
+export const ROUTE_FILE_REPLACE_BLOCKED_MANY = '{date} already has {k} finished stops, so this route can\'t replace them. Import it to another day, or keep this day\'s stops.';
+export const ROUTE_FILE_REPLACE_BLOCKED_OK = 'OK';
+export const ROUTE_FILE_FINISHED_HINT = 'This day\'s finished stops can\'t be replaced.';
+export const ROUTE_FILE_DATE_ASK = 'This route is for {date}. Import it to that day?';
+export const ROUTE_FILE_DATE_CONFIRM = 'Import to {date}';
+export const ROUTE_FILE_UNDO = 'Undo';
+
+export function routeFileImportedText(n, merged) {
+  const count = Math.max(0, Math.floor(Number(n) || 0));
+  let text = countLine(count, ROUTE_FILE_IMPORTED_ONE, ROUTE_FILE_IMPORTED_MANY);
+  const k = Math.max(0, Math.floor(Number(merged) || 0));
+  if (k) text += countLine(k, ROUTE_FILE_MERGED_ONE, ROUTE_FILE_MERGED_MANY);
+  return text;
+}
+
+export function routeFileReplaceText(n, m) {
+  return ROUTE_FILE_REPLACE
+    .replace('{n}', String(Math.max(0, Math.floor(Number(n) || 0))))
+    .replace('{m}', String(Math.max(0, Math.floor(Number(m) || 0))));
+}
+
+export function routeFileReplaceBlockedText(k, dateLabel) {
+  const count = Math.max(0, Math.floor(Number(k) || 0));
+  const date = String(dateLabel == null ? '' : dateLabel);
+  if (count === 1) return ROUTE_FILE_REPLACE_BLOCKED_ONE.replace('{date}', date);
+  return ROUTE_FILE_REPLACE_BLOCKED_MANY
+    .replace('{date}', date)
+    .replace('{k}', String(count));
+}
+
+export function routeFileDateAskText(date) {
+  return ROUTE_FILE_DATE_ASK.replace('{date}', String(date == null ? '' : date));
+}
+
+export function routeFileDateConfirmText(date) {
+  return ROUTE_FILE_DATE_CONFIRM.replace('{date}', String(date == null ? '' : date));
+}
+
 export function optimizeWarningCounts(stops) {
   const pending = (stops || []).filter((s) => !s.status || s.status === 'pending');
   let pin = 0;

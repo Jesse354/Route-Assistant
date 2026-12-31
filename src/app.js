@@ -82,12 +82,18 @@ import {
 } from './navigation.js';
 import { isAccountBypassEnabled } from './config.js';
 import {
+  applyPinToTarget,
   applySavedPinToStop,
   formatPinLabel,
   hasCustomPin,
   parseLocationPinInput,
   pinFromObject
 } from './locationPin.js';
+import {
+  ROUTE_FILE_MAX_BYTES,
+  mapRouteFileStopToScan,
+  validateRouteFileText
+} from './routeFile.js';
 import {
   PAST_DUE_REVIEW_TITLE,
   flaggedPastDueStops,
@@ -119,6 +125,20 @@ import {
   accountMismatchText,
   ROUTE_COPY,
   optimizeWarningCounts,
+  ROUTE_FILE_IMPORT,
+  ROUTE_FILE_BAD,
+  ROUTE_FILE_TOO_LARGE,
+  ROUTE_FILE_NO_STOPS,
+  ROUTE_FILE_REPLACE_CONFIRM,
+  ROUTE_FILE_REPLACE_CANCEL,
+  ROUTE_FILE_REPLACE_BLOCKED_OK,
+  ROUTE_FILE_FINISHED_HINT,
+  ROUTE_FILE_UNDO,
+  routeFileImportedText,
+  routeFileReplaceText,
+  routeFileReplaceBlockedText,
+  routeFileDateAskText,
+  routeFileDateConfirmText,
   streetGroupingStatusText
 } from './uiCopy.js';
 import {
@@ -186,6 +206,8 @@ let pastDueReviewState = null;
 let liveVoiceQuota = { remainingSec: null, capSec: null };
 let liveVoiceHintTimer = null;
 let liveVoiceActionTimer = null;
+let pendingRouteFile = null;
+let routeFileUndo = null;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const view = () => $('#app-view');
@@ -273,6 +295,7 @@ function makeStop(p) {
     pinSet: p.pinSet === true || p.hasCustomPin === true,
     hasCustomPin: p.hasCustomPin === true || p.pinSet === true,
     locationPin: p.locationPin && typeof p.locationPin === 'object' ? { lat: p.locationPin.lat, lng: p.locationPin.lng } : undefined,
+    pinSource: p.pinSource === 'route-file' ? 'route-file' : undefined,
     status: 'pending',
     statusAt: null,
     counts: {},
@@ -902,8 +925,9 @@ function renderRoute() {
 
   html += '<div class="grid-2 mb-8">' +
     '<button class="btn" data-action="add-stop">+ Add Stop</button>' +
-    '<button class="btn ghost" data-action="import">Paste / Import</button>' +
+    '<label class="btn ghost" for="route-file-input">' + esc(ROUTE_FILE_IMPORT) + '</label>' +
   '</div>' +
+  (dayHasFinishedStops(stops) ? '<p class="muted small mb-8">' + esc(ROUTE_FILE_FINISHED_HINT) + '</p>' : '') +
   '<div class="grid-2 mb-8">' +
     '<button class="btn ghost" data-action="scan-manifest">Scan Manifest</button>' +
     '<button class="btn ghost" data-action="more-route">More&hellip;</button>' +
@@ -913,11 +937,16 @@ function renderRoute() {
     '<button class="btn ghost" data-action="undo-optimize"' + (!Store.canUndoOptimize(selectedDate) ? ' disabled' : '') + '>Undo Optimize</button>' +
   '</div>';
   if (optimizeStatus) html += '<div class="notice' + (optimizeStatusWarn ? ' warn' : '') + '" role="status">' + esc(optimizeStatus) + '</div>';
+  if (routeFileUndo && routeFileUndo.date === selectedDate && !dayHasFinishedStops(stops)) {
+    html += '<div class="notice" role="status">' + esc(routeFileUndo.notice || '') +
+      ' <button class="btn ghost sm" data-action="undo-route-file">' + esc(ROUTE_FILE_UNDO) + '</button></div>';
+  }
 
   if (!stops.length) {
     html += '<div class="card empty"><div class="big">&#128666;</div><h2>No stops yet</h2>' +
       '<p class="muted">Add stops one at a time, paste your day\'s list, or scan a paper manifest.</p>' +
-      '<button class="btn outline" data-action="load-sample">Load Sample Route</button></div>';
+      '<label class="btn block" for="route-file-input">' + esc(ROUTE_FILE_IMPORT) + '</label>' +
+      '<button class="btn outline mt-8" data-action="load-sample">Load Sample Route</button></div>';
     return html;
   }
 
@@ -1491,6 +1520,8 @@ function clearSessionBuffers() {
   teamAction = null;
   pendingBackup = null;
   billingDraft = null;
+  pendingRouteFile = null;
+  routeFileUndo = null;
   try { if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel(); } catch (_) {}
   closeSheet();
   const lockRoot = $('#lock-root');
@@ -1504,8 +1535,10 @@ function clearSessionBuffers() {
   if (voiceBar) { voiceBar.hidden = true; voiceBar.textContent = ''; }
   const cameraFallback = $('#manifest-camera-fallback');
   const uploadInput = $('#manifest-upload-input');
+  const routeFileInput = $('#route-file-input');
   if (cameraFallback) cameraFallback.value = '';
   if (uploadInput) uploadInput.value = '';
+  if (routeFileInput) routeFileInput.value = '';
 }
 
 function logoutNow() {
@@ -1676,6 +1709,7 @@ function attemptedSheet(stop) {
 function moreRouteSheet() {
   const stops = stopsOf();
   openSheet('<h2>Route options</h2><div class="stack">' +
+    '<button class="btn ghost block" data-action="import">Paste / Import</button>' +
     '<button class="btn ghost block" data-action="reverse-pending"' + (stops.length < 2 ? ' disabled' : '') + '>Reverse pending stops</button>' +
     '<button class="btn ghost block" data-action="sort-code"' + (stops.length < 2 ? ' disabled' : '') + '>Sort by stop code</button>' +
     '<button class="btn ghost block" data-action="load-sample">Load Sample Route</button>' +
@@ -2045,7 +2079,7 @@ function historyCsv() {
   return rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
 }
 
-function addStops(list, replace) {
+function addStops(list, replace, { filePins = false } = {}) {
   const added = [];
   Store.update((st) => {
     if (!st.days[selectedDate]) Store.getDay(selectedDate, true);
@@ -2053,11 +2087,158 @@ function addStops(list, replace) {
     if (replace) d.stops = [];
     for (const p of list) {
       const stop = applySavedPinToStop(makeStop(p), st.settings.locationPins || {});
+      if (hasCustomPin(stop) && stop.pinSource !== 'route-file') {
+        delete stop.pinSource;
+      }
+      if (filePins && !hasCustomPin(stop) && p && p.lat != null && p.lng != null) {
+        applyPinToTarget(stop, { lat: p.lat, lng: p.lng });
+        stop.pinSource = 'route-file';
+      }
       d.stops.push(stop);
       added.push(stop);
     }
   });
   return added;
+}
+
+function cloneDayStops(stops) {
+  return JSON.parse(JSON.stringify(Array.isArray(stops) ? stops : []));
+}
+
+function dayHasFinishedStops(stops) {
+  return finishedStopCount(stops) > 0;
+}
+
+function finishedStopCount(stops) {
+  return (Array.isArray(stops) ? stops : []).filter((stop) => stop && (stop.status === 'done' || stop.status === 'attempted')).length;
+}
+
+function routeFileErrorText(code) {
+  if (code === 'too-large') return ROUTE_FILE_TOO_LARGE;
+  if (code === 'no-stops') return ROUTE_FILE_NO_STOPS;
+  return ROUTE_FILE_BAD;
+}
+
+function dropPendingRouteFile() {
+  pendingRouteFile = null;
+}
+
+function routeFileDateSheet(date) {
+  const label = fmtDate(date);
+  openSheet('<h2>' + esc(routeFileDateAskText(label)) + '</h2>' +
+    '<div class="sheet-actions">' +
+      '<button class="btn ghost" data-action="route-file-cancel">' + esc(ROUTE_FILE_REPLACE_CANCEL) + '</button>' +
+      '<button class="btn" data-action="route-file-use-date">' + esc(routeFileDateConfirmText(label)) + '</button>' +
+    '</div>');
+}
+
+function routeFileReplaceSheet(currentCount, incomingCount) {
+  openSheet('<h2>' + esc(routeFileReplaceText(currentCount, incomingCount)) + '</h2>' +
+    '<div class="sheet-actions">' +
+      '<button class="btn ghost" data-action="route-file-cancel">' + esc(ROUTE_FILE_REPLACE_CANCEL) + '</button>' +
+      '<button class="btn danger" data-action="route-file-replace">' + esc(ROUTE_FILE_REPLACE_CONFIRM) + '</button>' +
+    '</div>');
+}
+
+function routeFileBlockedSheet(finishedCount, date) {
+  openSheet('<h2>' + esc(routeFileReplaceBlockedText(finishedCount, fmtDate(date))) + '</h2>' +
+    '<div class="sheet-actions">' +
+      '<button class="btn" data-action="route-file-cancel">' + esc(ROUTE_FILE_REPLACE_BLOCKED_OK) + '</button>' +
+    '</div>');
+}
+
+function clearRouteFileUndo() {
+  routeFileUndo = null;
+}
+
+function maybeClearRouteFileUndoForDay(date) {
+  if (!routeFileUndo) return;
+  if (date && routeFileUndo.date !== date) {
+    clearRouteFileUndo();
+    return;
+  }
+  const stops = ((Store.getDay(routeFileUndo.date, false) || {}).stops) || [];
+  if (dayHasFinishedStops(stops)) clearRouteFileUndo();
+}
+
+function proceedRouteFileImport(targetDate) {
+  if (!pendingRouteFile) return;
+  if (Store.needsLogin() || Store.isLocked()) {
+    dropPendingRouteFile();
+    return;
+  }
+  selectedDate = targetDate;
+  const existing = ((Store.getDay(targetDate, false) || {}).stops) || [];
+  if (dayHasFinishedStops(existing)) {
+    dropPendingRouteFile();
+    render();
+    routeFileBlockedSheet(finishedStopCount(existing), targetDate);
+    return;
+  }
+  const mapped = pendingRouteFile.stops.map(mapRouteFileStopToScan);
+  const finalized = finalizeClientManifestStops(mapped, profile());
+  if (existing.length) {
+    pendingRouteFile.incomingCount = finalized.length;
+    routeFileReplaceSheet(existing.length, finalized.length);
+    return;
+  }
+  commitRouteFileImport(false);
+}
+
+function commitRouteFileImport(replace) {
+  if (!pendingRouteFile) return;
+  if (Store.needsLogin() || Store.isLocked()) {
+    dropPendingRouteFile();
+    return;
+  }
+  const mapped = pendingRouteFile.stops.map(mapRouteFileStopToScan);
+  const prepared = prepareClientManifestStops(mapped, profile());
+  const stops = finalizeClientManifestStops(mapped, profile());
+  const merged = Math.max(0, prepared.length - stops.length);
+  const notice = routeFileImportedText(stops.length, merged);
+  if (replace) {
+    routeFileUndo = { date: selectedDate, stops: cloneDayStops(stopsOf()), notice };
+  } else {
+    routeFileUndo = null;
+  }
+  const added = addStops(stops, replace, { filePins: true });
+  dropPendingRouteFile();
+  closeSheet();
+  render();
+  toast(notice);
+  maybeOpenPastDueReview(added);
+}
+
+async function readRouteFile(file) {
+  if (Store.needsLogin() || Store.isLocked()) return;
+  if (!file) return;
+  if (Number(file.size) > ROUTE_FILE_MAX_BYTES) {
+    toast(ROUTE_FILE_TOO_LARGE);
+    return;
+  }
+  let text = '';
+  try {
+    text = await file.text();
+  } catch (_) {
+    toast(ROUTE_FILE_BAD);
+    return;
+  }
+  const result = validateRouteFileText(text, { byteLength: file.size, profile: profile() });
+  text = '';
+  if (!result.ok) {
+    toast(routeFileErrorText(result.error));
+    return;
+  }
+  pendingRouteFile = {
+    date: result.date,
+    stops: result.stops,
+    summary: result.summary
+  };
+  if (result.date !== selectedDate) {
+    routeFileDateSheet(result.date);
+    return;
+  }
+  proceedRouteFileImport(selectedDate);
 }
 
 function pastDueReviewSheet() {
@@ -2273,6 +2454,7 @@ async function finishVoiceMemo(transcript) {
       Store.logStopResult(selectedDate, stop.id, { status: 'skipped', logNote: parsed.logNote || text });
     } else if (action === 'attempted') {
       Store.logStopResult(selectedDate, stop.id, { status: 'attempted', logNote: parsed.logNote || text });
+      maybeClearRouteFileUndoForDay(selectedDate);
     } else if (action === 'note') {
       Store.update(() => { stop.logNote = sanitizeText(parsed.logNote || text, 500); });
     } else {
@@ -2283,6 +2465,7 @@ async function finishVoiceMemo(transcript) {
         bottleReturnsManuallyEdited: parsed.bottleReturns != null,
         logNote: parsed.logNote || ''
       });
+      maybeClearRouteFileUndoForDay(selectedDate);
     }
     const next = nextPendingStop();
     const spoken = [
@@ -2929,14 +3112,17 @@ document.addEventListener('click', async (e) => {
 
   if (a === 'sheet-backdrop') {
     if (pastDueReviewState) return;
-    if (e.target === el) closeSheet();
+    if (e.target === el) {
+      dropPendingRouteFile();
+      closeSheet();
+    }
     return;
   }
   if (a === 'clear-today-search') {
     clearTodaySearch();
     return;
   }
-  if (a === 'close-sheet') { closeSheet(); return; }
+  if (a === 'close-sheet') { dropPendingRouteFile(); closeSheet(); return; }
   if (a === 'lock-now') { lockNow(); return; }
   if (a === 'logout') { logoutNow(); return; }
   if (a === 'force-passphrase') {
@@ -3108,6 +3294,41 @@ document.addEventListener('click', async (e) => {
   }
 
   if (a === 'import') { importSheet(); return; }
+  if (a === 'route-file-cancel') {
+    dropPendingRouteFile();
+    closeSheet();
+    render();
+    return;
+  }
+  if (a === 'route-file-use-date') {
+    if (!pendingRouteFile) { closeSheet(); return; }
+    const target = pendingRouteFile.date;
+    closeSheet();
+    proceedRouteFileImport(target);
+    return;
+  }
+  if (a === 'route-file-replace') {
+    if (!pendingRouteFile) { closeSheet(); return; }
+    commitRouteFileImport(true);
+    return;
+  }
+  if (a === 'undo-route-file') {
+    maybeClearRouteFileUndoForDay(selectedDate);
+    if (!routeFileUndo || routeFileUndo.date !== selectedDate) return;
+    if (dayHasFinishedStops(stopsOf())) {
+      clearRouteFileUndo();
+      render();
+      return;
+    }
+    const restored = cloneDayStops(routeFileUndo.stops);
+    Store.update((st) => {
+      if (!st.days[selectedDate]) Store.getDay(selectedDate, true);
+      st.days[selectedDate].stops = restored;
+    });
+    routeFileUndo = null;
+    render();
+    return;
+  }
   if (a === 'do-import') {
     const text = $('#import-text').value;
     const parsed = parseStopList(text);
@@ -3258,6 +3479,7 @@ document.addEventListener('click', async (e) => {
       bottleReturnsManuallyEdited: useProducts() ? bottleReturnsManual : false,
       logNote: note
     });
+    maybeClearRouteFileUndoForDay(selectedDate);
     closeSheet(); render(); toast('Logged at ' + fmtTime(findStop(id) && findStop(id).statusAt));
     maybeAutoNavigateAfterCompletion(previousStatus, 'done', { userGesture: true });
     return;
@@ -3266,6 +3488,7 @@ document.addEventListener('click', async (e) => {
     hideAutoNavBanner();
     const note = sanitizeText(($('#c-note') && $('#c-note').value) || '', 500);
     Store.logStopResult(selectedDate, id, { status: 'attempted', logNote: note });
+    maybeClearRouteFileUndoForDay(selectedDate);
     closeSheet(); render(); toast('Marked attempted');
     return;
   }
@@ -3335,8 +3558,22 @@ document.addEventListener('click', async (e) => {
     const copies = stopsOf().map((s) => ({ ...s }));
     Store.update((st) => {
       if (!st.days[target]) Store.getDay(target, true);
-      for (const c of copies) st.days[target].stops.push(makeStop(c));
+      for (const c of copies) {
+        if (c.pinSource === 'route-file') {
+          c.lat = null;
+          c.lng = null;
+          c.pinSet = false;
+          c.hasCustomPin = false;
+          delete c.locationPin;
+          delete c.pinLat;
+          delete c.pinLng;
+          delete c.pinSource;
+        }
+        const stop = makeStop(c);
+        st.days[target].stops.push(applySavedPinToStop(stop, st.settings.locationPins || {}));
+      }
     });
+    if (routeFileUndo && routeFileUndo.date !== target) clearRouteFileUndo();
     closeSheet(); selectedDate = target; render(); toast('Copied ' + copies.length + ' stops to ' + fmtDate(target));
     return;
   }
@@ -3657,7 +3894,15 @@ document.addEventListener('change', (e) => {
   }
   if (Store.isLocked()) return;
   const el = e.target;
-  if (el.id === 'route-date' && el.value) { hideAutoNavBanner(); selectedDate = el.value; optimizeStatus = ''; optimizeStatusWarn = false; render(); return; }
+  if (el.id === 'route-date' && el.value) {
+    hideAutoNavBanner();
+    if (routeFileUndo && routeFileUndo.date !== el.value) clearRouteFileUndo();
+    selectedDate = el.value;
+    optimizeStatus = '';
+    optimizeStatusWarn = false;
+    render();
+    return;
+  }
   if (el.id === 'history-date') { historyDate = el.value; render(); return; }
   if (el.id === 'de-same') { $('#de-fields').hidden = el.checked; return; }
   if (el.id === 'lunch-min') {
@@ -3705,6 +3950,13 @@ document.addEventListener('change', (e) => {
   if (el.id === 'import-file' && el.files && el.files[0]) {
     disarmIntentionalPicker();
     el.files[0].text().then((t) => { $('#import-text').value = t; });
+    return;
+  }
+  if (el.id === 'route-file-input' && el.files && el.files[0]) {
+    disarmIntentionalPicker();
+    const file = el.files[0];
+    el.value = '';
+    readRouteFile(file);
     return;
   }
   if ((el.id === 'manifest-camera-fallback' || el.id === 'manifest-upload-input') && el.files && el.files.length) {
@@ -3908,6 +4160,7 @@ document.addEventListener('click', (e) => {
   if (t.matches && t.matches('input[type="file"]')) armIntentionalPicker();
   const label = t.closest ? t.closest('label') : null;
   if (label && label.querySelector && label.querySelector('input[type="file"]')) armIntentionalPicker();
+  if (label && label.getAttribute && label.getAttribute('for') === 'route-file-input') armIntentionalPicker();
 }, true);
 document.addEventListener('change', (e) => {
   if (e.target && e.target.matches && e.target.matches('input[type="file"]')) disarmIntentionalPicker();

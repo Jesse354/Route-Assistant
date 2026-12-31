@@ -819,6 +819,7 @@ function buildMergedStop(stops) {
     pinSet: pinSource.pinSet === true || pinSource.hasCustomPin === true,
     hasCustomPin: pinSource.hasCustomPin === true || pinSource.pinSet === true,
     locationPin: pinSource.locationPin,
+    pinSource: pinSource.pinSource === 'route-file' ? 'route-file' : undefined,
     tags,
     products: tags.slice(),
     productCodes: tags.slice(),
