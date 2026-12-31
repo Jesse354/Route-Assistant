@@ -2310,7 +2310,7 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.12\.6/);
+  assert.match(sw, /route-assistant-app-v2\.12\.7/);
   assert.match(sw, /src\/routeFile\.js/);
   assert.match(sw, /src\/locationPin\.js/);
   assert.match(sw, /src\/manifestScan\.js/);

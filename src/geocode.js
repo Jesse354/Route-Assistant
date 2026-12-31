@@ -1,8 +1,10 @@
 // Address-only geocoding: saved pin is handled by the caller, then cache,
-// then Nominatim (structured). Census and the point-address hook stay in the
-// code behind disabled flags. Requests send street / city / state / ZIP only.
+// then Nominatim (structured). Census Exact upgrades run through the Worker
+// only after Nominatim misses or returns below house level. Direct Census
+// stays disabled. Requests send street / city / state / ZIP only.
 
 import { ROUTE_PARAMS } from './routeParams.js';
+import { AI_PROXY_BASE } from './aiClient.js';
 
 const SUFFIX = {
   street: 'ST', st: 'ST', avenue: 'AVE', ave: 'AVE', av: 'AVE', road: 'RD', rd: 'RD',
@@ -23,6 +25,7 @@ const KNOWN_SUFFIX = {
 
 const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search';
 const CENSUS_URL = 'https://geocoding.geo.census.gov/geocoder/locations/address';
+const CENSUS_WORKER_URL = AI_PROXY_BASE + '/geocode/census';
 const NOMINATIM_UA = 'Route-Assistant/2.12 (offline-first delivery PWA; address geocoding only)';
 
 export function hasCoords(p) {
@@ -361,8 +364,20 @@ function cacheLookup(cache, key, legacyAddress) {
   return null;
 }
 
+function qualityRank(quality) {
+  const value = String(quality || '').toLowerCase();
+  if (value === 'pin') return 5;
+  if (value === 'exact' || value === 'point') return 4;
+  if (value === 'cache') return 3;
+  if (value === 'street') return 2;
+  if (value === 'approximate') return 1;
+  return 0;
+}
+
 function cacheStore(cache, key, hit) {
   if (!cache || !key || !hit || !hasCoords(hit)) return;
+  const existing = cache[key];
+  if (existing && hasCoords(existing) && qualityRank(existing.quality) > qualityRank(hit.quality)) return;
   cache[key] = {
     lat: hit.lat,
     lng: hit.lng,
@@ -370,8 +385,36 @@ function cacheStore(cache, key, hit) {
     quality: hit.quality || 'point',
     side: hit.side || null,
     city: hit.city || '',
-    zip: hit.zip || ''
+    zip: hit.zip || '',
+    censusChecked: hit.censusChecked === true
   };
+}
+
+function isWeakCacheQuality(quality) {
+  const value = String(quality || '').toLowerCase();
+  return value === 'street' || value === 'approximate';
+}
+
+function markCensusChecked(cache, key) {
+  if (!cache || !key || !cache[key] || typeof cache[key] !== 'object') return;
+  cache[key].censusChecked = true;
+}
+
+function cachedHitResult(cached, payload) {
+  return {
+    lat: cached.lat,
+    lng: cached.lng,
+    fromCache: true,
+    quality: cached.quality || 'cache',
+    side: cached.side || null,
+    needsPin: cachedNeedsPin(cached.quality),
+    payload
+  };
+}
+
+function cachedNeedsPin(quality) {
+  const value = String(quality || '').toLowerCase();
+  return value === 'street' || value === 'approximate' || value === 'outlier' || value === 'wrong-city';
 }
 
 function cityMatches(expectedCity, expectedZip, gotCity, gotZip) {
@@ -486,14 +529,14 @@ function nominatimHeaders() {
   return headers;
 }
 
-async function fetchJson(url, { fetchImpl, signal, timeoutMs, headers }) {
+async function fetchJson(url, { fetchImpl, signal, timeoutMs, headers, method = 'GET', body = undefined }) {
   const fetchFn = fetchImpl || (typeof fetch === 'function' ? fetch : null);
   if (!fetchFn) return { ok: false, status: 0, json: null, retryable: false };
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   if (signal) signal.addEventListener('abort', () => ctrl.abort(), { once: true });
   try {
-    const res = await fetchFn(url, { signal: ctrl.signal, headers });
+    const res = await fetchFn(url, { method, body, signal: ctrl.signal, headers });
     const status = res && Number.isFinite(res.status) ? res.status : (res && res.ok ? 200 : 0);
     if (!res) return { ok: false, status: 0, json: null, retryable: false };
     // Retry only a real HTTP 429/5xx. CORS and network failures surface as
@@ -515,7 +558,9 @@ async function fetchWithBackoff(url, opts, queue, intervalMs) {
     fetchImpl: opts.fetchImpl,
     signal: opts.signal,
     timeoutMs,
-    headers: opts.headers
+    headers: opts.headers,
+    method: opts.method || 'GET',
+    body: opts.body
   }));
   let result = await attempt();
   // One retry after backoff, and only for Nominatim HTTP 429/5xx.
@@ -540,7 +585,7 @@ export async function geocodeNominatimStructured(payload, opts = {}) {
   if (!payload.street) params.set('q', payload.query);
   const url = `${NOMINATIM_URL}?${params.toString()}`;
   const interval = Number.isFinite(opts.nominatimMinIntervalMs) ? opts.nominatimMinIntervalMs : ROUTE_PARAMS.nominatimMinIntervalMs;
-  const fetched = await fetchWithBackoff(url, { ...opts, headers: nominatimHeaders(), retryHttp: true }, nominatimQueue, interval);
+  const fetched = await fetchWithBackoff(url, { ...opts, headers: nominatimHeaders(), retryHttp: true, method: 'GET' }, nominatimQueue, interval);
   if (!fetched.ok) return { hit: null, url, blocked: !!fetched.retryable, status: fetched.status };
   const rows = fetched.json;
   if (!Array.isArray(rows) || !rows.length) return { hit: null, url };
@@ -555,9 +600,84 @@ export function censusGeocoderEnabled(opts = {}) {
   return ROUTE_PARAMS.censusGeocoderEnabled === true;
 }
 
+export function censusWorkerEnabled(opts = {}) {
+  if (typeof opts.enableCensusWorker === 'boolean') return opts.enableCensusWorker;
+  return ROUTE_PARAMS.censusWorkerEnabled === true;
+}
+
+function censusPayloadBody(payload) {
+  return {
+    street: String(payload.street || ''),
+    city: String(payload.city || ''),
+    state: String(payload.state || ''),
+    zip: String(payload.zip || '').slice(0, 5)
+  };
+}
+
+function parseCensusMatchedLocality(matchedAddress) {
+  const text = String(matchedAddress || '').trim();
+  const zipMatch = text.match(/\b(\d{5})(?:-\d{4})?\b/);
+  const zip = zipMatch ? zipMatch[1] : '';
+  const stateMatch = text.match(/\b([A-Z]{2})\b(?:\s*,?\s*\d{5}(?:-\d{4})?)?\s*$/i);
+  const state = stateMatch ? stateMatch[1].toUpperCase() : '';
+  let city = '';
+  const parts = text.split(',').map((part) => part.trim()).filter(Boolean);
+  if (parts.length >= 3) city = collapse(parts[parts.length - 3]);
+  else if (parts.length === 2) city = collapse(parts[1].replace(/\b[A-Z]{2}\b/i, ' ').replace(/\b\d{5}(?:-\d{4})?\b/, ''));
+  return { city, state, zip };
+}
+
+function censusLocalityOk(payload, gotCity, gotZip) {
+  const expectedCity = collapse(payload && payload.city);
+  const city = collapse(gotCity);
+  if (expectedCity) {
+    if (!city) return false;
+    return expectedCity === city || expectedCity.includes(city) || city.includes(expectedCity);
+  }
+  if (!payload || !payload.zip) return true;
+  if (!gotZip) return true;
+  return String(payload.zip) === String(gotZip).slice(0, 5);
+}
+
+function classifyCensusWorkerHit(json, payload) {
+  if (!json || typeof json !== 'object' || json.match === false) return null;
+  const lat = Number(json.lat);
+  const lng = Number(json.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  const quality = String(json.quality || '').toLowerCase();
+  if (quality !== 'exact' && quality !== 'approximate') return null;
+  const matchedAddress = String(json.matchedAddress || '');
+  const fallback = parseCensusMatchedLocality(matchedAddress);
+  const city = String(json.city || fallback.city || '');
+  const zip = String(json.zip || fallback.zip || '');
+  const cityOk = censusLocalityOk(payload, city, zip);
+  if (!cityOk) {
+    return {
+      lat,
+      lng,
+      quality: 'wrong-city',
+      city,
+      zip,
+      side: null,
+      house: quality === 'exact',
+      display: matchedAddress
+    };
+  }
+  return {
+    lat,
+    lng,
+    quality,
+    city,
+    zip,
+    side: null,
+    house: quality === 'exact',
+    display: matchedAddress
+  };
+}
+
 /**
- * US Census provider. Disabled at runtime because the public endpoint sends no
- * Access-Control-Allow-Origin header. Kept so a Worker proxy can re-enable it.
+ * Direct US Census provider. Disabled at runtime because the public endpoint
+ * sends no Access-Control-Allow-Origin header. The Worker route is the live path.
  */
 export async function geocodeCensusAddress(payload, opts = {}) {
   if (!censusGeocoderEnabled(opts)) return { hit: null, url: '', disabled: true };
@@ -583,6 +703,39 @@ export async function geocodeCensusAddress(payload, opts = {}) {
   return { hit: point || street || ranked[0] || null, url, candidates: ranked };
 }
 
+export async function geocodeCensusViaWorker(payload, opts = {}) {
+  if (!censusWorkerEnabled(opts)) return { hit: null, url: '', disabled: true };
+  if (!payload || !payload.street) return { hit: null, url: CENSUS_WORKER_URL };
+  const body = censusPayloadBody(payload);
+  const interval = Number.isFinite(opts.censusMinIntervalMs) ? opts.censusMinIntervalMs : ROUTE_PARAMS.censusMinIntervalMs;
+  const timeoutMs = Number.isFinite(opts.censusWorkerTimeoutMs)
+    ? opts.censusWorkerTimeoutMs
+    : (opts.timeoutMs && opts.timeoutMs > ROUTE_PARAMS.censusWorkerTimeoutMs ? opts.timeoutMs : ROUTE_PARAMS.censusWorkerTimeoutMs);
+  const fetched = await fetchWithBackoff(CENSUS_WORKER_URL, {
+    ...opts,
+    timeoutMs,
+    method: 'POST',
+    body: JSON.stringify(body),
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    retryHttp: false
+  }, censusQueue, interval);
+  if (!fetched.ok) {
+    return {
+      hit: null,
+      url: CENSUS_WORKER_URL,
+      blocked: !!fetched.retryable,
+      status: fetched.status,
+      definitive: false
+    };
+  }
+  return {
+    hit: classifyCensusWorkerHit(fetched.json, payload),
+    url: CENSUS_WORKER_URL,
+    definitive: true,
+    status: fetched.status
+  };
+}
+
 /**
  * Future point-address provider hook.
  * Intentionally unimplemented: do not add ArcGIS or any keyed/paid geocoder here
@@ -596,11 +749,12 @@ function acceptHit(hit, { allowStreet = false } = {}) {
   if (!hit || !hasCoords(hit)) return false;
   if (hit.quality === 'wrong-city') return false;
   if (hit.quality === 'street') return allowStreet;
-  return hit.quality === 'point' || hit.quality === 'pin' || hit.quality === 'cache';
+  return hit.quality === 'point' || hit.quality === 'exact' || hit.quality === 'pin' || hit.quality === 'cache';
 }
 
 /**
- * Geocode one address through cache → Nominatim → Census → point-address hook.
+ * Geocode one address through cache → Nominatim → Census Worker → point-address hook.
+ * Census runs only when Nominatim misses or returns below house level.
  * `stop` may be a string address or a stop object; only the address is sent.
  */
 export async function geocodeAddress(stopOrAddress, {
@@ -612,25 +766,38 @@ export async function geocodeAddress(stopOrAddress, {
   allowStreetFallback = true,
   nominatimMinIntervalMs = ROUTE_PARAMS.nominatimMinIntervalMs,
   censusMinIntervalMs = ROUTE_PARAMS.censusMinIntervalMs,
+  censusWorkerTimeoutMs = ROUTE_PARAMS.censusWorkerTimeoutMs,
   backoffMs = ROUTE_PARAMS.geocodeBackoffMs,
-  enableCensus = ROUTE_PARAMS.censusGeocoderEnabled
+  enableCensus = ROUTE_PARAMS.censusGeocoderEnabled,
+  enableCensusWorker = ROUTE_PARAMS.censusWorkerEnabled
 } = {}) {
   const payload = addressOnlyPayload(stopOrAddress, siblingStops);
   if (!payload.query && !payload.street) return null;
   const cached = cacheLookup(geocodeCache, payload.cacheKey, typeof stopOrAddress === 'string' ? stopOrAddress : stopOrAddress && stopOrAddress.address);
+  const opts = {
+    fetchImpl,
+    signal,
+    timeoutMs,
+    nominatimMinIntervalMs,
+    censusMinIntervalMs,
+    censusWorkerTimeoutMs,
+    backoffMs,
+    enableCensus,
+    enableCensusWorker
+  };
   if (cached) {
-    return {
-      lat: cached.lat,
-      lng: cached.lng,
-      fromCache: true,
-      quality: cached.quality || 'cache',
-      side: cached.side || null,
-      needsPin: cached.quality === 'street',
-      payload
-    };
+    const weak = isWeakCacheQuality(cached.quality);
+    if (weak && censusWorkerEnabled(opts) && cached.censusChecked !== true) {
+      const census = await geocodeCensusViaWorker(payload, opts);
+      if (census.hit && census.hit.quality === 'exact' && acceptHit(census.hit)) {
+        cacheStore(geocodeCache, payload.cacheKey, { ...census.hit, censusChecked: true });
+        return { ...census.hit, fromCache: false, provider: 'census', needsPin: false, payload, requestUrl: census.url };
+      }
+      if (census.definitive) cached.censusChecked = true;
+    }
+    return cachedHitResult(cached, payload);
   }
 
-  const opts = { fetchImpl, signal, timeoutMs, nominatimMinIntervalMs, censusMinIntervalMs, backoffMs, enableCensus };
   let streetFallback = null;
 
   const nom = await geocodeNominatimStructured(payload, opts);
@@ -641,14 +808,19 @@ export async function geocodeAddress(stopOrAddress, {
   if (nom.hit && nom.hit.quality === 'street') streetFallback = { ...nom.hit, provider: 'nominatim', requestUrl: nom.url };
   if (nom.hit && nom.hit.quality === 'wrong-city') streetFallback = streetFallback || { ...nom.hit, provider: 'nominatim', requestUrl: nom.url };
 
-  // Census stays off in the app runtime (CORS). Nominatim 429/5xx retries once,
-  // then the stop is flagged for a pin instead of calling Census from the phone.
-  const census = censusGeocoderEnabled(opts) ? await geocodeCensusAddress(payload, opts) : { hit: null, url: '', disabled: true };
-  if (acceptHit(census.hit)) {
-    cacheStore(geocodeCache, payload.cacheKey, census.hit);
+  // Direct Census stays off (CORS). After a Nominatim miss or below-house-level
+  // hit, ask the Worker. Exact upgrades the stop. Non_Exact, city/ZIP mismatch,
+  // Worker errors, and offline failures fall through without replacing Nominatim.
+  let census = { hit: null, url: '', disabled: true };
+  if (censusWorkerEnabled(opts)) {
+    census = await geocodeCensusViaWorker(payload, opts);
+  } else if (censusGeocoderEnabled(opts)) {
+    census = await geocodeCensusAddress(payload, opts);
+  }
+  if (census.hit && census.hit.quality === 'exact' && acceptHit(census.hit)) {
+    cacheStore(geocodeCache, payload.cacheKey, { ...census.hit, censusChecked: true });
     return { ...census.hit, fromCache: false, provider: 'census', needsPin: false, payload, requestUrl: census.url };
   }
-  if (census.hit && census.hit.quality === 'street') streetFallback = streetFallback || { ...census.hit, provider: 'census', requestUrl: census.url };
 
   const point = await geocodePointAddressProvider(payload, opts);
   if (acceptHit(point)) {
@@ -657,8 +829,20 @@ export async function geocodeAddress(stopOrAddress, {
   }
 
   if (allowStreetFallback && streetFallback && hasCoords(streetFallback) && streetFallback.quality !== 'wrong-city') {
-    cacheStore(geocodeCache, payload.cacheKey, streetFallback);
+    cacheStore(geocodeCache, payload.cacheKey, {
+      ...streetFallback,
+      censusChecked: census.definitive === true
+    });
     return { ...streetFallback, fromCache: false, needsPin: true, payload };
+  }
+  if (
+    census.hit &&
+    census.hit.quality === 'approximate' &&
+    hasCoords(census.hit) &&
+    census.hit.quality !== 'wrong-city'
+  ) {
+    cacheStore(geocodeCache, payload.cacheKey, { ...census.hit, censusChecked: census.definitive === true });
+    return { ...census.hit, fromCache: false, provider: 'census', needsPin: true, payload, requestUrl: census.url };
   }
   return { hit: null, quality: 'failed', needsPin: true, payload, requestUrl: (nom && nom.url) || (census && census.url) || '' };
 }
@@ -683,4 +867,4 @@ export function haversineMeters(a, b) {
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 
-export { NOMINATIM_URL, CENSUS_URL, NOMINATIM_UA };
+export { NOMINATIM_URL, CENSUS_URL, CENSUS_WORKER_URL, NOMINATIM_UA };

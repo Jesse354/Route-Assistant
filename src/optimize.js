@@ -1528,7 +1528,7 @@ function applyHitToStop(stop, hit) {
   stop.lat = hit.lat;
   stop.lng = hit.lng;
   stop.geocodeQuality = hit.quality || 'point';
-  stop.needsPin = !!hit.needsPin || hit.quality === 'street' || hit.quality === 'outlier';
+  stop.needsPin = !!hit.needsPin || hit.quality === 'street' || hit.quality === 'approximate' || hit.quality === 'outlier';
   if (hit.side) stop.addressSide = hit.side;
   return true;
 }
@@ -1536,7 +1536,7 @@ function applyHitToStop(stop, hit) {
 /**
  * Full async real-road optimizer:
  * 1. Keeps completed/attempted/skipped stops untouched at the front.
- * 2. Geocodes unmapped pending stops + depots (pin → cache → Nominatim → Census).
+ * 2. Geocodes unmapped pending stops + depots (pin → cache → Nominatim → Census Worker).
  * 3. Cluster-then-sweep on the OSRM matrix, with time-window repair.
  * 4. Falls back to offline coords / street clustering if offline or API fails.
  */
