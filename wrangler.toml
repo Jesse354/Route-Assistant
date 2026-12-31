@@ -13,6 +13,14 @@ class_name = "VoiceQuotaDO"
 name = "GEOCODE_RATE"
 class_name = "GeocodeRateDO"
 
+[[durable_objects.bindings]]
+name = "ROUTE_PUSH"
+class_name = "RoutePushMailbox"
+
+[[durable_objects.bindings]]
+name = "PUSH_RATE"
+class_name = "PushRateDO"
+
 [[migrations]]
 tag = "v1-voice-quota"
 new_sqlite_classes = ["VoiceQuotaDO"]
@@ -20,6 +28,10 @@ new_sqlite_classes = ["VoiceQuotaDO"]
 [[migrations]]
 tag = "v2-geocode-rate"
 new_sqlite_classes = ["GeocodeRateDO"]
+
+[[migrations]]
+tag = "v3-route-push"
+new_sqlite_classes = ["RoutePushMailbox", "PushRateDO"]
 
 # Previews do not inherit production bindings, and this Worker reads
 # VOICE_QUOTA and GEOCODE_RATE from env.
@@ -30,3 +42,11 @@ class_name = "VoiceQuotaDO"
 [[previews.durable_objects.bindings]]
 name = "GEOCODE_RATE"
 class_name = "GeocodeRateDO"
+
+[[previews.durable_objects.bindings]]
+name = "ROUTE_PUSH"
+class_name = "RoutePushMailbox"
+
+[[previews.durable_objects.bindings]]
+name = "PUSH_RATE"
+class_name = "PushRateDO"

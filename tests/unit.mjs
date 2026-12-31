@@ -2310,7 +2310,7 @@ await check('navigation allowlist builds zero-PII URLs and rejects unknown keys'
   const navSrc = fs.readFileSync(new URL('../src/navigation.js', import.meta.url), 'utf8');
   assert.match(navSrc, /noopener noreferrer/);
   assert.equal(/customerName|stopNumber|logNote/.test(navSrc), false);
-  assert.match(sw, /route-assistant-app-v2\.12\.8/);
+  assert.match(sw, /route-assistant-app-v2\.12\.9/);
   assert.match(sw, /src\/routeFile\.js/);
   assert.match(sw, /src\/locationPin\.js/);
   assert.match(sw, /src\/manifestScan\.js/);
@@ -4855,6 +4855,291 @@ await check('route file qty is optional, null means no qty, and bad qty is rejec
   const bare = partitionSourceNote('Products: 12180');
   assert.deepEqual(bare.productDisplay, ['12180']);
   assert.deepEqual(partitionSourceNote('Products: 12180 x2').productDisplay, ['12180 x2']);
+});
+
+await check('route push HKDF vectors stay stable and pairing checksum rejects tampering', async () => {
+  const {
+    deriveRoutePushKeys,
+    formatPairingCode,
+    parsePairingCode,
+    routePushDateTag,
+    pairingCodeDisplayGroups,
+    ROUTE_PUSH_BAD_CHECKSUM
+  } = await import('../src/routePush.js');
+  const secret = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+  const keys = await deriveRoutePushKeys(secret);
+  assert.equal(keys.mailboxId, 'JBEe2UxAm74vjzgxzTRj-w');
+  assert.equal(keys.readToken, 'S_sArVXxRtqMODNXl960pGi-OCSphLaFe-y3ALzC2PA');
+  assert.equal(keys.writeToken, 'QIx7WdFzg84XLcQBxssKoTNM3ezLc45XX6xO36CqMWA');
+  assert.equal(await routePushDateTag(keys.dateKey, '2026-12-31'), '1Hjc_erxsYUHEurT9bPuJ9');
+  const code = await formatPairingCode(secret);
+  assert.equal(code, 'RA1-AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA-riFs');
+  assert.match(pairingCodeDisplayGroups(code), /RA1- AQID BAUG/);
+  const parsed = await parsePairingCode(code);
+  assert.equal(parsed.ok, true);
+  const bad = await parsePairingCode(code.slice(0, -1) + 'A');
+  assert.equal(bad.ok, false);
+  assert.equal(bad.error, ROUTE_PUSH_BAD_CHECKSUM);
+  const again = await deriveRoutePushKeys(secret);
+  assert.equal(again.mailboxId, keys.mailboxId);
+  assert.equal(again.readHash, keys.readHash);
+});
+
+await check('pairing codes round-trip 5000 secrets including grouped copy and dash checksums', async () => {
+  const {
+    generateRoutePushSecret,
+    formatPairingCode,
+    parsePairingCode,
+    pairingCodeDisplayGroups,
+    pairingChecksum
+  } = await import('../src/routePush.js');
+  const dashFixtures = [];
+  for (let i = 0; i < 5000; i++) {
+    const secret = generateRoutePushSecret();
+    const code = await formatPairingCode(secret);
+    const raw = await parsePairingCode(code);
+    assert.equal(raw.ok, true);
+    assert.equal(Buffer.from(raw.secret).equals(Buffer.from(secret)), true);
+    const grouped = pairingCodeDisplayGroups(code);
+    const spaced = await parsePairingCode(grouped);
+    assert.equal(spaced.ok, true);
+    const broken = await parsePairingCode(grouped.replace(/ /g, '\n'));
+    assert.equal(broken.ok, true);
+    const checksum = await pairingChecksum(secret);
+    if (checksum.includes('-') && dashFixtures.length < 3) dashFixtures.push({ secret, code, checksum });
+  }
+  assert.equal(dashFixtures.length >= 1, true);
+  for (const fixture of dashFixtures) {
+    assert.match(fixture.checksum, /-/);
+    const parsed = await parsePairingCode(fixture.code);
+    assert.equal(parsed.ok, true);
+    const grouped = await parsePairingCode(pairingCodeDisplayGroups(fixture.code));
+    assert.equal(grouped.ok, true);
+  }
+  const fs = await import('node:fs');
+  const tool = fs.readFileSync(new URL('../tools/push-route.mjs', import.meta.url), 'utf8');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.match(tool, /parsePairingCode/);
+  assert.match(app, /formatPairingCode/);
+});
+
+await check('route push tool encrypt round-trips through app decrypt and rejects tampering', async () => {
+  const {
+    deriveRoutePushKeys,
+    encryptRoutePushMessage,
+    decryptRoutePushMessage,
+    inspectPushPlaintext,
+    findDateForTag
+  } = await import('../src/routePush.js');
+  const { validateRouteFileObject } = await import('../src/routeFile.js');
+  const { sampleRouteFile } = await import('./fixtures/syntheticRouteFile.mjs');
+  const secret = Uint8Array.from({ length: 32 }, (_, i) => i + 3);
+  const keys = await deriveRoutePushKeys(secret);
+  const route = sampleRouteFile();
+  const encrypted = await encryptRoutePushMessage({
+    keys,
+    date: route.date,
+    route,
+    createdAt: Date.now(),
+    msgId: 'AAAAAAAAAAAAAAAAAAAAAA'
+  });
+  const found = await findDateForTag(keys.dateKey, encrypted.dateTag, { today: route.date });
+  assert.equal(found, route.date);
+  const plain = await decryptRoutePushMessage({
+    keys,
+    mailboxId: keys.mailboxId,
+    date: route.date,
+    iv: encrypted.body.iv,
+    ct: encrypted.body.ct
+  });
+  const inspected = inspectPushPlaintext(plain, { expectedDate: route.date, importedMsgIds: [] });
+  assert.equal(inspected.ok, true);
+  assert.equal(validateRouteFileObject(inspected.route).ok, true);
+
+  const other = await deriveRoutePushKeys(Uint8Array.from({ length: 32 }, (_, i) => i + 9));
+  await assert.rejects(() => decryptRoutePushMessage({
+    keys: other,
+    mailboxId: keys.mailboxId,
+    date: route.date,
+    iv: encrypted.body.iv,
+    ct: encrypted.body.ct
+  }));
+  const tampered = encrypted.body.ct.slice(0, -2) + 'AA';
+  await assert.rejects(() => decryptRoutePushMessage({
+    keys,
+    mailboxId: keys.mailboxId,
+    date: route.date,
+    iv: encrypted.body.iv,
+    ct: tampered
+  }));
+  await assert.rejects(() => decryptRoutePushMessage({
+    keys,
+    mailboxId: keys.mailboxId,
+    date: '2026-12-30',
+    iv: encrypted.body.iv,
+    ct: encrypted.body.ct
+  }));
+  await assert.rejects(() => decryptRoutePushMessage({
+    keys,
+    mailboxId: other.mailboxId,
+    date: route.date,
+    iv: encrypted.body.iv,
+    ct: encrypted.body.ct
+  }));
+  const stillFresh = inspectPushPlaintext({ ...plain, createdAt: Date.now() - 25 * 60 * 60 * 1000 }, { expectedDate: route.date });
+  assert.equal(stillFresh.ok, true);
+  const stale = inspectPushPlaintext({ ...plain, createdAt: Date.now() - 73 * 60 * 60 * 1000 }, { expectedDate: route.date });
+  assert.equal(stale.ok, false);
+  const future = inspectPushPlaintext({ ...plain, createdAt: Date.now() + 10 * 60 * 1000 }, { expectedDate: route.date });
+  assert.equal(future.ok, false);
+  assert.equal(future.reason, 'future');
+  const { pushOpenFailureShouldAck, pushOpenFailureNeedsBanner } = await import('../src/routePush.js');
+  assert.equal(pushOpenFailureNeedsBanner('future'), false);
+  assert.equal(pushOpenFailureShouldAck('future'), false);
+  assert.equal(pushOpenFailureShouldAck('stale'), true);
+  const replay = inspectPushPlaintext(plain, { expectedDate: route.date, importedMsgIds: [plain.msgId] });
+  assert.equal(replay.ok, false);
+  assert.equal(replay.reason, 'replay');
+  assert.equal(pushOpenFailureNeedsBanner('replay'), false);
+  assert.equal(pushOpenFailureNeedsBanner('stale'), true);
+  assert.equal(pushOpenFailureNeedsBanner('validation'), true);
+});
+
+await check('route push secret stays in the encrypted store and out of exports', async () => {
+  const { stripRoutePushFromState, bytesToBase64Url } = await import('../src/routePush.js');
+  await signInCulligan('culligan-route-push');
+  const secret = bytesToBase64Url(Uint8Array.from({ length: 32 }, (_, i) => i + 1));
+  Store.update((st) => {
+    st.settings.routePush = { secret, pairedAt: '2026-12-31', importedMsgIds: ['abc'] };
+  });
+  await Store.flush();
+  const raw = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    raw.push(key + '=' + localStorage.getItem(key));
+  }
+  const blob = raw.join('\n');
+  assert.equal(blob.includes(secret), false);
+  assert.equal(Store.get().settings.routePush.secret, secret);
+  const exported = Store.exportJson();
+  assert.equal(exported.includes(secret), false);
+  const backup = await Store.exportEncryptedBackup('backup-pass');
+  const { decryptBackup } = await import('../src/crypto.js');
+  const decoded = await decryptBackup(JSON.parse(backup), 'backup-pass');
+  assert.equal(JSON.stringify(decoded).includes(secret), false);
+  const stripped = stripRoutePushFromState(Store.get());
+  assert.equal(stripped.settings.routePush, undefined);
+  Store.lockSession();
+  assert.equal(Store.get().settings.routePush.secret, '');
+});
+
+await check('route push tool prints counts and status without field values', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { sampleRouteFile, sampleStop } = await import('./fixtures/syntheticRouteFile.mjs');
+  const { formatPairingCode } = await import('../src/routePush.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ra-push-'));
+  const routePath = path.join(dir, 'route.json');
+  const pairingPath = path.join(dir, '.push-pairing');
+  const secret = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+  fs.writeFileSync(pairingPath, await formatPairingCode(secret), { mode: 0o600 });
+  fs.writeFileSync(routePath, JSON.stringify(sampleRouteFile({
+    stops: [sampleStop({ name: 'Secret Bakery Name', account: '99001999' })]
+  })));
+  const badPair = path.join(dir, 'bad-pairing');
+  fs.writeFileSync(badPair, 'RA1-AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA-AAAA');
+  const bad = spawnSync(process.execPath, ['tools/push-route.mjs', routePath, '--pairing', badPair], { encoding: 'utf8' });
+  assert.equal(bad.status === 0, false);
+  assert.match(bad.stdout, /Pairing code checksum is invalid/);
+  assert.equal(bad.stdout.includes('Secret Bakery Name'), false);
+  const typed = sampleRouteFile({ stops: [sampleStop({ account: 'SECRET-ACCOUNT-VALUE' })] });
+  const badRoute = path.join(dir, 'bad-route.json');
+  fs.writeFileSync(badRoute, JSON.stringify(typed));
+  const rejected = spawnSync(process.execPath, ['tools/push-route.mjs', badRoute, '--pairing', pairingPath], { encoding: 'utf8' });
+  assert.equal(rejected.status === 0, false);
+  assert.equal(rejected.stdout.includes('SECRET-ACCOUNT-VALUE'), false);
+  assert.equal(rejected.stdout.includes('Secret Bakery Name'), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await check('route push copy and cache shell include the new modules', async () => {
+  const fs = await import('node:fs');
+  const sw = fs.readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
+  const app = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
+  const tool = fs.readFileSync(new URL('../tools/push-route.mjs', import.meta.url), 'utf8');
+  const docs = fs.readFileSync(new URL('../docs/route-push.md', import.meta.url), 'utf8');
+  assert.match(sw, /route-assistant-app-v2\.12\.9/);
+  assert.match(sw, /src\/routePush\.js/);
+  assert.match(sw, /src\/routePushApp\.js/);
+  assert.match(app, /function clearSessionBuffers\(\) \{[\s\S]*dropRoutePushMemory\(\)/);
+  assert.match(app, /Not set up|ROUTE_PUSH_NOT_SET_UP/);
+  assert.match(app, /function addStops\(list, replace, \{ filePins = false, date = selectedDate \} = \{\}\)/);
+  assert.match(app, /Store\.getDay\(targetDate, true\)/);
+  assert.equal(app.includes('writeImportedStopsToDate'), false);
+  assert.match(app, /dayHasFinishedStops\(dayStops\)/);
+  assert.match(tool, /\/workspace\/route-push\/pairing\.key/);
+  assert.match(docs, /\/workspace\/route-push\/pairing\.key/);
+  assert.match(docs, /wipe-culligan/);
+  assert.match(docs, /7-day routes sweep/);
+});
+
+await check('route push Denver expiry helpers and dismissed prune stay consistent', async () => {
+  const {
+    denverEndOfDateMs,
+    routeDateIsOverInDenver,
+    routeDateEndsMoreThan72h,
+    pruneDismissedPushIds,
+    rememberDismissedPushId,
+    clampRoutePushExpiresAt
+  } = await import('../src/routePush.js');
+  const end = denverEndOfDateMs('2026-12-31');
+  assert.equal(new Date(end).toISOString(), '2027-01-01T07:00:00.000Z');
+  assert.equal(routeDateIsOverInDenver('2026-12-30', Date.parse('2026-12-31T12:00:00Z')), true);
+  assert.equal(routeDateIsOverInDenver('2026-12-31', Date.parse('2026-12-31T12:00:00Z')), false);
+  assert.equal(routeDateEndsMoreThan72h('2027-01-10', Date.parse('2026-12-31T12:00:00Z')), true);
+  assert.equal(clampRoutePushExpiresAt(end + 100000, 1000), 1000 + 72 * 60 * 60 * 1000);
+  const kept = rememberDismissedPushId([], 'AAAAAAAAAAAAAAAAAAAAAA', '2026-12-31', Date.parse('2026-12-31T12:00:00Z'));
+  assert.equal(kept.length, 1);
+  assert.equal(pruneDismissedPushIds(kept, end + 1).length, 0);
+});
+
+await check('route push tool refuses past and far route dates with fixed messages', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { sampleRouteFile } = await import('./fixtures/syntheticRouteFile.mjs');
+  const { formatPairingCode, ROUTE_PUSH_DATE_OVER, ROUTE_PUSH_DATE_TOO_FAR } = await import('../src/routePush.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ra-push-date-'));
+  const pairingPath = path.join(dir, 'pairing.key');
+  fs.writeFileSync(pairingPath, await formatPairingCode(Uint8Array.from({ length: 32 }, (_, i) => i + 1)), { mode: 0o600 });
+  const pastPath = path.join(dir, 'past.json');
+  fs.writeFileSync(pastPath, JSON.stringify(sampleRouteFile({ date: '2020-01-01' })));
+  const past = spawnSync(process.execPath, ['tools/push-route.mjs', pastPath, '--pairing', pairingPath], { encoding: 'utf8' });
+  assert.equal(past.status === 0, false);
+  assert.equal(past.stdout.trim(), ROUTE_PUSH_DATE_OVER);
+  const farPath = path.join(dir, 'far.json');
+  fs.writeFileSync(farPath, JSON.stringify(sampleRouteFile({ date: '2027-06-01' })));
+  const far = spawnSync(process.execPath, ['tools/push-route.mjs', farPath, '--pairing', pairingPath], { encoding: 'utf8' });
+  assert.equal(far.status === 0, false);
+  assert.equal(far.stdout.trim(), ROUTE_PUSH_DATE_TOO_FAR);
+  if (process.platform !== 'win32') {
+    fs.chmodSync(pairingPath, 0o644);
+    const loose = spawnSync(process.execPath, ['tools/push-route.mjs', pastPath, '--pairing', pairingPath], { encoding: 'utf8' });
+    assert.match(loose.stdout, /warning: pairing\.key should be mode 600/);
+    assert.match(loose.stdout, new RegExp(ROUTE_PUSH_DATE_OVER));
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await check('route push imported copy uses singular forms and merge suffix', async () => {
+  const { routePushImportedTodayText, routePushImportedOtherText, ROUTE_PUSH_DELETE_MSG } = await import('../src/uiCopy.js');
+  assert.equal(routePushImportedTodayText(1), 'Imported 1 stop from Adam.');
+  assert.equal(routePushImportedOtherText(1, 'Wed, Dec 30'), 'Imported 1 stop for Wed, Dec 30.');
+  assert.equal(routePushImportedTodayText(2, 1), 'Imported 2 stops from Adam. 1 same-account stop combined.');
+  assert.equal(ROUTE_PUSH_DELETE_MSG, 'After Adam confirms he has it, delete the message.');
 });
 
 console.log('\n' + passed + ' unit checks passed');

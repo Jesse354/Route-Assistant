@@ -14,8 +14,28 @@ import {
   quotaForTier,
   quotaPeriodKey
 } from './voiceQuota.js';
+import {
+  RoutePushMailbox,
+  ROUTE_PUSH_MAX_BODY_BYTES,
+  ROUTE_PUSH_REGISTER_MAX_BODY_BYTES,
+  getMemoryRoutePushNamespace,
+  resetMemoryRoutePush
+} from './routePushMailbox.js';
+import {
+  PushRateDO,
+  resetMemoryPushRate,
+  takeMemoryPushRateSlot
+} from './pushRate.js';
 
-export { VoiceQuotaDO, GeocodeRateDO, resetMemoryGeocodeRate };
+export {
+  VoiceQuotaDO,
+  GeocodeRateDO,
+  RoutePushMailbox,
+  PushRateDO,
+  resetMemoryGeocodeRate,
+  resetMemoryRoutePush,
+  resetMemoryPushRate
+};
 
 const ALLOWED_GITHUB_ORIGIN = 'https://jesse354.github.io';
 const XAI_CHAT_URL = 'https://api.x.ai/v1/chat/completions';
@@ -38,6 +58,12 @@ const CENSUS_FORBIDDEN = 'Origin is not allowed.';
 const CENSUS_RATE_LIMITED = 'Too many geocode requests. Try again shortly.';
 const CENSUS_UNAVAILABLE = 'Geocoding is unavailable right now.';
 const CENSUS_TIMED_OUT = 'Geocoding timed out.';
+const PUSH_NOT_FOUND = 'Not found.';
+const PUSH_BAD_REQUEST = 'Bad request.';
+const PUSH_RATE_LIMITED = 'Too many requests.';
+const PUSH_ALLOWED_ORIGINS = CENSUS_ALLOWED_ORIGINS;
+const PUSH_MAILBOX_RE = /^\/push\/([A-Za-z0-9_-]{22})$/;
+const PUSH_SLOT_RE = /^\/push\/([A-Za-z0-9_-]{22})\/([A-Za-z0-9_-]{22})$/;
 const MAX_CENSUS_STREET = 120;
 const MAX_CENSUS_CITY = 60;
 const MAX_TRANSCRIPT_CHARS = 2000;
@@ -95,6 +121,192 @@ function corsHeaders(request) {
 
 function isCensusAllowedOrigin(origin) {
   return CENSUS_ALLOWED_ORIGINS.has(String(origin || ''));
+}
+
+function isPushAllowedOrigin(origin) {
+  if (!origin) return true;
+  return PUSH_ALLOWED_ORIGINS.has(String(origin || ''));
+}
+
+function pushCorsHeaders(request) {
+  const origin = request.headers.get('Origin') || '';
+  const headers = {
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin'
+  };
+  if (origin && PUSH_ALLOWED_ORIGINS.has(origin)) headers['Access-Control-Allow-Origin'] = origin;
+  return headers;
+}
+
+function withPushCors(response, request) {
+  const headers = new Headers(response.headers);
+  const cors = pushCorsHeaders(request);
+  for (const [key, value] of Object.entries(cors)) headers.set(key, value);
+  return new Response(response.body, { status: response.status, headers });
+}
+
+function pushClientId(request) {
+  return String(request.headers.get('CF-Connecting-IP') || 'unknown').trim() || 'unknown';
+}
+
+function pushMailboxStub(env, mailboxId) {
+  if (env && env.ROUTE_PUSH && typeof env.ROUTE_PUSH.idFromName === 'function') {
+    return env.ROUTE_PUSH.get(env.ROUTE_PUSH.idFromName(String(mailboxId)));
+  }
+  return getMemoryRoutePushNamespace().get(String(mailboxId));
+}
+
+function pushRateStub(env, clientId) {
+  if (env && env.PUSH_RATE && typeof env.PUSH_RATE.idFromName === 'function') {
+    return env.PUSH_RATE.get(env.PUSH_RATE.idFromName(String(clientId)));
+  }
+  return null;
+}
+
+async function allowPushRequest(request, env, mailboxId) {
+  const ip = pushClientId(request);
+  const ipStub = pushRateStub(env, 'ip:' + ip);
+  if (ipStub) {
+    const reserved = await ipStub.fetch('https://push-rate/hit', { method: 'POST' });
+    if (reserved.status === 429) return false;
+  } else if (!takeMemoryPushRateSlot('ip:' + ip)) {
+    return false;
+  }
+  if (mailboxId) {
+    const boxStub = pushRateStub(env, 'mb:' + mailboxId);
+    if (boxStub) {
+      const reserved = await boxStub.fetch('https://push-rate/hit', { method: 'POST' });
+      if (reserved.status === 429) return false;
+    } else if (!takeMemoryPushRateSlot('mb:' + mailboxId)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function readPushBody(request, maxBytes = ROUTE_PUSH_MAX_BODY_BYTES) {
+  const declaredLength = request.headers.get('Content-Length');
+  if (declaredLength != null && declaredLength !== '') {
+    const length = Number(declaredLength);
+    if (!Number.isFinite(length) || length < 0 || length > maxBytes) {
+      return { ok: false };
+    }
+  }
+  if (!request.body || typeof request.body.getReader !== 'function') {
+    let raw = '';
+    try {
+      raw = await request.text();
+    } catch (_) {
+      return { ok: false };
+    }
+    if (raw.length > maxBytes) return { ok: false };
+    return { ok: true, raw };
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value || []);
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch (_) {}
+        return { ok: false };
+      }
+      chunks.push(chunk);
+    }
+  } catch (_) {
+    return { ok: false };
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, raw: new TextDecoder().decode(merged) };
+}
+
+async function handleRoutePush(request, env, path) {
+  const origin = request.headers.get('Origin') || '';
+  if (origin && !isPushAllowedOrigin(origin)) {
+    return jsonResponse({ error: PUSH_NOT_FOUND }, 404);
+  }
+
+  if (path === '/push/register') {
+    if (request.method !== 'POST') return jsonResponse({ error: PUSH_BAD_REQUEST }, 405);
+    const allowedIp = await allowPushRequest(request, env, '');
+    if (!allowedIp) return jsonResponse({ error: PUSH_RATE_LIMITED }, 429);
+    const read = await readPushBody(request, ROUTE_PUSH_REGISTER_MAX_BODY_BYTES);
+    if (!read.ok) return jsonResponse({ error: PUSH_BAD_REQUEST }, 400);
+    let body;
+    try {
+      body = JSON.parse(read.raw);
+    } catch (_) {
+      return jsonResponse({ error: PUSH_BAD_REQUEST }, 400);
+    }
+    const mailboxId = body && typeof body.mailboxId === 'string' ? body.mailboxId : '';
+    if (!/^[A-Za-z0-9_-]{22}$/.test(mailboxId)) return jsonResponse({ error: PUSH_BAD_REQUEST }, 400);
+    const allowed = await allowPushRequest(request, env, mailboxId);
+    if (!allowed) return jsonResponse({ error: PUSH_RATE_LIMITED }, 429);
+    const stub = pushMailboxStub(env, mailboxId);
+    const headers = { 'Content-Type': 'application/json' };
+    const auth = request.headers.get('Authorization');
+    if (auth) headers.Authorization = auth;
+    const forwarded = await stub.fetch('https://route-push/register', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        mailboxId,
+        readHash: body.readHash,
+        writeHash: body.writeHash
+      })
+    });
+    return forwarded;
+  }
+
+  const slotMatch = path.match(PUSH_SLOT_RE);
+  const boxMatch = path.match(PUSH_MAILBOX_RE);
+  const mailboxId = (slotMatch && slotMatch[1]) || (boxMatch && boxMatch[1]) || '';
+  if (!mailboxId) return jsonResponse({ error: PUSH_NOT_FOUND }, 404);
+
+  const allowed = await allowPushRequest(request, env, mailboxId);
+  if (!allowed) return jsonResponse({ error: PUSH_RATE_LIMITED }, 429);
+
+  const stub = pushMailboxStub(env, mailboxId);
+  const headers = {};
+  const auth = request.headers.get('Authorization');
+  if (auth) headers.Authorization = auth;
+
+  if (slotMatch) {
+    const dateTag = slotMatch[2];
+    if (request.method === 'PUT') {
+      const read = await readPushBody(request);
+      if (!read.ok) return jsonResponse({ error: PUSH_BAD_REQUEST }, 400);
+      headers['Content-Type'] = 'application/json';
+      return stub.fetch('https://route-push/slot/' + dateTag, {
+        method: 'PUT',
+        headers,
+        body: read.raw
+      });
+    }
+    if (request.method === 'DELETE') {
+      return stub.fetch('https://route-push/slot/' + dateTag, { method: 'DELETE', headers });
+    }
+    return jsonResponse({ error: PUSH_BAD_REQUEST }, 405);
+  }
+
+  if (request.method === 'GET') {
+    return stub.fetch('https://route-push/mailbox', { method: 'GET', headers });
+  }
+  if (request.method === 'DELETE') {
+    return stub.fetch('https://route-push/mailbox', { method: 'DELETE', headers });
+  }
+  return jsonResponse({ error: PUSH_BAD_REQUEST }, 405);
 }
 
 function censusCorsHeaders(request) {
@@ -925,6 +1137,13 @@ export default {
         return withCensusCors(await handleCensusGeocode(request, env || {}), request);
       }
       return withCensusCors(jsonResponse({ error: CENSUS_BAD_REQUEST }, 405), request);
+    }
+
+    if (path === '/push/register' || path.startsWith('/push/')) {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: pushCorsHeaders(request) });
+      }
+      return withPushCors(await handleRoutePush(request, env || {}, path), request);
     }
 
     if (request.method === 'OPTIONS') {

@@ -171,6 +171,64 @@ export function routePasteUserError(result) {
   return line ? base + ' ' + line : base;
 }
 
+// Encrypted route-push copy. Placeholder pending Jesse's approval.
+export const ROUTE_PUSH_SECTION = 'Route delivery';
+export const ROUTE_PUSH_NOT_SET_UP = 'Not set up';
+export const ROUTE_PUSH_PAIRED_SINCE = 'Getting routes from Adam since {date}';
+export const ROUTE_PUSH_SETUP = 'Set up route delivery';
+export const ROUTE_PUSH_STOP = 'Stop route delivery';
+export const ROUTE_PUSH_STOP_CONFIRM = 'Stop route delivery? Routes will no longer appear on this phone.';
+export const ROUTE_PUSH_SHEET_HINT = 'Send this code to Adam once. After that, routes show up here on their own.';
+export const ROUTE_PUSH_COPY = 'Copy code';
+export const ROUTE_PUSH_DONE = 'Done';
+export const ROUTE_PUSH_ONLY_ADAM = 'Only send this to Adam. Anyone with this code can see your routes.';
+export const ROUTE_PUSH_DELETE_MSG = 'After Adam confirms he has it, delete the message.';
+export const ROUTE_PUSH_SETUP_FAILED = 'Could not set up route delivery. Try again when you have a signal.';
+export const ROUTE_PUSH_IMPORTED_TODAY_ONE = 'Imported 1 stop from Adam.';
+export const ROUTE_PUSH_IMPORTED_TODAY = 'Imported {n} stops from Adam.';
+export const ROUTE_PUSH_IMPORTED_OTHER_ONE = 'Imported 1 stop for {date}.';
+export const ROUTE_PUSH_IMPORTED_OTHER = 'Imported {n} stops for {date}.';
+export const ROUTE_PUSH_WAITING = 'Route from Adam waiting';
+export const ROUTE_PUSH_VIEW = 'View';
+export const ROUTE_PUSH_DISMISS = 'Dismiss';
+export const ROUTE_PUSH_NEW_ROUTE = 'Adam sent a new route for {date}.';
+export const ROUTE_PUSH_NEW_ROUTE_FINISHED = 'Adam sent a new route for {date}, but this day has finished stops.';
+export const ROUTE_PUSH_REVIEW = 'Review';
+export const ROUTE_PUSH_OPEN_FAILED = 'A route from Adam couldn\'t be opened. Ask Adam to send it again.';
+
+export function routePushPairedSinceText(date) {
+  return ROUTE_PUSH_PAIRED_SINCE.replace('{date}', String(date == null ? '' : date));
+}
+
+function routePushMergedSuffix(merged) {
+  const k = Math.max(0, Math.floor(Number(merged) || 0));
+  if (!k) return '';
+  return countLine(k, ROUTE_FILE_MERGED_ONE, ROUTE_FILE_MERGED_MANY);
+}
+
+export function routePushImportedTodayText(n, merged = 0) {
+  const count = Math.max(0, Math.floor(Number(n) || 0));
+  const text = count === 1 ? ROUTE_PUSH_IMPORTED_TODAY_ONE : ROUTE_PUSH_IMPORTED_TODAY.replace('{n}', String(count));
+  return text + routePushMergedSuffix(merged);
+}
+
+export function routePushImportedOtherText(n, date, merged = 0) {
+  const count = Math.max(0, Math.floor(Number(n) || 0));
+  const dateText = String(date == null ? '' : date);
+  const text = count === 1
+    ? ROUTE_PUSH_IMPORTED_OTHER_ONE.replace('{date}', dateText)
+    : ROUTE_PUSH_IMPORTED_OTHER.replace('{n}', String(count)).replace('{date}', dateText);
+  return text + routePushMergedSuffix(merged);
+}
+
+export function routePushNewRouteText(date) {
+  return ROUTE_PUSH_NEW_ROUTE.replace('{date}', String(date == null ? '' : date));
+}
+
+export function routePushNewRouteFinishedText(date) {
+  return ROUTE_PUSH_NEW_ROUTE_FINISHED.replace('{date}', String(date == null ? '' : date));
+}
+
 export function optimizeWarningCounts(stops) {
   const pending = (stops || []).filter((s) => !s.status || s.status === 'pending');
   let pin = 0;

@@ -96,6 +96,31 @@ import {
   validateRouteFileText
 } from './routeFile.js';
 import {
+  bytesToBase64Url,
+  dropDerivedRoutePushKeys,
+  formatPairingCode,
+  generateRoutePushSecret,
+  normalizeRoutePushSettings,
+  pairingCodeDisplayGroups,
+  rememberImportedMsgId,
+  rememberDismissedPushId,
+  pruneDismissedPushIds,
+  dismissedPushHasMsgId,
+  pushOpenFailureNeedsBanner,
+  pushOpenFailureShouldAck,
+  zeroBytes
+} from './routePush.js';
+import {
+  ackRoutePushSlot,
+  deleteRoutePushMailbox,
+  deriveRoutePushKeys,
+  fetchRoutePushSlots,
+  openRoutePushSlot,
+  registerRoutePushMailbox,
+  ROUTE_PUSH_BACKOFF_MAX_MS,
+  ROUTE_PUSH_POLL_MS
+} from './routePushApp.js';
+import {
   PAST_DUE_REVIEW_TITLE,
   flaggedPastDueStops,
   isPastDueStop,
@@ -145,7 +170,28 @@ import {
   routeFileDateConfirmText,
   routeFileUserError,
   routePasteUserError,
-  streetGroupingStatusText
+  streetGroupingStatusText,
+  ROUTE_PUSH_SECTION,
+  ROUTE_PUSH_NOT_SET_UP,
+  ROUTE_PUSH_SETUP,
+  ROUTE_PUSH_STOP,
+  ROUTE_PUSH_STOP_CONFIRM,
+  ROUTE_PUSH_SHEET_HINT,
+  ROUTE_PUSH_COPY,
+  ROUTE_PUSH_DONE,
+  ROUTE_PUSH_ONLY_ADAM,
+  ROUTE_PUSH_DELETE_MSG,
+  ROUTE_PUSH_SETUP_FAILED,
+  ROUTE_PUSH_VIEW,
+  ROUTE_PUSH_DISMISS,
+  ROUTE_PUSH_REVIEW,
+  ROUTE_PUSH_WAITING,
+  ROUTE_PUSH_OPEN_FAILED,
+  routePushPairedSinceText,
+  routePushImportedTodayText,
+  routePushImportedOtherText,
+  routePushNewRouteText,
+  routePushNewRouteFinishedText
 } from './uiCopy.js';
 import {
   asAccountNumber,
@@ -214,6 +260,16 @@ let liveVoiceHintTimer = null;
 let liveVoiceActionTimer = null;
 let pendingRouteFile = null;
 let routeFileUndo = null;
+let pairingCodeMemory = '';
+let routePushKeys = null;
+let routePushPollTimer = null;
+let routePushPollDueAt = 0;
+let routePushBackoffMs = 0;
+let routePushBusy = false;
+let routePushNotices = [];
+let routePushBanners = [];
+let routePushWaiting = [];
+let pendingRoutePush = null;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const view = () => $('#app-view');
@@ -934,6 +990,7 @@ function renderRoute() {
     '<button class="btn ghost" data-action="paste-route">' + esc(ROUTE_FILE_PASTE) + '</button>' +
   '</div>' +
   (dayHasFinishedStops(stops) ? '<p class="muted small mb-8">' + esc(ROUTE_FILE_FINISHED_HINT) + '</p>' : '') +
+  routePushWaitingHtml() +
   '<div class="grid-2 mb-8">' +
     '<button class="btn ghost" data-action="scan-manifest">Scan Manifest</button>' +
     '<button class="btn ghost" data-action="more-route">More&hellip;</button>' +
@@ -943,6 +1000,7 @@ function renderRoute() {
     '<button class="btn ghost" data-action="undo-optimize"' + (!Store.canUndoOptimize(selectedDate) ? ' disabled' : '') + '>Undo Optimize</button>' +
   '</div>';
   if (optimizeStatus) html += '<div class="notice' + (optimizeStatusWarn ? ' warn' : '') + '" role="status">' + esc(optimizeStatus) + '</div>';
+  html += routePushNoticeHtml();
   if (routeFileUndo && routeFileUndo.date === selectedDate && !dayHasFinishedStops(stops)) {
     html += '<div class="notice" role="status">' + esc(routeFileUndo.notice || '') +
       ' <button class="btn ghost sm" data-action="undo-route-file">' + esc(ROUTE_FILE_UNDO) + '</button></div>';
@@ -1171,6 +1229,414 @@ function billingScheduleHtml(plan, { prefix = '', editable = true } = {}) {
   return html;
 }
 
+function currentRoutePushSettings() {
+  try {
+    return normalizeRoutePushSettings(state().settings && state().settings.routePush);
+  } catch (_) {
+    return { secret: '', pairedAt: '', importedMsgIds: [], dismissed: [] };
+  }
+}
+
+function dropRoutePushMemory() {
+  pairingCodeMemory = '';
+  if (routePushKeys) dropDerivedRoutePushKeys(routePushKeys);
+  routePushKeys = null;
+  routePushNotices = [];
+  routePushBanners = [];
+  routePushWaiting = [];
+  pendingRoutePush = null;
+  routePushBusy = false;
+  if (routePushPollTimer) {
+    clearTimeout(routePushPollTimer);
+    routePushPollTimer = null;
+  }
+}
+
+function canUseRoutePush() {
+  return !Store.needsLogin() && !Store.isLocked() && Store.isSignedIn();
+}
+
+function isRoutePushPaired() {
+  return !!currentRoutePushSettings().secret;
+}
+
+async function ensureRoutePushKeys() {
+  if (!canUseRoutePush()) return null;
+  const settings = currentRoutePushSettings();
+  if (!settings.secret) return null;
+  if (routePushKeys && routePushKeys.mailboxId) return routePushKeys;
+  routePushKeys = await deriveRoutePushKeys(settings.secret);
+  return routePushKeys;
+}
+
+function routePushNoticeHtml() {
+  let html = '';
+  for (const notice of routePushNotices) {
+    html += '<div class="notice" role="status" data-route-push-notice="' + esc(notice.id) + '">' + esc(notice.text);
+    if (notice.kind === 'imported-today' && !dayHasFinishedStops(((Store.getDay(notice.date, false) || {}).stops) || [])) {
+      html += ' <button class="btn ghost sm" data-action="route-push-undo" data-id="' + esc(notice.id) + '">' + esc(ROUTE_FILE_UNDO) + '</button>';
+    } else if (notice.kind === 'imported-other') {
+      html += ' <button class="btn ghost sm" data-action="route-push-view" data-id="' + esc(notice.id) + '" data-date="' + esc(notice.date) + '">' + esc(ROUTE_PUSH_VIEW) + '</button>';
+    }
+    html += ' <button class="btn ghost sm" data-action="route-push-dismiss-notice" data-id="' + esc(notice.id) + '">' + esc(ROUTE_PUSH_DISMISS) + '</button></div>';
+  }
+  for (const banner of routePushBanners) {
+    html += '<div class="notice warn" role="status" data-route-push-banner="' + esc(banner.id) + '">' + esc(banner.text);
+    if (banner.kind === 'review') {
+      html += ' <button class="btn ghost sm" data-action="route-push-review" data-id="' + esc(banner.id) + '">' + esc(ROUTE_PUSH_REVIEW) + '</button>';
+    }
+    html += ' <button class="btn ghost sm" data-action="route-push-dismiss-banner" data-id="' + esc(banner.id) + '">' + esc(ROUTE_PUSH_DISMISS) + '</button></div>';
+  }
+  return html;
+}
+
+function routePushWaitingHtml() {
+  if (!routePushWaiting.length) return '';
+  let html = '';
+  for (const item of routePushWaiting) {
+    html += '<p class="muted small mb-8" data-route-push-waiting="' + esc(item.msgId) + '">' + esc(ROUTE_PUSH_WAITING) +
+      ' <button class="btn ghost sm" data-action="route-push-waiting-review" data-id="' + esc(item.msgId) + '">' + esc(ROUTE_PUSH_REVIEW) + '</button></p>';
+  }
+  return html;
+}
+
+function currentDismissedPushIds() {
+  return pruneDismissedPushIds(currentRoutePushSettings().dismissed);
+}
+
+function rememberDismissedBanner(banner) {
+  if (!banner || !banner.msgId || !banner.date) return;
+  Store.update((st) => {
+    const current = normalizeRoutePushSettings(st.settings.routePush);
+    current.dismissed = rememberDismissedPushId(current.dismissed, banner.msgId, banner.date);
+    st.settings.routePush = current;
+  });
+}
+
+function upsertRoutePushBanner(banner) {
+  routePushBanners = routePushBanners.filter((item) => item.id !== banner.id && item.date !== banner.date);
+  routePushBanners.push(banner);
+}
+
+function rememberPushMsgId(msgId) {
+  if (!msgId) return;
+  Store.update((st) => {
+    const current = normalizeRoutePushSettings(st.settings.routePush);
+    current.importedMsgIds = rememberImportedMsgId(current.importedMsgIds, msgId);
+    st.settings.routePush = current;
+  });
+}
+
+async function ackPushSlot(dateTag) {
+  try {
+    const keys = await ensureRoutePushKeys();
+    if (!keys || !dateTag) return;
+    await ackRoutePushSlot(keys, dateTag);
+  } catch (_) {}
+}
+
+function importPushRouteToDate(date, result, replace) {
+  const mapped = result.stops.map(mapRouteFileStopToScan);
+  const prepared = prepareClientManifestStops(mapped, profile());
+  const stops = finalizeClientManifestStops(mapped, profile());
+  const merged = Math.max(0, prepared.length - stops.length);
+  const previous = cloneDayStops(((Store.getDay(date, false) || {}).stops) || []);
+  const added = addStops(stops, replace, { filePins: true, date });
+  return { count: stops.length, merged, previous, added };
+}
+
+async function applyOpenedPushSlot(opened) {
+  const date = opened.date;
+  const existing = ((Store.getDay(date, false) || {}).stops) || [];
+  if (dayHasFinishedStops(existing)) {
+    upsertRoutePushBanner({
+      id: 'finished-' + date,
+      kind: 'finished',
+      date,
+      dateTag: opened.dateTag,
+      msgId: opened.msgId,
+      text: routePushNewRouteFinishedText(fmtDate(date))
+    });
+    if (dismissedPushHasMsgId(currentDismissedPushIds(), opened.msgId)) {
+      routePushBanners = routePushBanners.filter((item) => item.msgId !== opened.msgId);
+      routePushWaiting = routePushWaiting.filter((item) => item.msgId !== opened.msgId);
+      routePushWaiting.push({ msgId: opened.msgId, date, dateTag: opened.dateTag, kind: 'finished' });
+    }
+    return;
+  }
+  if (existing.length) {
+    if (dismissedPushHasMsgId(currentDismissedPushIds(), opened.msgId)) {
+      routePushBanners = routePushBanners.filter((item) => item.date !== date);
+      routePushWaiting = routePushWaiting.filter((item) => item.msgId !== opened.msgId && item.date !== date);
+      routePushWaiting.push({ msgId: opened.msgId, date, dateTag: opened.dateTag, kind: 'review' });
+      return;
+    }
+    routePushWaiting = routePushWaiting.filter((item) => item.date !== date);
+    upsertRoutePushBanner({
+      id: 'review-' + date,
+      kind: 'review',
+      date,
+      dateTag: opened.dateTag,
+      msgId: opened.msgId,
+      text: routePushNewRouteText(fmtDate(date))
+    });
+    return;
+  }
+  const imported = importPushRouteToDate(date, opened.result, false);
+  rememberPushMsgId(opened.msgId);
+  await ackPushSlot(opened.dateTag);
+  const notice = {
+    id: 'imported-' + date + '-' + opened.msgId,
+    date,
+    previous: imported.previous,
+    count: imported.count
+  };
+  if (date === selectedDate) {
+    notice.kind = 'imported-today';
+    notice.text = routePushImportedTodayText(imported.count, imported.merged);
+  } else {
+    notice.kind = 'imported-other';
+    notice.text = routePushImportedOtherText(imported.count, fmtDate(date), imported.merged);
+  }
+  routePushNotices = routePushNotices.filter((item) => item.date !== date);
+  routePushNotices.push(notice);
+  if (date === selectedDate) maybeOpenPastDueReview(imported.added);
+}
+
+async function pollRoutePush({ force = false } = {}) {
+  if (!canUseRoutePush() || !isRoutePushPaired()) return;
+  if (routePushBusy) return;
+  if (!force && Date.now() < routePushPollDueAt) return;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  } catch (_) {}
+  routePushBusy = true;
+  try {
+    const keys = await ensureRoutePushKeys();
+    if (!keys || !canUseRoutePush()) return;
+    const resp = await fetchRoutePushSlots(keys);
+    if (!canUseRoutePush()) return;
+    if (resp.status === 429) {
+      routePushBackoffMs = Math.min(ROUTE_PUSH_BACKOFF_MAX_MS, Math.max(ROUTE_PUSH_POLL_MS, (routePushBackoffMs || ROUTE_PUSH_POLL_MS) * 2));
+      routePushPollDueAt = Date.now() + routePushBackoffMs;
+      return;
+    }
+    if (!resp.ok) {
+      routePushBackoffMs = Math.min(ROUTE_PUSH_BACKOFF_MAX_MS, Math.max(ROUTE_PUSH_POLL_MS, (routePushBackoffMs || ROUTE_PUSH_POLL_MS) * 2));
+      routePushPollDueAt = Date.now() + routePushBackoffMs;
+      return;
+    }
+    routePushBackoffMs = 0;
+    routePushPollDueAt = Date.now() + ROUTE_PUSH_POLL_MS;
+    const slots = await resp.json().catch(() => []);
+    if (!Array.isArray(slots)) return;
+    const extraDates = Object.keys(state().days || {});
+    const importedMsgIds = currentRoutePushSettings().importedMsgIds;
+    routePushWaiting = [];
+    let changed = false;
+    for (const slot of slots) {
+      if (!canUseRoutePush()) return;
+      const opened = await openRoutePushSlot({
+        keys,
+        slot,
+        today: todayKey(),
+        extraDates,
+        importedMsgIds,
+        profile: profile()
+      });
+      if (!opened.ok) {
+        if (!pushOpenFailureNeedsBanner(opened.reason)) {
+          routePushBanners = routePushBanners.filter((item) => item.dateTag !== opened.dateTag);
+          if (opened.definite && pushOpenFailureShouldAck(opened.reason)) await ackPushSlot(opened.dateTag);
+          continue;
+        }
+        upsertRoutePushBanner({
+          id: 'failed-' + (opened.dateTag || 'slot'),
+          kind: 'failed',
+          date: opened.date || '',
+          dateTag: opened.dateTag,
+          text: ROUTE_PUSH_OPEN_FAILED
+        });
+        if (opened.definite && pushOpenFailureShouldAck(opened.reason)) await ackPushSlot(opened.dateTag);
+        changed = true;
+        continue;
+      }
+      await applyOpenedPushSlot(opened);
+      changed = true;
+    }
+    if (changed && canUseRoutePush()) render();
+  } catch (err) {
+    if (err && err.code === 'OFFLINE') return;
+    routePushBackoffMs = Math.min(ROUTE_PUSH_BACKOFF_MAX_MS, Math.max(ROUTE_PUSH_POLL_MS, (routePushBackoffMs || ROUTE_PUSH_POLL_MS) * 2));
+    routePushPollDueAt = Date.now() + routePushBackoffMs;
+  } finally {
+    routePushBusy = false;
+    scheduleRoutePushPoll();
+  }
+}
+
+function scheduleRoutePushPoll() {
+  if (routePushPollTimer) {
+    clearTimeout(routePushPollTimer);
+    routePushPollTimer = null;
+  }
+  if (!canUseRoutePush() || !isRoutePushPaired()) return;
+  const wait = Math.max(1000, (routePushPollDueAt || (Date.now() + ROUTE_PUSH_POLL_MS)) - Date.now());
+  routePushPollTimer = setTimeout(() => {
+    pollRoutePush({ force: true });
+  }, wait);
+}
+
+function startRoutePushPolling() {
+  if (!canUseRoutePush() || !isRoutePushPaired()) return;
+  pollRoutePush({ force: true });
+}
+
+function pairingSheetHtml(code) {
+  return '<h2>' + esc(ROUTE_PUSH_SECTION) + '</h2>' +
+    '<p>' + esc(ROUTE_PUSH_SHEET_HINT) + '</p>' +
+    '<div class="pairing-code" id="route-push-code">' + esc(pairingCodeDisplayGroups(code)) + '</div>' +
+    '<p class="muted small">' + esc(ROUTE_PUSH_ONLY_ADAM) + '</p>' +
+    '<p class="muted small">' + esc(ROUTE_PUSH_DELETE_MSG) + '</p>' +
+    '<div class="sheet-actions">' +
+      '<button class="btn" data-action="route-push-copy">' + esc(ROUTE_PUSH_COPY) + '</button>' +
+      '<button class="btn ghost" data-action="route-push-done">' + esc(ROUTE_PUSH_DONE) + '</button>' +
+    '</div>';
+}
+
+async function setupRouteDelivery() {
+  if (!canUseRoutePush()) return;
+  const previous = currentRoutePushSettings();
+  try {
+    let deletedOldMailbox = false;
+    if (previous.secret) {
+      const oldKeys = await deriveRoutePushKeys(previous.secret);
+      try {
+        const deleted = await deleteRoutePushMailbox(oldKeys);
+        deletedOldMailbox = !!(deleted && deleted.ok);
+      } catch (_) {}
+      dropDerivedRoutePushKeys(oldKeys);
+    }
+    const secret = generateRoutePushSecret();
+    const keys = await deriveRoutePushKeys(secret);
+    const resp = await registerRoutePushMailbox(keys);
+    if (!resp || !resp.ok) {
+      zeroBytes(secret);
+      dropDerivedRoutePushKeys(keys);
+      if (deletedOldMailbox) {
+        Store.update((st) => {
+          st.settings.routePush = { secret: '', pairedAt: '', importedMsgIds: [], dismissed: [] };
+        });
+        dropRoutePushMemory();
+        render();
+      }
+      toast(ROUTE_PUSH_SETUP_FAILED);
+      return;
+    }
+    const code = await formatPairingCode(secret);
+    Store.update((st) => {
+      st.settings.routePush = {
+        secret: bytesToBase64Url(secret),
+        pairedAt: todayKey(),
+        importedMsgIds: [],
+        dismissed: []
+      };
+    });
+    zeroBytes(secret);
+    if (routePushKeys) dropDerivedRoutePushKeys(routePushKeys);
+    routePushKeys = keys;
+    pairingCodeMemory = code;
+    openSheet(pairingSheetHtml(code));
+    startRoutePushPolling();
+  } catch (_) {
+    toast(ROUTE_PUSH_SETUP_FAILED);
+  }
+}
+
+async function stopRouteDelivery() {
+  if (!canUseRoutePush()) return;
+  if (!confirm(ROUTE_PUSH_STOP_CONFIRM)) return;
+  try {
+    const keys = await ensureRoutePushKeys();
+    if (keys) {
+      try { await deleteRoutePushMailbox(keys); } catch (_) {}
+    }
+  } catch (_) {}
+  Store.update((st) => {
+    st.settings.routePush = { secret: '', pairedAt: '', importedMsgIds: [], dismissed: [] };
+  });
+  dropRoutePushMemory();
+  render();
+}
+
+async function reviewRoutePushBanner(bannerId) {
+  const banner = routePushBanners.find((item) => item.id === bannerId) ||
+    routePushWaiting.find((item) => item.msgId === bannerId);
+  if (!banner) return;
+  if (!canUseRoutePush()) return;
+  try {
+    const keys = await ensureRoutePushKeys();
+    if (!keys) return;
+    const resp = await fetchRoutePushSlots(keys);
+    if (!resp.ok) return;
+    const slots = await resp.json().catch(() => []);
+    const slot = (Array.isArray(slots) ? slots : []).find((item) => item && item.dateTag === banner.dateTag);
+    if (!slot) return;
+    const opened = await openRoutePushSlot({
+      keys,
+      slot,
+      today: todayKey(),
+      extraDates: Object.keys(state().days || {}),
+      importedMsgIds: currentRoutePushSettings().importedMsgIds,
+      profile: profile()
+    });
+    if (!opened.ok) {
+      if (!pushOpenFailureNeedsBanner(opened.reason)) {
+        if (opened.definite && pushOpenFailureShouldAck(opened.reason)) {
+          await ackPushSlot(opened.dateTag || banner.dateTag);
+        }
+        return;
+      }
+      upsertRoutePushBanner({
+        id: 'failed-' + (opened.dateTag || banner.dateTag),
+        kind: 'failed',
+        date: opened.date || banner.date,
+        dateTag: opened.dateTag || banner.dateTag,
+        text: ROUTE_PUSH_OPEN_FAILED
+      });
+      if (opened.definite && pushOpenFailureShouldAck(opened.reason)) {
+        await ackPushSlot(opened.dateTag || banner.dateTag);
+      }
+      render();
+      return;
+    }
+    const existing = ((Store.getDay(opened.date, false) || {}).stops) || [];
+    if (dayHasFinishedStops(existing)) {
+      upsertRoutePushBanner({
+        id: 'finished-' + opened.date,
+        kind: 'finished',
+        date: opened.date,
+        dateTag: opened.dateTag,
+        text: routePushNewRouteFinishedText(fmtDate(opened.date))
+      });
+      render();
+      return;
+    }
+    pendingRoutePush = opened;
+    pendingRouteFile = {
+      date: opened.result.date,
+      stops: opened.result.stops,
+      summary: opened.result.summary
+    };
+    selectedDate = opened.date;
+    const mapped = pendingRouteFile.stops.map(mapRouteFileStopToScan);
+    const finalized = finalizeClientManifestStops(mapped, profile());
+    pendingRouteFile.incomingCount = finalized.length;
+    render();
+    routeFileReplaceSheet(existing.length, finalized.length);
+  } catch (_) {}
+}
+
 function renderSettings() {
   const s = state().settings;
   const p = profile();
@@ -1196,6 +1662,13 @@ function renderSettings() {
   }
 
   const navApp = preferredNavApp();
+  const pushSettings = currentRoutePushSettings();
+  html += '<div class="card" id="route-delivery-settings"><h2>' + esc(ROUTE_PUSH_SECTION) + '</h2>' +
+    '<p class="muted small" id="route-delivery-status">' + esc(pushSettings.secret ? routePushPairedSinceText(fmtDate(pushSettings.pairedAt || '')) : ROUTE_PUSH_NOT_SET_UP) + '</p>' +
+    '<button class="btn block mt-8" data-action="route-push-setup">' + esc(ROUTE_PUSH_SETUP) + '</button>' +
+    (pushSettings.secret ? '<button class="btn danger block mt-8" data-action="route-push-stop">' + esc(ROUTE_PUSH_STOP) + '</button>' : '') +
+  '</div>';
+
   html += '<div class="card" id="navigation-settings"><h2>Navigation</h2>' +
     '<label for="preferred-nav-app">Preferred navigation app</label>' +
     '<select id="preferred-nav-app">' +
@@ -1348,6 +1821,7 @@ function closeSheet() {
   resetScanPages(scanState.pages);
   scanState = emptyScanState();
   clearPasteRouteText();
+  pairingCodeMemory = '';
   $('#sheet-root').innerHTML = '';
 }
 
@@ -1535,6 +2009,7 @@ function clearSessionBuffers() {
   billingDraft = null;
   pendingRouteFile = null;
   routeFileUndo = null;
+  dropRoutePushMemory();
   try { if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel(); } catch (_) {}
   closeSheet();
   const lockRoot = $('#lock-root');
@@ -2094,11 +2569,12 @@ function historyCsv() {
   return rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
 }
 
-function addStops(list, replace, { filePins = false } = {}) {
+function addStops(list, replace, { filePins = false, date = selectedDate } = {}) {
+  const targetDate = date || selectedDate;
+  Store.getDay(targetDate, true);
   const added = [];
   Store.update((st) => {
-    if (!st.days[selectedDate]) Store.getDay(selectedDate, true);
-    const d = st.days[selectedDate];
+    const d = st.days[targetDate];
     if (replace) d.stops = [];
     for (const p of list) {
       const stop = applySavedPinToStop(makeStop(p), st.settings.locationPins || {});
@@ -2852,6 +3328,7 @@ async function handlePinKey(key) {
       applyPrivacyBlur(false);
       bumpActivity();
       render();
+      startRoutePushPolling();
     } catch (err) {
       pinBuffer = '';
       pinError = (err && err.message) || 'That PIN did not match. Try again.';
@@ -2966,6 +3443,7 @@ async function handleAuthAction(a, el) {
       }
       await Store.login(username, $('#auth-pass').value);
       render();
+      startRoutePushPolling();
     } catch (err) {
       authError = err.message || 'That username or password did not match.';
       render();
@@ -3153,6 +3631,7 @@ document.addEventListener('click', async (e) => {
         applyPrivacyBlur(false);
         bumpActivity();
         render();
+        startRoutePushPolling();
       } catch (err) {
         pinError = (err && err.message) || 'That username or password did not match.';
         renderLockScreen();
@@ -3174,6 +3653,7 @@ document.addEventListener('click', async (e) => {
     if (pastDueReviewState) return;
     if (e.target === el) {
       dropPendingRouteFile();
+      pendingRoutePush = null;
       closeSheet();
     }
     return;
@@ -3366,6 +3846,7 @@ document.addEventListener('click', async (e) => {
   }
   if (a === 'route-file-cancel') {
     dropPendingRouteFile();
+    pendingRoutePush = null;
     closeSheet();
     render();
     return;
@@ -3379,7 +3860,88 @@ document.addEventListener('click', async (e) => {
   }
   if (a === 'route-file-replace') {
     if (!pendingRouteFile) { closeSheet(); return; }
+    if (pendingRoutePush) {
+      const opened = pendingRoutePush;
+      pendingRoutePush = null;
+      const imported = importPushRouteToDate(opened.date, opened.result, true);
+      rememberPushMsgId(opened.msgId);
+      routePushBanners = routePushBanners.filter((item) => item.date !== opened.date);
+      dropPendingRouteFile();
+      closeSheet();
+      ackPushSlot(opened.dateTag);
+      render();
+      maybeOpenPastDueReview(imported.added);
+      return;
+    }
     commitRouteFileImport(true);
+    return;
+  }
+  if (a === 'route-push-setup') { setupRouteDelivery(); return; }
+  if (a === 'route-push-stop') { stopRouteDelivery(); return; }
+  if (a === 'route-push-copy') {
+    const code = pairingCodeMemory;
+    if (code && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(code).catch(() => {});
+    }
+    return;
+  }
+  if (a === 'route-push-done') {
+    pairingCodeMemory = '';
+    closeSheet();
+    render();
+    return;
+  }
+  if (a === 'route-push-dismiss-notice') {
+    routePushNotices = routePushNotices.filter((item) => item.id !== el.dataset.id);
+    render();
+    return;
+  }
+  if (a === 'route-push-undo') {
+    const notice = routePushNotices.find((item) => item.id === el.dataset.id);
+    const dayStops = notice ? (((Store.getDay(notice.date, false) || {}).stops) || []) : [];
+    if (!notice || notice.date !== selectedDate || dayHasFinishedStops(dayStops)) {
+      if (notice && dayHasFinishedStops(dayStops)) {
+        routePushNotices = routePushNotices.filter((item) => item.id !== notice.id);
+        render();
+      }
+      return;
+    }
+    Store.update((st) => {
+      if (!st.days[notice.date]) return;
+      st.days[notice.date].stops = cloneDayStops(notice.previous || []);
+    });
+    routePushNotices = routePushNotices.filter((item) => item.id !== el.dataset.id);
+    render();
+    return;
+  }
+  if (a === 'route-push-view') {
+    const date = el.dataset.date;
+    routePushNotices = routePushNotices.filter((item) => item.id !== el.dataset.id);
+    if (date) selectedDate = date;
+    currentTab = 'route';
+    render();
+    return;
+  }
+  if (a === 'route-push-dismiss-banner') {
+    const banner = routePushBanners.find((item) => item.id === el.dataset.id);
+    if (banner) {
+      rememberDismissedBanner(banner);
+      if (banner.msgId && banner.dateTag) {
+        routePushWaiting = routePushWaiting.filter((item) => item.msgId !== banner.msgId);
+        routePushWaiting.push({
+          msgId: banner.msgId,
+          date: banner.date,
+          dateTag: banner.dateTag,
+          kind: banner.kind
+        });
+      }
+    }
+    routePushBanners = routePushBanners.filter((item) => item.id !== el.dataset.id);
+    render();
+    return;
+  }
+  if (a === 'route-push-review' || a === 'route-push-waiting-review') {
+    reviewRoutePushBanner(el.dataset.id);
     return;
   }
   if (a === 'undo-route-file') {
@@ -4247,6 +4809,10 @@ window.addEventListener('focus', () => disarmIntentionalPicker());
 
 function handleBackgrounded() {
   applyPrivacyBlur(true);
+  if (routePushPollTimer) {
+    clearTimeout(routePushPollTimer);
+    routePushPollTimer = null;
+  }
   if (Store.needsLogin()) return;
   if (!backgroundedAt) backgroundedAt = Date.now();
   if (Store.isLocked()) renderLockScreen();
@@ -4257,7 +4823,10 @@ function handleForegrounded() {
   if (maybeLockIfTimeoutExpired()) return;
   backgroundedAt = 0;
   if (Store.isLocked()) render();
-  else applyPrivacyBlur(false);
+  else {
+    applyPrivacyBlur(false);
+    startRoutePushPolling();
+  }
 }
 
 document.addEventListener('visibilitychange', () => {
@@ -4287,6 +4856,7 @@ document.addEventListener('ra-qa-expire-autolock', () => {
   if (uploadInput) uploadInput.setAttribute('accept', MANIFEST_ACCEPT);
   if (cameraFallback) cameraFallback.setAttribute('accept', MANIFEST_ACCEPT);
   render();
+  startRoutePushPolling();
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
       if (reg && typeof reg.update === 'function') reg.update().catch(() => {});
